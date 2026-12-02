@@ -214,6 +214,7 @@ Playbooks currently available:
 | `php-procedural-mysql` | Procedural PHP + MySQL and similar |
 | `cobol-cics-batch` | COBOL (CICS / JCL batch / DB2 and VSAM) |
 | `oracle-plsql` | Oracle PL/SQL (used together with the Playbook for the application side) |
+| `angular-typescript` | Angular 2–21 SPA in TypeScript (Angular CLI / Nx; NgModule and standalone) |
 
 If you work with a technology often, you can write and add a Playbook ([docs/authoring-playbook.md](docs/authoring-playbook.md), Japanese).
 

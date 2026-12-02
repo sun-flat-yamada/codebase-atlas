@@ -2511,7 +2511,7 @@ rm -rf "$FO_DIR"
 # 名前を各ループに直書きしていたため、**Playbook を足すとループごとに足し忘れ、新しい Playbook だけが
 # 検査の外に出る**（2026-10-22。.NET の 2 本を足すときに 5 箇所の直書きを見つけた）。
 # 一覧と `playbooks/` の実在が一致することも検査する（足し忘れを静かに通さない）。
-REAL_PBS="java-jaxrs-jpa java-struts-ormxml java-struts1-ejb2 vbnet-winforms-adonet csharp-winforms-adonet cobol-cics-batch aspnet-webforms php-procedural-mysql oracle-plsql vb6"
+REAL_PBS="java-jaxrs-jpa java-struts-ormxml java-struts1-ejb2 vbnet-winforms-adonet csharp-winforms-adonet cobol-cics-batch aspnet-webforms php-procedural-mysql oracle-plsql vb6 angular-typescript"
 _pb_dirs=$(cd "$SCRIPT_DIR/playbooks" && for _d in */; do _d="${_d%/}"; [ "$_d" = "_template" ] || echo "$_d"; done | LC_ALL=C sort | tr '\n' ' ')
 _pb_list=$(printf '%s\n' $REAL_PBS | LC_ALL=C sort | tr '\n' ' ')
 [ "$_pb_dirs" = "$_pb_list" ] \
@@ -4220,6 +4220,11 @@ for d in "$PB_DIR"/*/; do
   # VB6 の Playbook 用（フォーム 1 つ）
   mkdir -p "$_gs_probe/real/vb6"
   printf 'VERSION 5.00\r\nBegin VB.Form frmX\r\nEnd\r\nAttribute VB_Name = "frmX"\r\n' > "$_gs_probe/real/vb6/frmX.frm"
+  # Angular の Playbook 用（angular.json ＋ ルート定義 1 つ ＋ 画面の部品 1 つ ＋ HTTP 呼び出し 1 つ）
+  mkdir -p "$_gs_probe/real/ng/src/app"
+  printf '{ "projects": { "app": { "root": "" } } }\n' > "$_gs_probe/real/ng/angular.json"
+  printf "import { Routes } from '@angular/router';\nexport const routes: Routes = [{ path: 'x', component: XComponent }];\n" > "$_gs_probe/real/ng/src/app/app.routes.ts"
+  printf "@Component({ selector: 'app-x', template: '' })\nexport class XComponent { constructor(private http: HttpClient) {} load() { return this.http.get('/x'); } }\n" > "$_gs_probe/real/ng/src/app/x.component.ts"
   ln -sfn "$_gs_probe/real" "$_gs_probe/link"
   _gs_diff=""
   for _k in ep bnd mod; do
@@ -11088,6 +11093,187 @@ ph_eq bnd 23 'コードと SQL ファイルが参照する表を数える'
 _ph_err=$(cat "$_pho"/*.err 2>/dev/null | head -2)
 [ -z "$_ph_err" ] && ok "playbook[php-procedural-mysql]: 走査が標準エラーに何も出さない" || ng "★playbook[php-procedural-mysql]: 走査が標準エラーを出す: $_ph_err"
 rm -rf "$PH" "$_pho"; unset PH _phg _pho _ph_err _ph_loc _s _p; unset -f ph_has ph_not ph_in ph_notin ph_eq
+
+# --- Angular の Playbook（angular-typescript）の走査が「拾うべきもの」と「拾ってはいけないもの」を区別すること ---
+# 【なぜ検査するか】Angular の分母は、版で変わる登録手段（component: / loadComponent / loadChildren）・URL を受け取るラッパー・
+# 行をまたぐ呼び出し・Nx の文字列の projects に分散する。OSS 4 断面（RealWorld 12 / 17 / 21・angular-spotify 12）の実測で踏んだ
+# 落とし穴を 1 つずつ置いた合成フィクスチャで、拾うべきもの・拾ってはいけないものの両方向を確かめる。
+AG="$WORK/ng-fx"; rm -rf "$AG"; mkdir -p "$AG/src/app/core" "$AG/src/app/home" "$AG/src/app/editor" "$AG/src/app/shared" "$AG/src/app/lazy" "$AG/node_modules/x" "$AG/dist"
+printf '{\n  "version": 1,\n  "projects": {\n    "app": { "projectType": "application", "root": "", "architect": { "test": { "builder": "@angular-devkit/build-angular:karma" } } },\n    "app-e2e": "apps/app-e2e"\n  },\n  "defaultProject": "app"\n}\n' > "$AG/angular.json"
+printf '{ "dependencies": { "@angular/core": "~12.2.0" } }\n' > "$AG/package.json"
+printf '<body><app-root></app-root></body>\n' > "$AG/src/index.html"
+cat > "$AG/src/app/app-routing.module.ts" <<'EOF'
+import { NgModule } from '@angular/core';
+import { RouterModule, Routes } from '@angular/router';
+import { HomeComponent } from './home/home.component';
+import { EditorComponent } from './editor/editor.component';
+const routes: Routes = [
+  { path: '', component: HomeComponent },
+  { path: 'editor', component: EditorComponent },
+  { path: 'editor/:slug', component: EditorComponent },
+  // { path: 'old', component: OldComponent },
+  { path: 'lazy', loadChildren: () => import('./lazy/lazy.module').then(m => m.LazyModule) },
+  { path: 'standalone',
+    loadComponent: () =>
+      import('./lazy/standalone.component').then(m => m.StandaloneComponent) },
+  { path: '**', redirectTo: '' },
+];
+@NgModule({ imports: [RouterModule.forRoot(routes)], exports: [RouterModule] })
+export class AppRoutingModule {}
+EOF
+printf "import { Component } from '@angular/core';\n@Component({ selector: 'app-root', template: '<app-header></app-header><router-outlet></router-outlet>' })\nexport class AppComponent {}\n" > "$AG/src/app/app.component.ts"
+printf "import { Component } from '@angular/core';\n@Component({ selector: 'app-home-page', templateUrl: './home.component.html' })\nexport class HomeComponent {}\n" > "$AG/src/app/home/home.component.ts"
+printf '<app-article-list></app-article-list>\n<div *ngIf="x">a</div>\n' > "$AG/src/app/home/home.component.html"
+printf "import { Component } from '@angular/core';\n@Component({ selector: 'app-editor-page', template: '<p>e</p>' })\nexport class EditorComponent {}\n" > "$AG/src/app/editor/editor.component.ts"
+printf "import { Component } from '@angular/core';\n@Component({ selector: 'app-header', template: '<nav></nav>' })\nexport class HeaderComponent {}\n" > "$AG/src/app/shared/header.component.ts"
+printf "import { Component } from '@angular/core';\n@Component({\n  selector: 'app-article-list',\n  template: '<ul></ul>'\n})\nexport class ArticleListComponent {}\n" > "$AG/src/app/shared/article-list.component.ts"
+printf "import { Component } from '@angular/core';\n@Component({ selector: 'app-confirm-dialog', template: '<p>ok?</p>' })\nexport class ConfirmDialogComponent {}\n" > "$AG/src/app/shared/confirm-dialog.component.ts"
+printf "import { Directive } from '@angular/core';\nimport { Component } from '@angular/core';\n@Component({ selector: '[appBadge]', template: '<b></b>' })\nexport class BadgeComponent {}\n" > "$AG/src/app/shared/badge.component.ts"
+printf "import { Component } from '@angular/core';\n@Component({ standalone: true, selector: 'app-standalone', template: '<p>s</p>' })\nexport class StandaloneComponent {}\n" > "$AG/src/app/lazy/standalone.component.ts"
+cat > "$AG/src/app/lazy/lazy-routing.module.ts" <<'EOF'
+import { RouterModule, Routes } from '@angular/router';
+import { LazyPageComponent } from './lazy-page.component';
+const routes: Routes = [{ path: '', component: LazyPageComponent }];
+export const LazyRouting = RouterModule.forChild(routes);
+EOF
+printf "import { Component } from '@angular/core';\n@Component({ selector: 'app-lazy-page', template: '<p>l</p>' })\nexport class LazyPageComponent {}\n" > "$AG/src/app/lazy/lazy-page.component.ts"
+cat > "$AG/src/app/core/api.service.ts" <<'EOF'
+import { Injectable } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
+import { environment } from '../../environments/environment';
+@Injectable({ providedIn: 'root' })
+export class ApiService {
+  constructor(private http: HttpClient) {}
+  get(path: string) { return this.http.get(`${environment.api_url}${path}`); }
+  post(path: string, body: object = {}) {
+    return this.http.post(
+      `${environment.api_url}${path}`, body);
+  }
+}
+EOF
+cat > "$AG/src/app/core/articles.service.ts" <<'EOF'
+import { Injectable } from '@angular/core';
+import { ApiService } from './api.service';
+@Injectable({ providedIn: 'root' })
+export class ArticlesService {
+  constructor(private apiService: ApiService) {}
+  get(slug: string) { return this.apiService.get('/articles/' + slug); }
+  // this.apiService.get('/commented-out')
+  save(a: { slug: string }) { return this.apiService.post(`/articles/${a.slug}/favorite`); }
+  link() { return 'https://example.invalid/docs'; }
+}
+EOF
+cat > "$AG/src/app/core/user.service.ts" <<'EOF'
+import { Injectable, inject } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
+@Injectable({ providedIn: 'root' })
+export class UserService {
+  private readonly http = inject(HttpClient);
+  private readonly playerUrl = `${environment.base}/me/player`;
+  private cache = new Map<string, string>();
+  login(c: object) {
+    return this.http
+      .post<{ user: object }>("/users/login", { user: c });
+  }
+  skipTrack() { return this.http.post(`${this.playerUrl}/next`, {}); }
+  peek() { return this.cache.get('/not-http'); }
+  saveToken(t: string) { window.localStorage.setItem('jwt', t); }
+}
+EOF
+cat > "$AG/src/app/home/home.component.ts.bak" <<'EOF'
+this.http.get('/backup-file')
+EOF
+cat > "$AG/src/app/core/user.service.spec.ts" <<'EOF'
+const req = httpMock.expectOne('/users/login'); http.get('/in-test-file');
+EOF
+printf "this.http.get('/in-node-modules');\n" > "$AG/node_modules/x/index.ts"
+printf "this.http.get('/in-dist');\n" > "$AG/dist/main.ts"
+_agg="$SCRIPT_DIR/playbooks/angular-typescript/gate-snippets.sh"; _ago="$WORK/ng-out"; mkdir -p "$_ago"
+for _s in ep bnd mod list-ep list-bnd list-mod ep-diff bnd-diff list-routes list-ext stack scope idents-endpoint idents-route idents-component idents-table; do
+  bash "$_agg" "$_s" "$AG" > "$_ago/$_s" 2>"$_ago/$_s.err" || true
+done
+ag_has() { LC_ALL=C grep -qE -- "$2" "$_ago/$1" && ok "playbook[angular-typescript]: $3" || ng "★playbook[angular-typescript]: $3 ができていない（$1 に /$2/ が無い）"; }
+ag_not() { LC_ALL=C grep -qE -- "$2" "$_ago/$1" && ng "★playbook[angular-typescript]: $3（$1 に /$2/ がある）" || ok "playbook[angular-typescript]: $3 しない"; }
+ag_in() { awk -v h="$2" 'index($0, "## ") == 1 { f = (index($0, h) > 0); next } f' "$_ago/$1" | LC_ALL=C grep -qE -- "$3" \
+  && ok "playbook[angular-typescript]: $4" || ng "★playbook[angular-typescript]: $4 ができていない（$1 の「$2」の節に /$3/ が無い）"; }
+ag_eq() { [ "$(cat "$_ago/$1")" = "$2" ] && ok "playbook[angular-typescript]: $3" || ng "★playbook[angular-typescript]: $3 ができていない（$1 = $(cat "$_ago/$1")、期待 $2）"; }
+for _s in ep bnd mod ep-diff bnd-diff idents-endpoint; do
+  [ -s "$_ago/$_s.err" ] && ng "★playbook[angular-typescript]: $_s が標準エラーに出力した（$(head -c 200 "$_ago/$_s.err")）" || ok "playbook[angular-typescript]: $_s が標準エラーを出さない"
+done
+# 画面 4 ＝ Home・Editor（2 つのルートで 1 件）・LazyPage（loadChildren の先の forChild）・Standalone（loadComponent が行をまたぐ）
+ag_eq ep 4 'ルート定義が指す部品をファイル単位で一意に数える（同じ部品の 2 ルートは 1 件。forChild の子ルートも読む）'
+ag_has list-ep 'lazy/standalone\.component\.ts$' 'loadComponent の import が次の行にある書き方を読む'
+ag_has list-ep 'lazy/lazy-page\.component\.ts$' 'RouterModule.forChild の子ルートの部品を読む'
+ag_not list-ep 'OldComponent|unresolved' 'コメントアウトしたルートを数え'
+ag_in ep-diff '経路B のみ' 'confirm-dialog\.component\.ts' 'どこにも埋め込まれず、ルートも指さない部品（動的生成の候補）を経路B のみに出す'
+ag_not ep-diff 'header\.component\.ts|article-list\.component\.ts|app\.component\.ts|badge\.component\.ts' '埋め込まれる部品（インライン・複数行の選択子）・起動の部品（index.html）・属性の選択子の部品を経路B に入れ'
+# REST 呼び出し（経路A）5 ＝ articles の get（連結）・save（テンプレート）・user の login（受け手と .post が別の行）・next（フィールドの基点）・
+#   Map の get('/not-http')（経路A は受け手を問わない。bnd-diff の経路A のみに出て、差分で落とす）
+ag_eq bnd 5 'パスを名指しする動詞の呼び出しを数える'
+ag_has list-bnd 'user\.service\.ts:10	post	/users/login' '受け手で行が終わり、次の行が .post( で始まる呼び出しを読む'
+ag_not list-bnd 'commented-out|in-test-file|in-node-modules|in-dist|backup-file' 'コメント・テスト・node_modules・dist・.ts 以外のファイルの呼び出しを数え'
+ag_not list-bnd 'example\.invalid' '文字列を返すだけの行（HTTP の動詞の呼び出しでない）を数え'
+ag_in bnd-diff '経路A のみ' 'user\.service\.ts:13' 'HTTP 以外の受け手の .get("/...")（Map）を経路A のみに出す'
+ag_in bnd-diff '経路B のみ' 'api\.service\.ts:7' 'URL を受け取るラッパーの内部の呼び出しを経路B のみに出す'
+ag_in bnd-diff '経路B のみ' 'api\.service\.ts:9' 'ラッパーの内部で、動詞の括弧で行が終わる呼び出しも経路B に数える'
+ag_in bnd-diff '両方' '^4 件' 'ラッパー経由・HttpClient の直接・inject() の受け手の呼び出しを両方の経路で突き合わせる'
+ag_has idents-endpoint '^/me/player/next$' 'フィールドの基点（同じファイルの代入）を展開してパスを綴る'
+ag_has idents-endpoint '^/articles/\{slug\}/favorite$' 'テンプレート文字列の ${a.slug} を {slug} と綴る'
+ag_has idents-endpoint '^/articles$' '連結で作るパスは文字列の部分（末尾の / を除く）を出す'
+ag_has idents-route '^editor/:slug$' 'ルートのパスを出す'
+ag_not idents-route '^\*\*$|^$' 'ワイルドカードと空のパスを識別子に出'
+ag_has idents-component '^EditorComponent$' '画面の部品のクラス名を出す'
+ag_eq idents-table 'jwt' 'ブラウザの保存域のキー（setItem の第 1 引数）を持続データの名前として出す'
+ag_eq mod 2 'angular.json の projects を、値がオブジェクトでも文字列（Nx）でも数える'
+ag_has list-ext 'user\.service\.ts:14	web-storage' 'Web Storage の境界を拾う'
+ag_has stack '^@angular/core \(package\.json\): ~12\.2\.0$' '版を package.json から読む'
+ag_has stack '^NgModule: 1$' 'NgModule の数を数える'
+ag_eq ep '4' 'node_modules・dist の部品を数えない'
+_age="$WORK/ng-empty"; rm -rf "$_age"; mkdir -p "$_age"
+[ "$(bash "$_agg" ep "$_age")" = unknown ] && [ "$(bash "$_agg" bnd "$_age")" = unknown ] && [ "$(bash "$_agg" mod "$_age")" = unknown ] \
+  && ok "playbook[angular-typescript]: 対象が空なら ep / bnd / mod が unknown を返す" || ng "★playbook[angular-typescript]: 空の対象で unknown を返さない"
+_agl="$WORK/ng-link"; rm -f "$_agl"; ln -s "$AG" "$_agl"
+[ "$(bash "$_agg" ep "$_agl")" = 4 ] && ok "playbook[angular-typescript]: シンボリックリンクで渡しても同じ数を返す" || ng "★playbook[angular-typescript]: シンボリックリンクで渡すと数が変わる（$(bash "$_agg" ep "$_agl")）"
+[ "$(SCAN_EXCLUDE='^\./src/app/core/' bash "$_agg" bnd "$AG")" = unknown ] && ok "playbook[angular-typescript]: SCAN_EXCLUDE で外したディレクトリを数えない" || ng "★playbook[angular-typescript]: SCAN_EXCLUDE が効かない"
+# 反証レビューで見つけた書き方（2026-12-02）: 注釈を挟む呼び出し・基点が先の連結・httpResource・型の無いルートの配列・
+# テスト/Storybook/モックの除外・総称の CRUD の区切りの "/"・angular.json と workspace.json の両方・mod の終了コード
+AG2="$WORK/ng-fx2"; rm -rf "$AG2"; mkdir -p "$AG2/src/app" "$AG2/src/mocks"
+printf '{ "projects": { "a": {}, "b": {} } }\n' > "$AG2/angular.json"
+printf '{ "projects": { "a": {}, "b": {} } }\n' > "$AG2/workspace.json"
+cat > "$AG2/src/app/user.store.ts" <<'EOF2'
+export class UserStore {
+  constructor(private http: HttpClient) {}
+  user = httpResource<User>(() => `/api/users/${this.id()}`);
+  save(u: User) {
+    return this.http.post(
+      // create
+      '/api/users', u);
+  }
+  remove(id: string) { return this.http.delete(environment.apiUrl + '/api/users/' + id); }
+}
+EOF2
+printf "export class CrudService { constructor(private http: HttpClient, private endpoint: string) {}\n  remove(id: string) { return this.http.delete(this.endpoint + '/' + id); } }\n" > "$AG2/src/app/crud.service.ts"
+printf "import { HomeComponent } from './home.component';\nexport const routes = [{ path: 'home', component: HomeComponent }];\n" > "$AG2/src/app/app.routes.ts"
+printf "@Component({ selector: 'app-home', template: '' })\nexport class HomeComponent {}\n" > "$AG2/src/app/home.component.ts"
+printf "@Component({ selector: 'app-host', template: '' })\nexport class HostTestComponent {}\nconst r = provideRouter([{ path: 't', component: HostTestComponent }]);\nhttp.get('/api/in-test');\n" > "$AG2/src/app/host.test.ts"
+printf "export default { decorators: [RouterModule.forRoot([{ path: 's', component: HomeComponent }])] };\n" > "$AG2/src/app/home.stories.ts"
+printf "export const handlers = [http.get('/api/mocked', () => null)];\n" > "$AG2/src/mocks/handlers.ts"
+_ag2b=$(bash "$_agg" list-bnd "$AG2" 2>/dev/null)
+printf '%s\n' "$_ag2b" | grep -q 'user\.store\.ts:3	resource	/api/users/' && ok "playbook[angular-typescript]: httpResource の URL を経路A で読む" || ng "★playbook[angular-typescript]: httpResource を数えない"
+printf '%s\n' "$_ag2b" | grep -q 'user\.store\.ts:5	post	/api/users' && ok "playbook[angular-typescript]: 注釈の行を挟んで次の行にあるパスを読む" || ng "★playbook[angular-typescript]: 注釈の行で行をまたぐ呼び出しを落とす"
+printf '%s\n' "$_ag2b" | grep -q 'user\.store\.ts:9	delete	.*/api/users/' && ok "playbook[angular-typescript]: 基点が先の連結（environment.apiUrl + '/x'）のパスを読む" || ng "★playbook[angular-typescript]: 基点が先の連結を落とす"
+printf '%s\n' "$_ag2b" | grep -q 'crud\.service\.ts' && ng "★playbook[angular-typescript]: 区切りの '/' だけの連結（総称の CRUD の内部）をパスの名指しと数える" || ok "playbook[angular-typescript]: 区切りの '/' だけの連結をパスの名指しと数えない"
+printf '%s\n' "$_ag2b" | grep -qE 'in-test|mocked' && ng "★playbook[angular-typescript]: テスト・モックの呼び出しを数える" || ok "playbook[angular-typescript]: *.test.ts・mocks/ の呼び出しを数えない"
+_ag2d=$(bash "$_agg" bnd-diff "$AG2" 2>/dev/null)
+printf '%s\n' "$_ag2d" | grep -qx '3 件' && printf '%s\n' "$_ag2d" | grep -q 'crud\.service\.ts:2$' \
+  && ok "playbook[angular-typescript]: httpResource を経路B でも数え（両方 3 件）、CRUD の内部を「経路B のみ」に出す" \
+  || ng "★playbook[angular-typescript]: bnd-diff が期待と違う: $(printf '%s' "$_ag2d" | tr '\n' ' ')"
+[ "$(bash "$_agg" ep "$AG2" 2>/dev/null)" = 1 ] && ok "playbook[angular-typescript]: 型の無い routes の配列を読み、テスト・Storybook のルートを数えない" || ng "★playbook[angular-typescript]: ep が 1 でない（$(bash "$_agg" ep "$AG2" 2>/dev/null)。型の無い routes の配列・*.test.ts・*.stories.ts）"
+_ag2m=$(bash "$_agg" mod "$AG2" 2>/dev/null); _ag2rc=$?
+[ "$_ag2m" = 2 ] && [ "$_ag2rc" -eq 0 ] && ok "playbook[angular-typescript]: angular.json と workspace.json の両方があっても二重に数えず、exit 0" || ng "★playbook[angular-typescript]: mod = ${_ag2m}（rc=${_ag2rc}）。期待 2・rc=0"
+rm -rf "$AG2"; unset AG2 _ag2b _ag2d _ag2m _ag2rc
+rm -rf "$AG" "$_ago" "$_age" "$_agl"
+unset AG _agg _ago _age _agl _s
 
 # --- Struts 1 ＋ EJB 2.x の Playbook（java-struts1-ejb2）の走査が「拾うべきもの」と「拾ってはいけないもの」を区別すること ---
 # 【なぜ検査するか】このスタックの分母は Java のコードでなく配備記述子（struts-config.xml / ejb-jar.xml / web.xml / ベンダの記述子）か
