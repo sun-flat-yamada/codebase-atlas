@@ -6,6 +6,14 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ## [Unreleased]
 
+### Added
+
+- Playbook `angular-typescript` for Angular SPAs (Angular CLI 6+ and Nx, NgModule and standalone): screens from
+  the route definitions (`component`, `loadComponent`, `loadChildren`) cross-checked against components no
+  template embeds, REST calls (`HttpClient`, URL-taking wrappers, `httpResource`) by two paths, workspace
+  projects including Nx's string entries, and identifiers for G-IDENT. Measured on RealWorld (Angular 12, 17, 21)
+  and angular-spotify (Angular 12, Nx).
+
 ### Fixed
 
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
