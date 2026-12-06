@@ -7,7 +7,7 @@ Playbook が提供する「分母の定義」。init.sh が `spec-extraction/01-
 angular-spotify（Angular 12.1.1・Nx の 73 プロジェクト）で実測検証済み（2026-12-02）。
 -->
 
-- **対象スタック**: TypeScript ＋ Angular 2〜21 の SPA（Angular CLI または Nx のワークスペース）。
+- **対象スタック**: TypeScript ＋ Angular 6〜21 の SPA（Angular CLI または Nx のワークスペース）。
   NgModule 方式（Angular 14 以前の主流）と standalone 方式（15 以降。19 から既定）の両方、
   ルーターは `RouterModule.forRoot/forChild` と `provideRouter` の両方、HTTP は `HttpClient`（直接・自前のラッパー経由）
 - **適用判定**: `grep -lE '"@angular/core"' <src>/package.json` が 1 件、かつ `ls <src>/angular.json <src>/workspace.json <src>/nx.json` のどれかがある

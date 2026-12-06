@@ -1299,6 +1299,8 @@ if [ -d "$_KREPO" ]; then
       bash -c '! LC_ALL=C grep -qE "for _leftover in .*(kiro|claude)" "$1" && LC_ALL=C grep -q "PLACED_PATHS" "$1"' _ "$SCRIPT_DIR/apply-host.sh"
     check "切り替え後: HOST-APPLIED に 2 件目が追記される（append-only）" \
       bash -c "[ \$(grep -cE '^[0-9]{4}-' '$_KREPO/spec-extraction/docs/knowledge/HOST-APPLIED') -ge 2 ]"
+    check "切り替え後: HOST-APPLIED の第 4 列に FRAMEWORK-VERSION のコメント行が混入しない" \
+      bash -c "awk '/^[0-9]{4}-/ { if (\$4 == \"\" || substr(\$4, 1, 1) == \"#\") exit 1 }' '$_KREPO/spec-extraction/docs/knowledge/HOST-APPLIED' && [ -s '$_KREPO/spec-extraction/docs/knowledge/HOST-APPLIED' ]"
     # 【生成物に触らない】specs/ に変更が無いこと。ここが崩れると作業中のリポジトリに使えない
     _spec_dirty=$( ( cd "$_KREPO" && git status --porcelain -- specs 2>/dev/null ) | head -3 )
     [ -z "$_spec_dirty" ] \

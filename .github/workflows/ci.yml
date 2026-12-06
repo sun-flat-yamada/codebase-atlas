@@ -44,9 +44,9 @@ jobs:
           ruff format --check tools scripts tests
       - name: Shell syntax
         run: |
-          for f in init.sh apply-host.sh next-id.sh selftest.sh templates/gates.sh hosts/*.sh hosts/*/*.sh playbooks/*/gate-snippets.sh; do
+          while IFS= read -r f; do
             bash -n "$f" || { echo "::error file=$f::bash syntax error"; exit 1; }
-          done
+          done < <(git ls-files '*.sh')
 
   selftest:
     name: Framework selftest

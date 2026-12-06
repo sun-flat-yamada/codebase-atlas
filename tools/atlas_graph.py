@@ -469,11 +469,21 @@ def not_in_graph_by_ext(all_files: list[str], graph_files: set[str]) -> dict[str
     return result
 
 
+def load_build_info(path: Path) -> dict[str, object]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise InputError(f"build-info.json の JSON が壊れています: {path}: {e}") from e
+    if not isinstance(data, dict):
+        raise InputError(f"build-info.json は JSON オブジェクトである必要があります: {path}")
+    return data
+
+
 def cmd_inventory(args: argparse.Namespace) -> int:
     graph_path = resolve_graph_path(Path(args.graph))
     graph = load_graph(graph_path)
     info_path = graph_path.parent.parent / BUILD_INFO
-    build_info = json.loads(info_path.read_text(encoding="utf-8")) if info_path.is_file() else None
+    build_info = load_build_info(info_path) if info_path.is_file() else None
     text = render_inventory(graph, args.depth, compile_exclude(args.exclude), build_info)
     if args.output:
         Path(args.output).write_text(text, encoding="utf-8", newline="\n")
@@ -646,8 +656,8 @@ def cmd_stale(args: argparse.Namespace) -> int:
     info_path = Path(args.graph_dir) / BUILD_INFO
     if not info_path.is_file():
         raise InputError(f"build-info.json がありません: {info_path}（先に build を実行してください）")
-    info = json.loads(info_path.read_text(encoding="utf-8"))
-    current, dirty = source_state(Path(args.source))
+    info = load_build_info(info_path)
+    current, dirty = source_state(Path(native_path(args.source)))
     built = info.get("source_commit")
     if built != current:
         print(f"STALE: graph was built at {built}, source HEAD is {current}")
