@@ -374,5 +374,55 @@ class BuildGuardTest(unittest.TestCase):
         self.assertFalse((Path(t) / "out").exists())
 
 
+class BuildInfoTest(unittest.TestCase):
+    def test_stale_rejects_corrupt_build_info_with_exit_2(self):
+        with tempfile.TemporaryDirectory() as t:
+            gdir = Path(t) / "graph"
+            gdir.mkdir()
+            (gdir / "build-info.json").write_text("{broken json", encoding="utf-8")
+            rc, _, err = run("stale", "--graph-dir", str(gdir), "--source", t)
+        self.assertEqual(rc, 2)
+        self.assertIn("build-info.json", err)
+
+    def test_stale_rejects_non_object_build_info_with_exit_2(self):
+        with tempfile.TemporaryDirectory() as t:
+            gdir = Path(t) / "graph"
+            gdir.mkdir()
+            (gdir / "build-info.json").write_text("[]", encoding="utf-8")
+            rc, _, err = run("stale", "--graph-dir", str(gdir), "--source", t)
+        self.assertEqual(rc, 2)
+        self.assertIn("JSON オブジェクト", err)
+
+    def test_inventory_rejects_corrupt_build_info_with_exit_2(self):
+        with tempfile.TemporaryDirectory() as t:
+            gdir = Path(t) / "graph"
+            out = gdir / "graphify-out"
+            out.mkdir(parents=True)
+            shutil.copy(GRAPH, out / "graph.json")
+            (gdir / "build-info.json").write_text("{broken", encoding="utf-8")
+            rc, _, err = run("inventory", "--graph", str(out / "graph.json"))
+        self.assertEqual(rc, 2)
+        self.assertIn("build-info.json", err)
+
+    def test_stale_normalizes_source_with_native_path(self):
+        with tempfile.TemporaryDirectory() as t:
+            gdir = Path(t) / "graph"
+            gdir.mkdir()
+            (gdir / "build-info.json").write_text(json.dumps({"source_commit": "abc123"}), encoding="utf-8")
+            seen: list[str] = []
+            orig_native = atlas_graph.native_path
+            orig_state = atlas_graph.source_state
+            try:
+                atlas_graph.native_path = lambda p: (seen.append(p), p)[1]  # type: ignore[assignment]
+                atlas_graph.source_state = lambda _p: ("abc123", False)  # type: ignore[assignment]
+                rc, out, _ = run("stale", "--graph-dir", str(gdir), "--source", "/c/Users/demo/src")
+            finally:
+                atlas_graph.native_path = orig_native
+                atlas_graph.source_state = orig_state
+        self.assertEqual(rc, 0)
+        self.assertIn("FRESH: abc123", out)
+        self.assertEqual(seen, ["/c/Users/demo/src"])
+
+
 if __name__ == "__main__":
     unittest.main()

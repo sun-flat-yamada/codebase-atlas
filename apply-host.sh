@@ -140,7 +140,7 @@ if [ ! -f "$APPLIED_LOG" ]; then
 # 書式: <日付> <ホスト> <対応レベル> <適用時のフレームワーク版>
 EOF
 fi
-FW_VER="$(head -1 "$WROOT/docs/knowledge/FRAMEWORK-VERSION" 2>/dev/null | tr -d '\r' || true)"
+FW_VER="$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
 printf '%s %s %s %s\n' "$(date +%Y-%m-%d)" "$HOST_NAME" "${HOST_LEVEL:-unknown}" "${FW_VER:-unknown}" \
   >> "$APPLIED_LOG"
 echo "  recorded : spec-extraction/docs/knowledge/HOST-APPLIED"

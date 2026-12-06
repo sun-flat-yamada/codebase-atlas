@@ -14,7 +14,7 @@
 #     └── spec-extraction/            作業アセット（生成パイプラインの各段: 取り込み・コードグラフ・分析・監査・worklog）
 #
 # 使い方:
-#   ./init.sh <source-path> <spec-name> [purpose] [--playbook <name|path>] [--host <name|path>]
+#   ./init.sh <source-path> <spec-name> [purpose] [--playbook <name|path>] [--host <name|path>] [--code-graph-tool graphify|none]
 #     <source-path> : 解析対象ソースのパス
 #     <spec-name>   : ブランチ名サフィックス / 出力の識別子
 #                     例: order-system → ブランチ spec/order-system
@@ -86,7 +86,7 @@ while [ $# -gt 0 ]; do
       done
       exit 0 ;;
     -h|--help)
-      echo "Usage: $0 <source-path> <spec-name> [purpose] [--playbook <name|path>] [--host <name|path>]"
+      echo "Usage: $0 <source-path> <spec-name> [purpose] [--playbook <name|path>] [--host <name|path>] [--code-graph-tool graphify|none]"
       echo "  purpose （完了条件が変わる。省略時は対話選択・既定 rebuild）:"
       echo "    maintenance  保守理解のみ    / rebuild 層なし / 密度は警告のみ"
       echo "    evaluation   評価・見積り    / rebuild 骨子   / 密度は警告のみ"
@@ -117,7 +117,7 @@ SPEC_NAME="${2:-}"
 PURPOSE="${3:-}"
 
 if [ -z "$SRC" ] || [ -z "$SPEC_NAME" ]; then
-  echo "Usage: $0 <source-path> <spec-name> [purpose: maintenance|evaluation|rebuild] [--playbook <name|path>] [--host <name|path>]"
+  echo "Usage: $0 <source-path> <spec-name> [purpose: maintenance|evaluation|rebuild] [--playbook <name|path>] [--host <name|path>] [--code-graph-tool graphify|none]"
   echo "  例: $0 /path/to/legacy-order-system order-system rebuild --playbook java-jaxrs-jpa"
   echo "  --list-playbooks で利用可能な Playbook を、--list-hosts で利用可能なホストを確認できます"
   echo "  併用: --playbook <アプリ側> --playbook <DB 側>（例: --playbook csharp-winforms-adonet --playbook oracle-plsql）"

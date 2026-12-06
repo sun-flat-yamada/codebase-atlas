@@ -63,7 +63,7 @@ Phase の完了条件は「AI が完了と言ったこと」ではなく「**`ba
 
 | | 場所 | やること |
 |---|---|---|
-| **セッション 1** | `reverse-spec-flow/`（このフレームワーク） | `./init.sh` を実行するだけ。**ここで解析作業を始めてはいけない** |
+| **セッション 1** | `codebase-atlas/`（このフレームワーク） | `./init.sh` を実行するだけ。**ここで解析作業を始めてはいけない** |
 | **セッション 2 以降** | `<product>-spec/`（ルートで開く。`spec-extraction/` で開かない） | `spec-extraction/AGENTS.md` のプレースホルダーを埋め、Phase 0 から実作業 |
 
 分ける理由は、AI に読ませる文書とカレントディレクトリを混ぜないため。フレームワーク本体の
@@ -112,11 +112,12 @@ Phase の完了条件は「AI が完了と言ったこと」ではなく「**`ba
   ——判定結果は同じなので、**遅いだけで間違った結論は出ない**。
 
 ```bash
-./init.sh <解析対象のパス> <spec-name> [purpose] [--playbook <name|path>] [--host <name|path>]
+./init.sh <解析対象のパス> <spec-name> [purpose] [--playbook <name|path>] [--host <name|path>] [--code-graph-tool graphify|none]
 ```
 
 `--host` は使う AI ツール（省略時は `claude-code`）。対応ホストと対応レベルは
 [README の「対応している AI ツール」](../README_ja.md#対応している-ai-ツール) を参照。
+`--code-graph-tool` はコードグラフの 2 つ目の数え方（省略時は `graphify`、未導入の場合は `none`。詳細は [docs/graphify-integration.md](graphify-integration.md)）。
 
 ### purpose — 「どこまで作るか」のプリセット
 
