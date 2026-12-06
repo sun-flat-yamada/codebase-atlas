@@ -415,13 +415,13 @@ class BuildInfoTest(unittest.TestCase):
             try:
                 atlas_graph.native_path = lambda p: (seen.append(p), p)[1]  # type: ignore[assignment]
                 atlas_graph.source_state = lambda _p: ("abc123", False)  # type: ignore[assignment]
-                rc, out, _ = run("stale", "--graph-dir", str(gdir), "--source", "/c/Users/demo/src")
+                rc, out, _ = run("stale", "--graph-dir", str(gdir), "--source", "/c/Users/me/src")
             finally:
                 atlas_graph.native_path = orig_native
                 atlas_graph.source_state = orig_state
         self.assertEqual(rc, 0)
         self.assertIn("FRESH: abc123", out)
-        self.assertEqual(seen, ["/c/Users/demo/src"])
+        self.assertEqual(seen, ["/c/Users/me/src"])
 
 
 if __name__ == "__main__":
