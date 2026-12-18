@@ -99,6 +99,27 @@ python3 spec-extraction/tools/atlas_graph.py build    # graphify でコードグ
 以降の進め方は [how-it-works.md](how-it-works.md) と同じです。仕様リポジトリは
 `/workspaces/work/target-spec`（PC では `ATLAS_WORK` の中の `target-spec`）にあります。
 
+### 4. ビルドの仕組みと構成を確定する
+
+ビルドの仕組みと構成の数は事前に決めず、セットアップ時に調べて人に確認し、確定したものを記録します
+（[designs/configuration-views.md](designs/configuration-views.md#セットアップ時の調査と確定)）。
+調べる道具（`survey`）は段階 2 で用意する予定で、それまでは次の手作業で同じ流れを踏みます。
+
+```bash
+cd /workspaces/work/target
+# ビルドの仕組みの手がかり
+git ls-files | grep -E '(^|/)(CMakeLists\.txt|CMakePresets\.json|Makefile|[^/]*\.mk|configure\.ac|Kconfig|[^/]*_defconfig|meson\.build|BUILD(\.bazel)?|tsconfig[^/]*\.json)$'
+# CI に並んでいるビルドの構成
+git ls-files .github/workflows .gitlab-ci.yml Jenkinsfile 2>/dev/null | xargs -r grep -n -A6 'matrix'
+# よく出る条件マクロの上位
+git ls-files '*.c' '*.h' '*.cc' '*.cpp' '*.hpp' | xargs -r grep -hoE '^[[:space:]]*#[[:space:]]*(if|ifdef|ifndef|elif)[^/]*' \
+  | grep -oE '[A-Z_][A-Z0-9_]{2,}' | grep -vE '^(defined|IF|ELIF)$' | sort | uniq -c | sort -rn | head -30
+```
+
+1. 結果を `00-ingestion/configurations.candidates.md` に書く（見つけたファイルの `path:line`、構成の候補、おすすめ）。
+2. 人に確認してもらい、対象にする構成・名前・意味を決める。
+3. 決まったものを `00-ingestion/configurations.md` に書き、外した候補とその理由を ADR に残す。
+
 ## C/C++ の `compile_commands.json` を作る
 
 構成ビュー（[designs/configuration-views.md](designs/configuration-views.md)）と clangd は、構成ごとの

@@ -28,7 +28,7 @@ codebase-atlas は、既存のソースコードから根拠付きの仕様（`s
 flowchart TB
   T["解析対象<br/>読み取り専用（SB-5）"] --> P0
   subgraph local["手元で決定的に（コードは外に出ない）"]
-    P0["Phase 0 断面と構成を固定<br/>scope.md・configurations.md"]
+    P0["Phase 0 断面と構成を固定<br/>構成は調査 → 人の確認 → 記録<br/>scope.md・configurations.md"]
     CV["構成ビュー<br/>pp-trace"]
     IX1["広い索引<br/>graphify（GP-108）"]
     IX2["精密な索引<br/>clangd・tsserver"]
@@ -190,7 +190,8 @@ flowchart LR
    この提案は「常駐サービスや DB を持ち込まず、1 回の走行はローカルのコマンドとファイルで完結する」形に留めている。
 2. **AI 用バンドルの置き場。** 仕様リポジトリの中（`ai-knowledge/`）か、解析対象のリポジトリに置く
    AGENTS.md・Skills として配るか。
-3. **対象のビルドの仕組みと構成の数。** CMake・Make・Kconfig・独自のどれか、名前の付いた構成がいくつあるか。
+3. ~~対象のビルドの仕組みと構成の数~~ → **決定済み**（2026-12-18）: 事前には決めず、対象のセットアップ時に
+   機構が調べて候補を出し、人が確認して確定・記録する（[configuration-views.md](configuration-views.md#セットアップ時の調査と確定)）。
 4. ~~送り先の許可リスト~~ → **決定済み**（2026-12-18）: 生成は Claude を既定、GitHub Copilot CLI を補助とする。
    残るのは使うモデルの名前を `gate-config.env` にどう書くかだけ。
 5. **解析用コンテナのイメージを配るか。** 今は各自がビルドする（初回 10 分前後）。GitHub Container Registry に
