@@ -17,7 +17,9 @@
   LLM に構成ごとの違いを答えさせた評価では、構成レベルの再現率が 52% にとどまった（arXiv 2601.16755）。
 - 行番号を変えないので、仕様の根拠 `path:line`（`GP-4`）は**解析対象の原典の行**をそのまま指す。
   展開後のコード（`clang -E` の出力）を正本にしない。マクロ展開で行が変わり、根拠が原典に戻れないため。
-- 構成の一覧と条件は人が決めて `00-ingestion/` に固定する。どの構成を対象にするかは分母を決める判断なので、
+- ビルドの仕組み（CMake・Make・Kconfig・独自）と構成の一覧は、**対象のセットアップ時に機構が調べて候補を出し、
+  人が確認して確定し、記録する**（2026-12-18 決定。[セットアップ時の調査と確定](#セットアップ時の調査と確定)）。
+  確定したものは `00-ingestion/` に固定する。どの構成を対象にするかは分母を決める判断なので、
   後から縮めるのは HOLD-1（`GP-106`）に当たる。
 
 ## 調べてわかったこと
@@ -40,7 +42,8 @@
 
 ```mermaid
 flowchart TB
-  A["① 構成の一覧を決める<br/>configurations.md（名前・ビルドのオプション・意味）"] --> B
+  S["⓪ セットアップ時に調べる<br/>ビルドの仕組みと構成の候補（決定的な走査）"] --> A
+  A["① 人が確認して確定・記録<br/>configurations.md・configurations.lock.json"] --> B
   B["② 構成ごとに compile_commands.json を作る<br/>CMake / bear（作業フォルダで）"] --> C
   C["③ 翻訳単位ごとに pp-trace を動かす<br/>If / Elif / Else / Endif / SourceRangeSkipped"] --> D
   D["④ 通らなかった範囲を元の行で記録<br/>views/構成名/skipped.json"] --> E
@@ -51,8 +54,9 @@ flowchart TB
   U -.-> E
 ```
 
-1. **構成の一覧を決める。** `00-ingestion/configurations.md` に、構成名・ビルドのオプション（`-D`・CMake の変数・
-   Kconfig の `.config`）・その構成が表す製品や用途を書く。断面のコミット（`scope.md`）と対にする。
+1. **構成の一覧を確定する。** セットアップ時の調査（次の節）で出た候補を人が確認し、
+   `00-ingestion/configurations.md` に、構成名・ビルドのオプション（`-D`・CMake の変数・Kconfig の `.config`）・
+   その構成が表す製品や用途を書く。断面のコミット（`scope.md`）と対にする。
 2. **構成ごとに `compile_commands.json` を作る。** 置き場は作業フォルダ（解析対象の外。`SB-5`）。
 3. **翻訳単位ごとに pp-trace を動かす。** `compile_commands.json` の各項目のコマンドで
    `pp-trace --callbacks=If,Elif,Else,Endif,SourceRangeSkipped <file> -- <フラグ>` を実行する。
@@ -123,11 +127,77 @@ Angular の `environment.*.ts` の差し替え、Vue のコンパイル時フラ
 構成ごとにビルドの設定から定数の値を取り出し、`if (FEATURE_X)` の到達できない枝を同じ形式の
 `skipped.json` に書き出す。言語ごとの取り出し方は Playbook（`GP-105`）の `practices.md` に置く。
 
+
+## セットアップ時の調査と確定
+
+対象のビルドの仕組みと構成の数は、プロジェクトごとに違い、事前には決めない（2026-12-18 決定）。
+**セットアップ時に機構が調べて候補を出し、人に確認を依頼し、確定したものを記録する。** 自律走行に入る前の
+最初の 1 回だけ人が関わる場面で、走行中には聞かない（[scale-and-autonomous-run.md](scale-and-autonomous-run.md) の
+「人が関わる場所」の初期化）。
+
+```mermaid
+sequenceDiagram
+  participant M as 機構（決定的な走査）
+  participant H as 人
+  participant R as 仕様リポジトリ
+  M->>M: ビルドの仕組みを見分ける（ファイルの有無と中身）
+  M->>M: 構成の候補を集める（プリセット・defconfig・CI の行列など）
+  M->>R: 候補を書く<br/>00-ingestion/configurations.candidates.md
+  M->>H: 確認を依頼（見分けた根拠・候補・おすすめ・決めること）
+  H->>R: 採否・名前・意味を返す
+  M->>R: 確定を記録<br/>configurations.md・configurations.lock.json・ADR
+  Note over M,R: ここから先は自律走行。構成を減らすのは HOLD-1
+```
+
+### 調べること
+
+調査は解析対象を読むだけで、ビルドは走らせない（`SB-5`）。結果には見つけたファイルの `path:line` を根拠として付ける。
+
+| 見分けるもの | 手がかり | 候補の取り方 |
+|-------------|---------|-------------|
+| CMake | `CMakeLists.txt`・`CMakePresets.json` | プリセットの `configurePresets`、`option()` と `CMAKE_BUILD_TYPE` の値 |
+| Kconfig | `Kconfig`・`*_defconfig`・`.config` | `configs/` などにある defconfig の一覧 |
+| Make 系 | `Makefile`・`*.mk`・`configure.ac` | `ifeq`/`ifdef` で切り替わる変数、`configure` の `--enable-*` |
+| その他のビルド | `meson.build`・`BUILD`/`BUILD.bazel`・`SConstruct`・独自のスクリプト | 見分けられたものだけ記録し、独自のものは人に聞く |
+| TypeScript | `tsconfig*.json`・`package.json` の `scripts` | 複数の `tsconfig` や環境変数での切り替え |
+| CI | `.github/workflows/*`・`.gitlab-ci.yml`・`Jenkinsfile` | ビルドの行列（`matrix`）に並ぶ構成 |
+| 条件の多さ | `#if`/`#ifdef` に出てくるマクロ | よく出るマクロの上位と、どの候補で値が決まるか |
+
+### 人に確認を依頼すること
+
+- 見分けたビルドの仕組み（複数あればどれが正本か）。
+- 構成の候補のうち、どれを対象にするか。候補ごとに、見つけた根拠・おおよその翻訳単位の数・おすすめを添える。
+- 各構成の名前と、表す製品や用途。
+- 候補に無い構成（社内の手順書にだけある、など）があれば、そのビルドのオプション。
+
+聞き方は Decision Queue と同じ形（候補・おすすめ・根拠・決めること）にする。人が答えるまで、調査で
+確かなこと（ビルドの仕組みの判別、候補の一覧）は先に進め、構成ごとの処理（② 以降）だけを待たせる。
+
+### 記録すること
+
+| ファイル | 中身 |
+|---------|------|
+| `00-ingestion/configurations.candidates.md` | 調査の結果（候補と根拠）。確定後も残し、何を見て決めたかを追えるようにする |
+| `00-ingestion/configurations.md` | 確定した構成の一覧（名前・ビルドのオプション・意味）。人が読む正本 |
+| `<作業フォルダ>/views/configurations.lock.json` | 機械が読む形。構成名 → ビルドのオプション・断面コミット・道具の版 |
+| ADR | 対象から外した候補と、その理由（後から足すときの手がかり） |
+
+確定した一覧から構成を減らすのは分母を縮める判断なので HOLD-1（`GP-106`）として扱う。足すのは
+次の自律走行で取り込む（差分更新の対象が増えるだけで、既存の結果は変わらない）。
+
+### セットアップ手順への組み込み
+
+- 調査は段階 2 の構成ビュー生成器と同じ道具（`tools/`、Python 標準ライブラリ）に `survey` として置く予定。
+- `init.sh` は、最後に出す「次のステップ」に、Phase 0 の最初の作業として調査と確認を足す。
+  Phase 0 の手順書（取り込み・スコープ確定）にも同じ手順を書く。
+- 道具ができるまでは、解析用コンテナの手順（[analysis-devcontainer.md](../analysis-devcontainer.md) の
+  「ビルドの仕組みと構成を確定する」）にある手作業で同じ流れを踏む。
+
 ## 既存の仕組みとのつなぎ方
 
 | 既存の仕組み | 変えること |
 |--------------|-----------|
-| `00-ingestion/scope.md`（断面） | 対象の構成の一覧（`configurations.md`）を足す |
+| `00-ingestion/scope.md`（断面） | 対象の構成の一覧（`configurations.md`）と調査の結果（`configurations.candidates.md`）を足す |
 | `GP-108` graphify | 構成ビューに対して動かし、構成ごとの分母を作る。`G-GRAPHIFY` は「どれかの構成で通るファイル」を分母にする |
 | `GP-2` コードグラフ | ノードに「成り立つ構成」の列を足す（全構成なら `all`） |
 | `GP-4` 根拠 `path:line` | 原典の行のまま（構成ビューは行が同じなのでそのまま書ける） |
@@ -135,7 +205,7 @@ Angular の `environment.*.ts` の差し替え、Vue のコンパイル時フラ
 
 ## 決めておきたいこと
 
-- 対象のビルドの仕組み（CMake・Make・Kconfig・独自）と、名前の付いた構成の数。
+- ~~対象のビルドの仕組み（CMake・Make・Kconfig・独自）と、名前の付いた構成の数。~~ **決定済み（2026-12-18）:** セットアップ時に調べて人が確認し、確定・記録する（[セットアップ時の調査と確定](#セットアップ時の調査と確定)）。
 - 構成ビュー生成器を codebase-atlas に同梱するか（`tools/` に Python 標準ライブラリで置く案。
   CLAUDE.md の「Python は 2 つに限る」の記述も合わせて変える）。
 
