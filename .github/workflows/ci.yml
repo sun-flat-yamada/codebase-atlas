@@ -87,3 +87,14 @@ jobs:
           git config --global init.defaultBranch main
       - name: Run the pipeline on the sample source
         run: bash scripts/ci-graphify-e2e.sh
+
+  analysis-container:
+    name: Analysis container (build -> atlas-verify-tools)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the image (.devcontainer/Dockerfile; not pushed)
+        run: docker build -t codebase-atlas-analysis:ci .devcontainer
+      - name: Check the tools and the configuration-view prerequisites
+        run: docker run --rm codebase-atlas-analysis:ci atlas-verify-tools

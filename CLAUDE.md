@@ -16,6 +16,9 @@ reverse-spec-flow v2.2.1 を基に、**コードベースの解析手段とし�
 - **graphify は外部の道具**（`uv tool install git+https://github.com/sun-flat-yamada/graphify@<GRAPHIFY_TESTED_REF>`）。同梱しない。
   検証済みのコミットは `tools/atlas_graph.py` の `GRAPHIFY_TESTED_REF` が正本で、CI もそれを入れる。上げるときは結合テストを通してから。
   `gates.sh` は graphify を呼ばず、`atlas_graph.py` で `graph.json` と `code-graph.md` を突き合わせるだけ。
+- **解析用 DevContainer（`.devcontainer/`）は任意の実行環境**で、核心の依存ゼロは変えない。clang 系・bear・Node/TypeScript・graphify を
+  版固定で同梱し、対象コードは読み取り専用で作業フォルダの中に置く。graphify の ref は `GRAPHIFY_TESTED_REF` と一致させる
+  （`tests/test_devcontainer.py` が検査）。版を上げたら `atlas-verify-tools` と CI の `analysis-container` ジョブを通す。手順は `docs/analysis-devcontainer.md`。
 - **プラットフォーム基盤（グラフ DB・ベクター DB・エンベディング）は持たない・要求しない。**「コードグラフ」は
   物理 DB でなく AI が書く Markdown の構造マップ、コード探索はホスト AI ツールに委譲する。基盤が要るのは
   「消費時の検索/chat（将来ポータル）」と「無人自動生成（自動化版）」の 2 局面のみで、いずれもスコープ外。
