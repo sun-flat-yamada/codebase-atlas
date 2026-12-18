@@ -1,0 +1,152 @@
+# Proposal: 条件コンパイルの多いコードで、指定した構成のソースを確定する（構成ビュー）
+
+**状態**: 提案（道具は解析用コンテナに同梱済み。生成器・ゲートは未実装）
+**対象言語**: C・C++ が主。TypeScript のビルド時定数にも同じ考え方を使う
+**関連する規約**: GP-2（コードグラフ）・GP-4（トレーサビリティ）・GP-5（UNKNOWN）・GP-7（スコープ）・GP-9（機械可読）・GP-108（決定的な検算）・SB-1（裏取り）・SB-5（非破壊）
+**全体の設計**: [knowledge-atlas-method.md](knowledge-atlas-method.md)
+
+---
+
+## 結論
+
+**構成ごとに、コンパイラ自身に「通る行・通らない行」を判定させ、元のファイルの行番号を保ったまま
+通らない行を空白に置き換えた「構成ビュー」を作る。** ナレッジの各項目には、その項目が成り立つ構成の条件
+（presence condition）を付ける。
+
+- 判定は**決定的なプログラム**（clang のプリプロセッサだけを動かす）で行い、LLM に任せない。
+  LLM に構成ごとの違いを答えさせた評価では、構成レベルの再現率が 52% にとどまった（arXiv 2601.16755）。
+- 行番号を変えないので、仕様の根拠 `path:line`（`GP-4`）は**解析対象の原典の行**をそのまま指す。
+  展開後のコード（`clang -E` の出力）を正本にしない。マクロ展開で行が変わり、根拠が原典に戻れないため。
+- 構成の一覧と条件は人が決めて `00-ingestion/` に固定する。どの構成を対象にするかは分母を決める判断なので、
+  後から縮めるのは HOLD-1（`GP-106`）に当たる。
+
+## 調べてわかったこと
+
+| 方式 | 何をするか | 長所 | 短所 |
+|------|-----------|------|------|
+| 展開後のコード（`clang -E`） | マクロ・`#include` まで全部展開する | 構成の確定が完全 | 行が変わり原典に戻れない。ファイルが巨大になる |
+| **構成ビュー（提案）** | 通らない範囲だけ空白にする | 原典の行のまま。差分も見やすい | マクロの中身は展開しない（読むときは clangd で補う） |
+| unifdef・coan | 指定したマクロだけで `#if` を部分評価 | ビルドが動かなくても使える | `#include` を追わない。ビルドで決まる定義を知らない |
+| 条件付き解析（TypeChef 系・PatchLens） | 全構成を 1 回で解析し、要素ごとに条件を持つ | 構成の数に依存しない | 道具が研究段階。PatchLens はパッチ単位の判定（Linux で約 89% 成功・1 件 約 47 ms） |
+
+- pp-trace（clang-tools）は `#if`/`#elif` の評価結果（`ConditionValue`）と、通らなかった範囲（`SourceRangeSkipped`）を
+  **元のファイルの行・桁**で出す。解析用コンテナの `atlas-verify-tools` がこれを毎回確かめている。
+- clangd は**最も近い 1 つの** `compile_commands.json` しか使わない。構成を切り替えるには、構成ごとに
+  別のフォルダへ置いてそこを指す。
+- `compile_commands.json` は CMake なら `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`、Make 系なら bear で作る
+  （手順は [analysis-devcontainer.md](../analysis-devcontainer.md)）。
+
+## 処理の流れ
+
+```mermaid
+flowchart TB
+  A["① 構成の一覧を決める<br/>configurations.md（名前・ビルドのオプション・意味）"] --> B
+  B["② 構成ごとに compile_commands.json を作る<br/>CMake / bear（作業フォルダで）"] --> C
+  C["③ 翻訳単位ごとに pp-trace を動かす<br/>If / Elif / Else / Endif / SourceRangeSkipped"] --> D
+  D["④ 通らなかった範囲を元の行で記録<br/>views/構成名/skipped.json"] --> E
+  E["⑤ 構成ビューを作る<br/>通らない行を空白に置き換え・行数は同じ"] --> F
+  F["⑥ 条件の表を作る<br/>行の範囲 → 成り立つ構成の集合"] --> G
+  G["⑦ 索引と分析に使う<br/>graphify・clangd・AI の読解は構成ビューを読む"]
+  H["ビルドが動かない"] -. 代わりに .-> U["unifdef で指定マクロだけ評価<br/>（#include は追わない旨を記録）"]
+  U -.-> E
+```
+
+1. **構成の一覧を決める。** `00-ingestion/configurations.md` に、構成名・ビルドのオプション（`-D`・CMake の変数・
+   Kconfig の `.config`）・その構成が表す製品や用途を書く。断面のコミット（`scope.md`）と対にする。
+2. **構成ごとに `compile_commands.json` を作る。** 置き場は作業フォルダ（解析対象の外。`SB-5`）。
+3. **翻訳単位ごとに pp-trace を動かす。** `compile_commands.json` の各項目のコマンドで
+   `pp-trace --callbacks=If,Elif,Else,Endif,SourceRangeSkipped <file> -- <フラグ>` を実行する。
+   ヘッダの中の範囲も、そのヘッダのパスと行で出てくる。
+4. **通らなかった範囲を記録する。** 同じヘッダが複数の翻訳単位から読まれ、通る範囲が翻訳単位で違うことがある。
+   そのときは「どの翻訳単位でも通らない行」だけを空白にし、食い違いは `include-variance.json` に残す
+   （ヘッダの扱いが翻訳単位で変わること自体が、仕様に書くべき事実になりうる）。
+5. **構成ビューを作る。** 通らない行を空白に置き換えたコピーを `views/<構成>/` に置く。`#if` 行は残し、
+   行数・行の位置は原典と同じにする。翻訳単位に一度も現れないファイル（ビルドに入らないファイル）は
+   `unbuilt.txt` に列挙する。
+6. **条件の表を作る。** 全構成の結果を重ね、行の範囲ごとに「成り立つ構成の集合」を持つ `presence.json` を作る。
+   ナレッジの項目はこの表から presence condition を引く。
+7. **索引と分析に使う。** graphify は構成ビューに対して動かす（構成ごとの分母）。clangd は構成ごとの
+   `compile_commands.json` を指す。AI が読むのも構成ビューで、根拠は原典の `path:line` で書く。
+
+### 置き場とファイルの形（案）
+
+```
+<作業フォルダ>/views/
+  configurations.lock.json          # 構成名 → ビルドのオプション・断面コミット・道具の版
+  <構成名>/
+    compile_commands.json
+    skipped.json                    # { "<相対パス>": [[開始行, 終了行], ...] }
+    include-variance.json           # ヘッダの範囲が翻訳単位で食い違うもの
+    unbuilt.txt                     # どの翻訳単位にも現れないソース
+    src/...                         # 構成ビュー（原典と同じ相対パス・同じ行数）
+  presence.json                     # { "<相対パス>": [{"lines": [a, b], "configs": ["cfgA", "cfgB"]}] }
+```
+
+`presence.json` と `configurations.lock.json` は小さいので仕様リポジトリに入れる。構成ビュー本体は作り直せる
+派生物なので git 管理外にする（`GP-108` の `graphify-out` と同じ扱い）。
+
+## ナレッジ項目の条件の書き方
+
+人間用の仕様（`specs/`）にも AI 用のナレッジにも、構成で変わる記述には条件を付ける。
+
+```yaml
+presence: "cfg-standard || cfg-enterprise"      # 成り立つ構成の集合（configurations.md の名前）
+presence-source: views/presence.json             # 判定の出所（手で書かない）
+```
+
+- 全構成で成り立つものは `presence: all` と書く（省略しない。省略を「全構成」と読ませると、付け忘れが見えなくなる）。
+- 判定できなかった範囲（マクロが外部から渡され値が分からない等）は `🔍 UNKNOWN`（`GP-5`）にし、条件を推測で書かない。
+
+## 構成が多すぎるとき
+
+数百以上の組み合わせがあるとき（Kconfig など）は、全組み合わせを作らない。
+
+1. **製品として出している構成**（リリースの定義・CI のマトリクス）をまず全部取る。これが分母の基本になる。
+2. それ以外のオプションは、`#if` に現れるマクロの一覧（pp-trace の If/Elif から機械的に集める）と照らし、
+   **どの構成でも一度も通らない範囲**を `never-built` として列挙する。これは「どの製品にも入らないコード」で、
+   仕様に書くか、対象外として ADR で外すかを決める（HOLD-1）。
+3. 両方の値が意味を持つオプションは、`allyesconfig`・`allnoconfig` に相当する両端の構成を 1 つずつ足し、
+   範囲の取りこぼしを減らす。
+
+## ビルドが動かないとき
+
+依存ライブラリが無い・古いコンパイラ専用などで `compile_commands.json` が作れないときは、unifdef で
+**指定したマクロだけ**を評価して構成ビューを作る。この場合は次を記録する。
+
+- `#include` を追っていないこと（ヘッダで定義されるマクロの影響が反映されない）。
+- 評価に使ったマクロの一覧と、値を決められなかったマクロの一覧（残った `#if` は両方の可能性として扱う）。
+
+## TypeScript への広げ方
+
+TypeScript には `#if` が無いが、ビルド時に値が決まる定数（Vite・webpack の `define`、Bun の `--define`、
+Angular の `environment.*.ts` の差し替え、Vue のコンパイル時フラグ）で同じことが起きる。
+構成ごとにビルドの設定から定数の値を取り出し、`if (FEATURE_X)` の到達できない枝を同じ形式の
+`skipped.json` に書き出す。言語ごとの取り出し方は Playbook（`GP-105`）の `practices.md` に置く。
+
+## 既存の仕組みとのつなぎ方
+
+| 既存の仕組み | 変えること |
+|--------------|-----------|
+| `00-ingestion/scope.md`（断面） | 対象の構成の一覧（`configurations.md`）を足す |
+| `GP-108` graphify | 構成ビューに対して動かし、構成ごとの分母を作る。`G-GRAPHIFY` は「どれかの構成で通るファイル」を分母にする |
+| `GP-2` コードグラフ | ノードに「成り立つ構成」の列を足す（全構成なら `all`） |
+| `GP-4` 根拠 `path:line` | 原典の行のまま（構成ビューは行が同じなのでそのまま書ける） |
+| ゲート（案） | `G-PRESENCE`: 構成で変わる範囲を根拠に持つ記述に `presence` があるか。`G-NEVER-BUILT`: どの構成でも通らない範囲が仕様か ADR のどちらかで扱われているか |
+
+## 決めておきたいこと
+
+- 対象のビルドの仕組み（CMake・Make・Kconfig・独自）と、名前の付いた構成の数。
+- 構成ビュー生成器を codebase-atlas に同梱するか（`tools/` に Python 標準ライブラリで置く案。
+  CLAUDE.md の「Python は 2 つに限る」の記述も合わせて変える）。
+
+## 出典
+
+- pp-trace: https://clang.llvm.org/extra/pp-trace.html
+- clangd の compile_commands.json の探し方: https://clangd.llvm.org/design/compile-commands
+- PatchLens（FSE 2026）: https://arxiv.org/abs/2606.25863
+- SuperC（全構成の C を一度に解析）: https://paulgazzillo.com/papers/pldi12.pdf
+- LLM の構成レベルの再現率: https://arxiv.org/abs/2601.16755
+- unifdef: https://dotat.at/prog/unifdef3/unifdef.html
+- coan: https://coan2.sourceforge.net/coan_man_1.html
+- Bun の --define: https://bun.com/docs/guides/runtime/build-time-constants
+- bear: https://github.com/rizsotto/Bear

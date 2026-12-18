@@ -8,6 +8,15 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Analysis DevContainer (`.devcontainer/`): clang 18 tools (clangd, clang-tidy, pp-trace, clang-check), bear,
+  CMake, Ninja, unifdef, universal-ctags, Node.js, TypeScript and typescript-language-server, uv and graphify at
+  `GRAPHIFY_TESTED_REF`, all pinned. The target code is mounted read-only inside a writable work folder, so
+  `init.sh` and `atlas_graph.py` run as is. `atlas-verify-tools` checks the tools and a two-configuration
+  preprocessor probe; CI builds the image and runs it. Guide: `docs/analysis-devcontainer.md`.
+- Design proposals (not yet implemented): `docs/designs/knowledge-atlas-method.md` (two knowledge outputs, for
+  AI and for people, from the same evidence), `docs/designs/configuration-views.md` (per-configuration views
+  for heavily `#ifdef`-ed C/C++) and `docs/designs/scale-and-autonomous-run.md` (about 1M lines, unattended
+  runs that do not stop).
 - Playbook `angular-typescript` for Angular SPAs (Angular CLI 6+ and Nx, NgModule and standalone): screens from
   the route definitions (`component`, `loadComponent`, `loadChildren`) cross-checked against components no
   template embeds, REST calls (`HttpClient`, URL-taking wrappers, `httpResource`) by two paths, workspace

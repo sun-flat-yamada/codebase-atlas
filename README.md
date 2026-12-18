@@ -250,6 +250,10 @@ The documents below are in Japanese.
 | How to write a new Playbook | [docs/authoring-playbook.md](docs/authoring-playbook.md) |
 | **graphify integration** (how the code graph is cross-checked, commands, troubleshooting) | [docs/graphify-integration.md](docs/graphify-integration.md) |
 | **Development workflow** (branches, quality gate, Auto-Pilot merge) | [docs/development-workflow.md](docs/development-workflow.md) |
+| **Analysis DevContainer** (a container with clang and other tools, for analysis on any machine) | [docs/analysis-devcontainer.md](docs/analysis-devcontainer.md) |
+| Method for building two kinds of knowledge, for AI and for people (proposal) | [docs/designs/knowledge-atlas-method.md](docs/designs/knowledge-atlas-method.md) |
+| Per-configuration views for heavily `#ifdef`-ed code (proposal) | [docs/designs/configuration-views.md](docs/designs/configuration-views.md) |
+| Scaling to about 1M lines and running autonomously (proposal) | [docs/designs/scale-and-autonomous-run.md](docs/designs/scale-and-autonomous-run.md) |
 | Design document (verifier isolation) | [docs/designs/verifier-isolation.md](docs/designs/verifier-isolation.md) |
 | How AI tool support works | [hosts/README.md](hosts/README.md) |
 | Generation rules and quality rules (documents the AI agent refers to; people do not need to read them) | [pipeline.md](pipeline.md) / [playbook.md](playbook.md) |
