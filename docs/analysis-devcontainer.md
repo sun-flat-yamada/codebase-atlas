@@ -1,0 +1,134 @@
+# 解析用コンテナ（DevContainer）
+
+この文書は、解析に使う道具を 1 つのコンテナにまとめた **解析用コンテナ** の中身と使い方をまとめたものです。
+Windows・macOS・Linux のどれでも、コンテナを開けば同じ版の道具で解析を始められます。
+
+- 定義: [`.devcontainer/`](../.devcontainer/)（`Dockerfile`・`compose.yaml`・`devcontainer.json`・`verify-tools.sh`）
+- 方式全体の中での位置づけ: [designs/knowledge-atlas-method.md](designs/knowledge-atlas-method.md)
+
+> codebase-atlas 自体は今も bash・Markdown・Python 標準ライブラリだけで動きます（依存ゼロの核心は変えません）。
+> 解析用コンテナは**任意の実行環境**で、使わずに手元の道具で進めることもできます。
+
+## 何が入っているか
+
+版はすべて [`Dockerfile`](../.devcontainer/Dockerfile) の `ARG` で固定しています。同じ断面から同じ索引・同じ構成ビューを作るためです
+（`GP-108` ルール5 と同じ考え方）。
+
+| 用途 | 道具 | 版 |
+|------|------|----|
+| C/C++ の解析 | clang・clang++・clangd・clang-tidy・clang-check・clang-scan-deps | LLVM 18（Ubuntu 24.04 の既定） |
+| 条件コンパイルの判定 | pp-trace（通らなかった範囲を元のファイルの行で出す）・unifdef（ビルドが動かないときの代替） | LLVM 18・unifdef 2.12 |
+| ビルド情報（`compile_commands.json`） | CMake・Ninja・Make・bear（Make 系から作る） | CMake 3.28・bear 3.1 |
+| TypeScript の解析 | Node.js・TypeScript（tsserver）・typescript-language-server | Node 26.15.1・TypeScript 6.0.3・6.1.0 |
+| 決定的なコードグラフ（`GP-108`） | graphify（`GRAPHIFY_TESTED_REF` のコミット） | `tools/atlas_graph.py` と同じ |
+| 探索 | ripgrep・universal-ctags・jq・git | Ubuntu 24.04 の版 |
+| 実行 | Python 3.12・uv | 3.12・0.14.0 |
+
+`atlas-verify-tools` が、すべての道具がそろっていることと、構成ビューの前提（pp-trace が構成ごとに
+通らなかった範囲を元の行番号で出せること）を確かめます。コンテナを作ったときに自動で走ります。
+
+## フォルダの割り当て
+
+```mermaid
+flowchart LR
+  subgraph host["あなたの PC"]
+    repo["codebase-atlas<br/>(このリポジトリ)"]
+    work["作業フォルダ<br/>ATLAS_WORK<br/>(既定: .atlas-work)"]
+    target["解析対象<br/>ATLAS_TARGET<br/>(既定: 空の .atlas-target)"]
+  end
+  subgraph box["解析用コンテナ"]
+    crepo["/workspaces/codebase-atlas"]
+    cwork["/workspaces/work<br/>書き込み可"]
+    ctarget["/workspaces/work/target<br/>読み取り専用"]
+    cspec["/workspaces/work/target-spec<br/>init.sh が作る仕様リポジトリ"]
+  end
+  repo --> crepo
+  work --> cwork
+  target --> ctarget
+  cwork --- cspec
+```
+
+- **解析対象は読み取り専用**で入ります（`SB-5`: 解析対象を変更しない）。書き込もうとするとエラーになります。
+- 解析対象は作業フォルダの**中**に入るので、`init.sh` が解析対象の隣に作る仕様リポジトリ（`target-spec`）は
+  作業フォルダにでき、**コンテナを作り直しても PC に残ります**。
+- ビルド（`compile_commands.json` 用）・構成ビュー・索引も作業フォルダに置きます。
+
+## 開き方
+
+### 1. 解析対象と作業フォルダを決める
+
+コンテナを開く前に、環境変数で場所を伝えます。指定しないと、空の `.atlas-target` と `.atlas-work` が使われます。
+
+Windows（PowerShell）:
+
+```powershell
+setx ATLAS_TARGET "C:\src\legacy-system"
+setx ATLAS_WORK   "D:\atlas-work\legacy-system"
+# setx の値は新しく開いた VS Code から見える。VS Code を開き直す
+```
+
+macOS・Linux（bash・zsh）:
+
+```bash
+export ATLAS_TARGET="$HOME/src/legacy-system"
+export ATLAS_WORK="$HOME/atlas-work/legacy-system"
+code /path/to/codebase-atlas      # この端末から VS Code を開くと環境変数が引き継がれる
+```
+
+### 2. コンテナを開く
+
+| 方法 | 手順 |
+|------|------|
+| VS Code | Dev Containers 拡張を入れ、このリポジトリを開いて「Reopen in Container」 |
+| GitHub Codespaces | リポジトリの「Code」→「Codespaces」で作る（解析対象は Codespace の中に clone する） |
+| devcontainer CLI | `devcontainer up --workspace-folder .` のあと `devcontainer exec --workspace-folder . bash` |
+| Docker だけ | `docker compose -f .devcontainer/compose.yaml up -d --build` のあと `docker compose -f .devcontainer/compose.yaml exec atlas bash` |
+
+初回はイメージのビルドに 10 分前後かかります（約 3 GB）。2 回目からはすぐ開きます。
+
+### 3. 解析を始める
+
+```bash
+atlas-verify-tools                                    # 道具がそろっているか（作成時にも自動で走る）
+cd /workspaces/codebase-atlas
+./init.sh /workspaces/work/target my-system rebuild --playbook <名前>
+cd /workspaces/work/target-spec
+python3 spec-extraction/tools/atlas_graph.py build    # graphify でコードグラフを作る（GP-108）
+```
+
+以降の進め方は [how-it-works.md](how-it-works.md) と同じです。仕様リポジトリは
+`/workspaces/work/target-spec`（PC では `ATLAS_WORK` の中の `target-spec`）にあります。
+
+## C/C++ の `compile_commands.json` を作る
+
+構成ビュー（[designs/configuration-views.md](designs/configuration-views.md)）と clangd は、構成ごとの
+`compile_commands.json` を必要とします。解析対象は読み取り専用なので、**ビルドの置き場は作業フォルダ**にします。
+
+CMake（ソースの外でビルドできる）:
+
+```bash
+cmake -S /workspaces/work/target -B /workspaces/work/build/<構成名> -G Ninja \
+      -DCMAKE_EXPORT_COMPILE_COMMANDS=ON <構成のオプション>
+# /workspaces/work/build/<構成名>/compile_commands.json ができる
+```
+
+Make など、ソースの中にビルドするもの（解析対象を書き換えないよう、作業フォルダに clone してからビルドする）:
+
+```bash
+git clone /workspaces/work/target /workspaces/work/checkout/<構成名>    # 解析対象からの読み取りだけ
+cd /workspaces/work/checkout/<構成名>
+git checkout <断面のコミット>                                          # 00-ingestion/scope.md と同じ
+bear --output /workspaces/work/build/<構成名>/compile_commands.json -- make <構成のオプション>
+```
+
+clone したものの中のパスは解析対象のパスと違うので、構成ビューでは**リポジトリからの相対パス**で突き合わせます。
+
+## 困ったとき
+
+| 症状 | 原因と対処 |
+|------|-----------|
+| Linux で作業フォルダに書けない | コンテナの利用者（UID 1000）と PC の利用者の UID が違う。VS Code・devcontainer CLI は `updateRemoteUserUID` で合わせる。Docker だけで使うときは作業フォルダを書き込み可にする |
+| `ATLAS_TARGET` を設定したのに `/workspaces/work/target` が空 | 環境変数を設定する前に開いた VS Code から開いている。VS Code を閉じて開き直し、「Rebuild Container」 |
+| 社内のプロキシで取得に失敗する | Docker Desktop のプロキシ設定を使う。社内の CA は、`Dockerfile` の最初の `RUN` の前に CA を入れる行を足した派生イメージで扱う |
+| 社内の登録所（ミラー）から土台を取りたい | `--build-arg BASE_IMAGE=<ミラーの Ubuntu 24.04 系イメージ>` で差し替える |
+| 道具の版を上げたい | `Dockerfile` の `ARG` を変え、`atlas-verify-tools` と CI の `Analysis container` ジョブを通す。graphify の版は `tools/atlas_graph.py` の `GRAPHIFY_TESTED_REF` が正本（`tests/test_devcontainer.py` が突き合わせる） |

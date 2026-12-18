@@ -1,0 +1,95 @@
+# codebase-atlas 解析用コンテナ（docs/analysis-devcontainer.md）
+#
+# どの PC でも同じ版の解析ツールで、開いてすぐ解析を始めるためのイメージ。
+# 版はすべてここで固定する（同じ断面から同じ索引・同じ構成ビューを作るため。GP-108 ルール5 と同じ考え方）。
+# 版を上げるときは .devcontainer/verify-tools.sh と CI の「Analysis container」ジョブを通してから。
+# 土台は Microsoft の devcontainers 用 Ubuntu 24.04（MCR 配布。Docker Hub の取得回数制限を受けない）。
+# 社内ミラーを使うときは --build-arg BASE_IMAGE=... で差し替える（Ubuntu 24.04 系であること）。
+ARG BASE_IMAGE=mcr.microsoft.com/devcontainers/base:ubuntu-24.04
+FROM ${BASE_IMAGE}
+
+# ---- 固定する版 ------------------------------------------------------------
+# LLVM は Ubuntu 24.04 の既定（18）。clangd・pp-trace・clang-check などを同じ版にそろえる。
+ARG LLVM_VERSION=18
+# Node.js（LTS）。公式配布物を SHASUMS256.txt で照合して入れる。
+ARG NODE_VERSION=26.15.1
+# TypeScript は tsserver を同梱する 6 系に固定する（typescript-language-server が使う）。
+ARG TYPESCRIPT_VERSION=6.0.3
+ARG TS_LANGUAGE_SERVER_VERSION=6.1.0
+ARG UV_VERSION=0.14.0
+# graphify は tools/atlas_graph.py の GRAPHIFY_TESTED_REF と同じコミット（tests/test_devcontainer.py が突き合わせる）。
+ARG GRAPHIFY_REF=14f35e381cab8d0ae10824a336114a907c288146
+ARG USERNAME=atlas
+ARG USER_UID=1000
+ARG USER_GID=1000
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+# ---- OS のパッケージ --------------------------------------------------------
+# C/C++ : clang 一式（clangd・clang-tidy・pp-trace など）・bear（Make 系から compile_commands.json）・CMake・Ninja
+# 条件コンパイル: unifdef（ビルドが動かないときの代替。docs/designs/configuration-views.md）
+# 探索  : ripgrep・universal-ctags・jq・git
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl xz-utils git openssh-client less sudo \
+      build-essential make cmake ninja-build pkg-config bear \
+      "clang-${LLVM_VERSION}" "clangd-${LLVM_VERSION}" "clang-tools-${LLVM_VERSION}" \
+      "clang-tidy-${LLVM_VERSION}" "clang-format-${LLVM_VERSION}" \
+      "lld-${LLVM_VERSION}" "llvm-${LLVM_VERSION}" \
+      unifdef universal-ctags ripgrep jq \
+      python3 python3-venv python3-pip pipx \
+ && rm -rf /var/lib/apt/lists/*
+
+# 版番号なしの名前（clang・clangd・pp-trace …）でも呼べるようにする。
+RUN set -eu; \
+    for t in clang clang++ clangd clang-tidy clang-format clang-check clang-query pp-trace \
+             clang-scan-deps clang-include-fixer run-clang-tidy llvm-symbolizer; do \
+      if [ -x "/usr/bin/${t}-${LLVM_VERSION}" ]; then ln -sf "/usr/bin/${t}-${LLVM_VERSION}" "/usr/local/bin/${t}"; fi; \
+    done
+
+# ---- Node.js・TypeScript ---------------------------------------------------
+RUN set -eu; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in amd64) narch=x64 ;; arm64) narch=arm64 ;; *) echo "unsupported arch: $arch" >&2; exit 1 ;; esac; \
+    base="https://nodejs.org/dist/v${NODE_VERSION}"; \
+    file="node-v${NODE_VERSION}-linux-${narch}.tar.xz"; \
+    cd /tmp; \
+    curl -fsSLO "${base}/${file}"; \
+    curl -fsSLO "${base}/SHASUMS256.txt"; \
+    grep " ${file}\$" SHASUMS256.txt | sha256sum -c -; \
+    tar -xJf "${file}" -C /usr/local --strip-components=1 --no-same-owner; \
+    rm -f "${file}" SHASUMS256.txt; \
+    npm install -g --no-fund --no-audit \
+      "typescript@${TYPESCRIPT_VERSION}" "typescript-language-server@${TS_LANGUAGE_SERVER_VERSION}"; \
+    npm cache clean --force
+
+# ---- graphify（GP-108 の決定的な数え方）-------------------------------------
+ENV UV_TOOL_DIR=/opt/uv/tools \
+    UV_TOOL_BIN_DIR=/usr/local/bin \
+    UV_PYTHON_INSTALL_DIR=/opt/uv/python
+RUN set -eu; \
+    PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin pipx install "uv==${UV_VERSION}"; \
+    uv tool install "git+https://github.com/sun-flat-yamada/graphify@${GRAPHIFY_REF}"; \
+    chmod -R a+rX /opt/uv /opt/pipx
+
+# ---- 作業ユーザー -----------------------------------------------------------
+# 土台には UID 1000 のユーザー（vscode など）がいるので、名前を atlas に付け替えて使う。
+RUN set -eu; \
+    if getent passwd "${USER_UID}" >/dev/null; then \
+      old="$(getent passwd "${USER_UID}" | cut -d: -f1)"; \
+      usermod -l "${USERNAME}" -d "/home/${USERNAME}" -m "${old}"; \
+      groupmod -n "${USERNAME}" "$(getent group "${USER_GID}" | cut -d: -f1)"; \
+    else \
+      groupadd --gid "${USER_GID}" "${USERNAME}"; \
+      useradd --uid "${USER_UID}" --gid "${USER_GID}" -m -s /bin/bash "${USERNAME}"; \
+    fi; \
+    echo "${USERNAME} ALL=(root) NOPASSWD:ALL" > "/etc/sudoers.d/${USERNAME}"; \
+    chmod 0440 "/etc/sudoers.d/${USERNAME}"
+
+COPY verify-tools.sh /usr/local/bin/atlas-verify-tools
+RUN chmod 0755 /usr/local/bin/atlas-verify-tools
+
+USER ${USERNAME}
+WORKDIR /workspaces

@@ -18,3 +18,9 @@ __pycache__/
 *.py[cod]
 .ruff_cache/
 .venv/
+
+# --- 解析用コンテナ（.devcontainer/）の既定の置き場。README だけを管理する ---
+.atlas-target/*
+!.atlas-target/README.md
+.atlas-work/*
+!.atlas-work/README.md

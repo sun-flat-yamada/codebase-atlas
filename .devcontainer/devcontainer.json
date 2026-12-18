@@ -1,0 +1,28 @@
+{
+  // codebase-atlas 解析用コンテナ。説明は docs/analysis-devcontainer.md
+  // フォルダの割り当て（解析対象は読み取り専用・作業フォルダは書き込み可）は compose.yaml にある。
+  "name": "codebase-atlas (analysis)",
+  "dockerComposeFile": "compose.yaml",
+  "service": "atlas",
+  "workspaceFolder": "/workspaces/codebase-atlas",
+  "remoteUser": "atlas",
+  // Linux では、コンテナの atlas の UID をホストの利用者に合わせる（作業フォルダに書けるように）。
+  "updateRemoteUserUID": true,
+  "postCreateCommand": "atlas-verify-tools",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "llvm-vs-code-extensions.vscode-clangd",
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "timonwong.shellcheck",
+        "bierner.markdown-mermaid"
+      ],
+      "settings": {
+        "clangd.path": "/usr/local/bin/clangd",
+        "clangd.arguments": ["--background-index", "--header-insertion=never"],
+        "C_Cpp.intelliSenseEngine": "disabled"
+      }
+    }
+  }
+}
