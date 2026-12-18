@@ -130,6 +130,8 @@ Angular の `environment.*.ts` の差し替え、Vue のコンパイル時フラ
 
 ## セットアップ時の調査と確定
 
+決めたことと作業の一覧は Issue [#12](https://github.com/sun-flat-yamada/codebase-atlas/issues/12) で追う。
+
 対象のビルドの仕組みと構成の数は、プロジェクトごとに違い、事前には決めない（2026-12-18 決定）。
 **セットアップ時に機構が調べて候補を出し、人に確認を依頼し、確定したものを記録する。** 自律走行に入る前の
 最初の 1 回だけ人が関わる場面で、走行中には聞かない（[scale-and-autonomous-run.md](scale-and-autonomous-run.md) の

@@ -251,6 +251,7 @@ Playbook は、特定の技術について「何を数えれば全体を網羅�
 | AI 用・人間用の 2 系統の知識を作る方式（提案） | [docs/designs/knowledge-atlas-method.md](docs/designs/knowledge-atlas-method.md) |
 | コンパイル条件ごとの「構成ビュー」（提案） | [docs/designs/configuration-views.md](docs/designs/configuration-views.md) |
 | 100 万〜800 万行規模と止まらない自律走行（提案） | [docs/designs/scale-and-autonomous-run.md](docs/designs/scale-and-autonomous-run.md) |
+| 自動の取り込み・単位ごとの人の確認状態（VEX にならう）・確認キャンペーン・定期監査（提案） | [docs/designs/review-status-and-audit.md](docs/designs/review-status-and-audit.md) |
 | 設計文書（検証役の隔離） | [docs/designs/verifier-isolation.md](docs/designs/verifier-isolation.md) |
 | AI ツール対応の仕組み | [hosts/README.md](hosts/README.md) |
 | 生成の規約・品質の決まり（AI エージェントが参照する文書。人が読む必要はありません） | [pipeline.md](pipeline.md) ・ [playbook.md](playbook.md) |
