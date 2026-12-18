@@ -22,7 +22,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   runs that do not stop) and `docs/designs/review-status-and-audit.md` (generated knowledge enters the bundle
   automatically once automatic checks pass; humans record a VEX-style review status per human-readable unit,
   shown wherever the knowledge is used, during change development and in team-wide review campaigns; periodic
-  audits find stale knowledge and regenerate it).
+  audits find stale knowledge and regenerate it) and `docs/designs/planned-exploration.md` (sample the code by
+  viewpoint and partition, draft a research plan with overview diagrams for a person to review, then run with
+  milestones and checkpoints that re-plan, keeping the overall structure and the individual units in step).
+  Each analysis run starts on its own branch in the spec repository; generation uses cloud Claude plans
+  (Enterprise, Team or Pro) and needs no local LLM.
 - Playbook `angular-typescript` for Angular SPAs (Angular CLI 6+ and Nx, NgModule and standalone): screens from
   the route definitions (`component`, `loadComponent`, `loadChildren`) cross-checked against components no
   template embeds, REST calls (`HttpClient`, URL-taking wrappers, `httpResource`) by two paths, workspace

@@ -11,4 +11,4 @@ codebase-atlas に取り込む手法を選ぶための調査を、日付ごと�
 
 | 日付 | 調査 | 取り込み先 |
 |------|------|-----------|
-| 2026-12-17〜18（2026-12-19 改訂） | [コードからAI用・人間用ナレッジを作る最新手法](2026-12-knowledge-from-code.md)（知識束の形式・構造索引・wiki 生成・差分更新・品質評価・条件コンパイル・大規模化・確認状態と監査） | [knowledge-atlas-method.md](../designs/knowledge-atlas-method.md)・[configuration-views.md](../designs/configuration-views.md)・[scale-and-autonomous-run.md](../designs/scale-and-autonomous-run.md)・[review-status-and-audit.md](../designs/review-status-and-audit.md) |
+| 2026-12-17〜18（2026-12-19 改訂） | [コードからAI用・人間用ナレッジを作る最新手法](2026-12-knowledge-from-code.md)（知識束の形式・構造索引・wiki 生成・差分更新・品質評価・条件コンパイル・大規模化・確認状態と監査・計画してから調べる探索） | [knowledge-atlas-method.md](../designs/knowledge-atlas-method.md)・[configuration-views.md](../designs/configuration-views.md)・[scale-and-autonomous-run.md](../designs/scale-and-autonomous-run.md)・[review-status-and-audit.md](../designs/review-status-and-audit.md)・[planned-exploration.md](../designs/planned-exploration.md) |

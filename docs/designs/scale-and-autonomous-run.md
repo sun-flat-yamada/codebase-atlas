@@ -3,6 +3,7 @@
 **状態**: 提案（未実装）
 **関連する規約**: GP-2（コードグラフ）・GP-10（縦串）・GP-15（並列）・GP-16（敵対的検証）・GP-17（work-plan）・GP-18（ロードマップ）・GP-28（中断耐性）・GP-101（進捗の正本）・GP-103（ゲートの適用単位）・GP-106（Tier と HOLD）・GP-108（graphify）・SB-11（分母消化）・SB-12（高影響宣言の独立検証）
 **全体の設計**: [knowledge-atlas-method.md](knowledge-atlas-method.md)
+**計画の立て方**: [planned-exploration.md](planned-exploration.md)（観点サンプリング・マイルストーン・計画レビュー）
 
 ---
 
@@ -14,6 +15,10 @@
 - 調査・探索は**人の確認を待たずに自律で進み、できる限り止まらずに最後までやり切る**こと。
   合格した成果は自動で束に入れ（2026-12-19 決定）、人が関わるのは、判断待ちと保留を集めた最後の報告と、
   単位ごとの確認（[review-status-and-audit.md](review-status-and-audit.md)）とする。
+- 走り出す前に、観点にもとづくサンプリングで調査計画を立て、人のレビューを受ける。承認の後は止まらない（2026-12-19 決定。
+  [planned-exploration.md](planned-exploration.md)）。
+- 解析を始めるときは、**その解析用のブランチを作って**始める（2026-12-19 決定。「[解析用ブランチ](#解析用ブランチ)」）。
+- LLM はクラウド SaaS の Claude（Enterprise・Team・Pro プラン）を使い、ローカル LLM は前提にしない（2026-12-19 決定）。
 
 ## 規模の見積もり
 
@@ -76,6 +81,8 @@ flowchart LR
 
 数値は上の出典から行数に比例させた見積もりで、対象で測っていない。最初の 1 構成で測り、`work-plan.md` の見積もりを直す。
 解析用コンテナを動かす機械は、800 万行なら 16 コア・メモリ 32 GB 以上を目安にする（見積もり）。
+この機械は構成ビューと索引を作る決定的な処理のためのもので、LLM は動かさない（GPU は要らない）。
+AI の読解はクラウドの Claude で行うので、所要時間はプランの利用枠と並列数で決まる。
 
 ### 800 万行での追加の仕組み
 
@@ -124,7 +131,8 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-  start["初期化<br/>作業リスト（JSON）・進捗ノート・最初のコミット"] --> pick
+  br["解析用ブランチを作る<br/>run/仕様名/種類-日付-断面"] --> start
+  start["初期化<br/>承認済みの計画・作業リスト（JSON）<br/>進捗ノート・最初のコミット"] --> pick
   pick["次の単位を選ぶ<br/>作業リストの未完了・依存が済んだもの"] --> work
   work["1 単位を作る<br/>分析 → 記述 → per-slice 監査"] --> eval
   eval{"別の検証役が判定<br/>（GP-16・合格基準つき）"}
@@ -136,12 +144,16 @@ flowchart TB
   queue --> pick
   park --> pick
   commit --> budget{"予算・停止条件"}
-  budget -- 続ける --> pick
-  budget -- 終わり --> report["最後にまとめて報告<br/>成果は自動で束に（未確認）<br/>判断待ち・保留の一覧"]
+  budget -- 続ける --> ms{"マイルストーン・判断条件"}
+  ms -- そのまま --> pick
+  ms -- 計画を直す --> replan["計画を直して記録<br/>大きな直しは人に知らせる"] --> pick
+  budget -- 終わり --> report["最後にまとめて報告<br/>本線へ自動で取り込む（未確認）<br/>判断待ち・保留の一覧"]
 ```
 
 ### ルール（案）
 
+0. **解析用のブランチで走る。** 走行の最初に解析用のブランチを作り、すべてのコミットをそこに積む（下の「解析用ブランチ」）。
+   初期化では、承認済みの計画（[planned-exploration.md](planned-exploration.md)）を作業リストに取り込む。
 1. **初期化で作業リストを機械可読にする。** `work-plan.md`（`GP-17`）の各単位を JSON の作業リストにも書き出す。
    AI が変えてよいのは各単位の状態（`todo`・`done`・`parked`・`waiting-decision`）だけで、単位の追加・削除は
    `GP-17` の手続き（HOLD-5）による。進捗の正本は 1 つ（`GP-101`）なので、JSON は work-plan から生成し、
@@ -165,11 +177,52 @@ flowchart TB
    報告（追跡 Issue または PR）に、できた範囲・Decision Queue の一覧（ADR ドラフト付き）・保留の一覧（理由付き）・
    新しく未確認になった単位の数を載せる。人はここで判断を返し、次の自律走行がそれを取り込んで続きをやる。
 
+### 解析用ブランチ
+
+解析を始めるときは、毎回その解析用のブランチを作って始める（2026-12-19 決定）。走行の成果と作業記録をひとまとまりにし、
+途中で止まった走行や失敗した走行が本線を汚さないようにするため。
+
+```mermaid
+gitGraph
+  commit id: "spec 本線"
+  branch run-initial
+  checkout run-initial
+  commit id: "計画"
+  commit id: "単位 1"
+  commit id: "単位 2"
+  commit id: "M1 合格"
+  checkout main
+  merge run-initial id: "自動で取り込み（未確認）"
+  branch run-diff
+  checkout run-diff
+  commit id: "差分の単位"
+  checkout main
+  merge run-diff id: "自動で取り込み"
+```
+
+（図の `main` は仕様リポジトリの本線 `spec/<spec-name>`、`run-initial`・`run-diff` は下の名前の解析用ブランチを表す。）
+
+- **どこに作るか。** `init.sh` が作る仕様リポジトリ（独立した git リポジトリ）に作る。解析対象は読み取り専用（`SB-5`）なので、そこには作らない。
+  本線は今までどおり `init.sh` が作る `spec/<spec-name>` とする。
+- **名前。** `run/<spec-name>/<種類>-<YYYYMMDD>-<断面コミットの先頭 7 文字>`。
+  種類は `initial`（初回）・`diff`（差分更新）・`audit`（定期監査）・`campaign`（確認キャンペーンの反映）・`replan`（計画のやり直し）。
+  区画に分けて並列に走らせるときは、`run/<spec-name>/<種類>-<日付>-<断面>--p<区画番号>` を区画ごとに作り、合格したら走行のブランチに取り込む。
+  （git は同じ名前をブランチとフォルダの両方には使えないため、区画は `/` ではなく `--` でつなぐ。）
+- **始め方。** 本線の最新から作る。作業ツリーに未コミットの変更があれば始めない。
+  最初のコミットに、断面コミット・構成の lock・道具の版・計画の版・使うモデルを記録する（`GP-28` の再開に使う）。
+- **再開。** 同じ断面・同じ種類のブランチが残っていれば、新しく作らずにそこから再開する。
+- **本線への取り込み。** マイルストーンを越えるたびと走行の最後に、ゲートに合格した分を本線へ自動で取り込む（2026-12-19 決定の「自動で束に入れる」）。
+  確認状態は「未確認」のまま。取り込みはマージコミットにし、どの走行の成果かを履歴に残す。
+  仕様リポジトリを GitHub などに置いているなら、同じ内容を PR としても出せる（見るためで、承認は待たない）。
+- **残す期間。** 取り込んだ後もブランチは消さず、次の定期監査まで残す。監査の報告からたどれるようにするため。
+- **本線では走らない。** 本線に直接コミットする走行はゲートで止める。
+
 ### 人が関わる場所
 
 | 場面 | 人がすること | 頻度 |
 |------|-------------|------|
-| 初期化 | 対象・断面・予算を決める。ビルドの仕組みと構成は、機構が調べた候補を確認して確定する（[configuration-views.md](configuration-views.md#セットアップ時の調査と確定)） | 最初の 1 回 |
+| 初期化 | 対象・断面・予算を決める。ビルドの仕組みと構成は、機構が調べた候補を確認して確定する（[configuration-views.md](configuration-views.md#セットアップ時の調査と確定)）。同じ場で調査計画を図でレビューし、承認する（[planned-exploration.md](planned-exploration.md#計画レビュー)） | 最初の 1 回（範囲が変わるときも） |
+| 計画の大きな直し | 走行中に知らされた大きな直しを判断する（影響のない区画は走り続ける） | 起きたときだけ |
 | 最後の報告 | Decision Queue の判断、保留の扱い（成果は自動で束に入っている） | 自律走行 1 回ごとに 1 回 |
 | 単位の確認 | 変更開発の PR で触った単位の確認、確認キャンペーン（[review-status-and-audit.md](review-status-and-audit.md)） | 随時・キャンペーンのとき |
 | 走行中 | なし（`git log` と進捗ノートで後から追える。Tier 1） | — |
@@ -191,3 +244,4 @@ flowchart TB
 - codebase-memory-mcp: https://github.com/DeusData/codebase-memory-mcp
 - Anthropic「Effective harnesses for long-running agents」: https://anthropic.com/engineering/effective-harnesses-for-long-running-agents
 - Anthropic「Harness design for long-running apps」: https://anthropic.com/engineering/harness-design-long-running-apps
+- Claude Code のデータの扱い: https://code.claude.com/docs/en/data-usage

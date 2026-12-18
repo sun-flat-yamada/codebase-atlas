@@ -230,6 +230,8 @@ flowchart TB
 
 束は放っておくと古くなる（コードだけ直して文書を直さない変更の多くは、90 日以内に文書側が追いつかない。調査記録）。
 定期的に古さを検出し、直せるものは自動で作り直す。
+作り直しは、ほかの走行と同じく監査用の解析用ブランチ（`run/<spec-name>/audit-<日付>-<断面>`）で行い、
+検査に合格した分を本線へ自動で取り込む（[scale-and-autonomous-run.md](scale-and-autonomous-run.md#解析用ブランチ)）。
 
 ```mermaid
 flowchart LR
