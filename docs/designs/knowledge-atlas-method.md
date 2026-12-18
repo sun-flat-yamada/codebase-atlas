@@ -2,7 +2,7 @@
 
 **状態**: 提案（解析用コンテナは実装済み。ほかは段階的に実装する）
 **関連する規約**: GP-1〜GP-5（段階パイプライン・コードグラフ・分析・トレーサビリティ・UNKNOWN）・GP-6（監査）・GP-9（機械可読）・GP-14（図）・GP-16（敵対的検証）・GP-105（Playbook）・GP-106（Tier と HOLD）・GP-108（graphify）・SB-1（裏取り）・SB-5（非破壊）
-**詳細**: [configuration-views.md](configuration-views.md)（条件コンパイル）・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)（100 万行と自律走行）・[../analysis-devcontainer.md](../analysis-devcontainer.md)（解析用コンテナ）
+**詳細**: [configuration-views.md](configuration-views.md)（条件コンパイル）・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)（100 万〜800 万行と自律走行）・[../analysis-devcontainer.md](../analysis-devcontainer.md)（解析用コンテナ）
 
 ---
 
@@ -17,7 +17,7 @@ codebase-atlas は、既存のソースコードから根拠付きの仕様（`s
 | 3 | コードを送れる先は**契約済みの提供元だけ**（Claude・GitHub Copilot・GCP など） | 既定は Claude、補助は GitHub Copilot CLI。送り先の許可リストを設定に持ち、決定的な処理は手元で行う（「モデルの利用条件」） |
 | 4 | 主に **C・C++・TypeScript**。ほかの言語も足せる | 言語ごとの差は Playbook と索引の設定に閉じ込める（「言語の足し方」） |
 | 5 | コンパイルオプション（プリプロセッサ条件）が大量にあっても、**指定した構成のソースを確定**できる | 構成ビュー（[configuration-views.md](configuration-views.md)） |
-| 6 | **100 万行規模**でも成り立つ | 決定的な処理を全体に、AI の読解は小さな単位で（[scale-and-autonomous-run.md](scale-and-autonomous-run.md)） |
+| 6 | **100 万〜最大 800 万行**でも成り立つ。1 プロジェクトごと、モノリポジトリが基本 | 決定的な処理を全体に、AI の読解は小さな単位で。数百万行以上は区画に分けて並列に（[scale-and-autonomous-run.md](scale-and-autonomous-run.md)） |
 | 7 | 調査・探索は**自律で止まらずにやり切る** | 判断は積んで先へ進み、最後の PR で人に渡す（同上） |
 | 8 | 文書には要所に**図解**を入れる | Mermaid（`GP-14`） |
 | 9 | 解析用の **DevContainer**。環境によらず即時に解析できる | 解析用コンテナ（[../analysis-devcontainer.md](../analysis-devcontainer.md)） |
@@ -165,7 +165,7 @@ flowchart LR
 ```
 
 1. **評価の題材を固定する。** 公開リポジトリから C・C++・TypeScript の題材を選び（例: 数万行・数十万行・
-   100 万行級を各 1 つ）、断面のコミットを固定する。
+   100 万行級・数百万行級を各 1 つ）、断面のコミットを固定する。
 2. **質問と基準を固定する。** 題材ごとに、答えがコードで確かめられる質問の集合（SWE-QA 系の作り方）と、
    仕様の正しさ（`G-*` ゲート・検証役の fabricated 率）、AI 用ナレッジを使ったときのエージェントの作業成功率・費用を測る。
 3. **今の方式（A）と候補（B）を同じ条件で走らせる。** B が A を基準以上に上回ったものだけを取り込む。
