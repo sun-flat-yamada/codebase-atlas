@@ -3,6 +3,7 @@
 **状態**: 提案（解析用コンテナは実装済み。ほかは段階的に実装する）
 **関連する規約**: GP-1〜GP-5（段階パイプライン・コードグラフ・分析・トレーサビリティ・UNKNOWN）・GP-6（監査）・GP-9（機械可読）・GP-14（図）・GP-16（敵対的検証）・GP-105（Playbook）・GP-106（Tier と HOLD）・GP-108（graphify）・SB-1（裏取り）・SB-5（非破壊）
 **詳細**: [configuration-views.md](configuration-views.md)（条件コンパイル）・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)（100 万〜800 万行と自律走行）・[../analysis-devcontainer.md](../analysis-devcontainer.md)（解析用コンテナ）
+**調査記録**: [../research/2026-12-knowledge-from-code.md](../research/2026-12-knowledge-from-code.md)（この提案の根拠になった調査。出典の全体もここにある）
 
 ---
 
@@ -198,6 +199,8 @@ flowchart LR
    置けば開くだけで済むが、公開範囲を決める必要がある。
 
 ## 出典
+
+調査の全体と出典の一覧は [調査記録](../research/2026-12-knowledge-from-code.md) にある。ここには方式に直接効いたものだけを挙げる。
 
 - AGENTS.md の評価（大きな指示ファイルは費用だけ増える）: https://arxiv.org/abs/2602.11988
 - Agent Skills: https://agentskills.io/home

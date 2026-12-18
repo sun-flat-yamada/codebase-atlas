@@ -247,6 +247,7 @@ Playbook は、特定の技術について「何を数えれば全体を網羅�
 | **graphify との連携**（コードグラフの突き合わせ方・コマンド・困ったとき） | [docs/graphify-integration.md](docs/graphify-integration.md) |
 | **開発の進め方**（ブランチ・品質ゲート・Auto-Pilot による自動マージ） | [docs/development-workflow.md](docs/development-workflow.md) |
 | **解析用 DevContainer**（clang などを入れたコンテナでどの PC でもすぐ解析する手順） | [docs/analysis-devcontainer.md](docs/analysis-devcontainer.md) |
+| 調査記録: コードから AI 用・人間用の知識を作る最新手法（Research） | [docs/research/2026-12-knowledge-from-code.md](docs/research/2026-12-knowledge-from-code.md) |
 | AI 用・人間用の 2 系統の知識を作る方式（提案） | [docs/designs/knowledge-atlas-method.md](docs/designs/knowledge-atlas-method.md) |
 | コンパイル条件ごとの「構成ビュー」（提案） | [docs/designs/configuration-views.md](docs/designs/configuration-views.md) |
 | 100 万〜800 万行規模と止まらない自律走行（提案） | [docs/designs/scale-and-autonomous-run.md](docs/designs/scale-and-autonomous-run.md) |

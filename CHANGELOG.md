@@ -13,6 +13,9 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   `GRAPHIFY_TESTED_REF`, all pinned. The target code is mounted read-only inside a writable work folder, so
   `init.sh` and `atlas_graph.py` run as is. `atlas-verify-tools` checks the tools and a two-configuration
   preprocessor probe; CI builds the image and runs it. Guide: `docs/analysis-devcontainer.md`.
+- Research record `docs/research/2026-12-knowledge-from-code.md` (knowledge formats, structural indexes,
+  wiki generation, diff updates, evaluation, conditional compilation, scale) and an index for future research
+  records in `docs/research/README.md`.
 - Design proposals (not yet implemented): `docs/designs/knowledge-atlas-method.md` (two knowledge outputs, for
   AI and for people, from the same evidence), `docs/designs/configuration-views.md` (per-configuration views
   for heavily `#ifdef`-ed C/C++) and `docs/designs/scale-and-autonomous-run.md` (1M to 8M lines, unattended
