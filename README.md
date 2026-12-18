@@ -251,6 +251,7 @@ The documents below are in Japanese.
 | **graphify integration** (how the code graph is cross-checked, commands, troubleshooting) | [docs/graphify-integration.md](docs/graphify-integration.md) |
 | **Development workflow** (branches, quality gate, Auto-Pilot merge) | [docs/development-workflow.md](docs/development-workflow.md) |
 | **Analysis DevContainer** (a container with clang and other tools, for analysis on any machine) | [docs/analysis-devcontainer.md](docs/analysis-devcontainer.md) |
+| Research record: latest methods for building AI-facing and human-facing knowledge from code (Japanese) | [docs/research/2026-12-knowledge-from-code.md](docs/research/2026-12-knowledge-from-code.md) |
 | Method for building two kinds of knowledge, for AI and for people (proposal) | [docs/designs/knowledge-atlas-method.md](docs/designs/knowledge-atlas-method.md) |
 | Per-configuration views for heavily `#ifdef`-ed code (proposal) | [docs/designs/configuration-views.md](docs/designs/configuration-views.md) |
 | Scaling to 1M–8M lines and running autonomously (proposal) | [docs/designs/scale-and-autonomous-run.md](docs/designs/scale-and-autonomous-run.md) |
