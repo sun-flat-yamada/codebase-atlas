@@ -2,7 +2,7 @@
 
 **状態**: 提案（解析用コンテナは実装済み。ほかは段階的に実装する）
 **関連する規約**: GP-1〜GP-5（段階パイプライン・コードグラフ・分析・トレーサビリティ・UNKNOWN）・GP-6（監査）・GP-9（機械可読）・GP-14（図）・GP-16（敵対的検証）・GP-105（Playbook）・GP-106（Tier と HOLD）・GP-108（graphify）・SB-1（裏取り）・SB-5（非破壊）
-**詳細**: [configuration-views.md](configuration-views.md)（条件コンパイル）・[review-status-and-audit.md](review-status-and-audit.md)（自動の取り込み・確認状態・定期監査）・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)（100 万〜800 万行と自律走行）・[../analysis-devcontainer.md](../analysis-devcontainer.md)（解析用コンテナ）
+**詳細**: [configuration-views.md](configuration-views.md)（条件コンパイル）・[review-status-and-audit.md](review-status-and-audit.md)（自動の取り込み・確認状態・定期監査）・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)（100 万〜800 万行と自律走行）・[planned-exploration.md](planned-exploration.md)（計画してから調べ、途中で軌道修正する）・[../analysis-devcontainer.md](../analysis-devcontainer.md)（解析用コンテナ）
 **調査記録**: [../research/2026-12-knowledge-from-code.md](../research/2026-12-knowledge-from-code.md)（この提案の根拠になった調査。出典の全体もここにある）
 
 ---
@@ -15,13 +15,16 @@ codebase-atlas は、既存のソースコードから根拠付きの仕様（`s
 |---|------|-----------------|
 | 1 | 自律で探索し、**AI 用と人間用の 2 系統**の体系的なナレッジを作る | 同じ根拠（分析物）から 2 つの成果物を投影する（下の「2 系統」） |
 | 2 | 最新の手法を厳選して取り込み、**進化させ続ける** | 固定した評価で比べてから取り込む（「新しい手法の取り込み」） |
-| 3 | コードを送れる先は**契約済みの提供元だけ**（Claude・GitHub Copilot・GCP など） | 既定は Claude、補助は GitHub Copilot CLI。送り先の許可リストを設定に持ち、決定的な処理は手元で行う（「モデルの利用条件」） |
+| 3 | コードを送れる先は**契約済みの提供元だけ**（Claude・GitHub Copilot・GCP など）。LLM は**クラウド SaaS の Claude（Enterprise・Team・Pro プラン）**を前提とし、ローカル LLM は必須にしない | 既定は Claude、補助は GitHub Copilot CLI。送り先の許可リストを設定に持ち、LLM を使わない決定的な処理だけを手元で行う（「モデルの利用条件」） |
 | 4 | 主に **C・C++・TypeScript**。ほかの言語も足せる | 言語ごとの差は Playbook と索引の設定に閉じ込める（「言語の足し方」） |
 | 5 | コンパイルオプション（プリプロセッサ条件）が大量にあっても、**指定した構成のソースを確定**できる | 構成ビュー（[configuration-views.md](configuration-views.md)） |
 | 6 | **100 万〜最大 800 万行**でも成り立つ。1 プロジェクトごと、モノリポジトリが基本 | 決定的な処理を全体に、AI の読解は小さな単位で。数百万行以上は区画に分けて並列に（[scale-and-autonomous-run.md](scale-and-autonomous-run.md)） |
 | 7 | 調査・探索は**自律で止まらずにやり切る** | 判断は積んで先へ進み、最後に判断待ちと保留を人に渡す（同上） |
 | 10 | 生成したナレッジは**自動で束に入れる**。人の確認は単位ごとの状態として持ち、使うときに見せる。全員での確認キャンペーンもできる | 確認状態（VEX にならう）と確認の単位（[review-status-and-audit.md](review-status-and-audit.md)） |
 | 11 | **定期的に監査**し、古くなったら更新する | 定期監査（同上） |
+| 12 | 場当たりに順に読まず、**観点にもとづくサンプリングで調査計画を先に立て**、途中の判断条件とマイルストーンで軌道修正する。俯瞰（依存・構造）と個別要素の両方を押さえる | 観点 × 区画の層別サンプリング、俯瞰と個別の 2 本の流れ、判断条件（[planned-exploration.md](planned-exploration.md)） |
+| 13 | 調査計画は**人にレビューを求める**。全体を俯瞰できる図（ドメインモデルなど）を多めにする | 計画レビューの資料（図 6 種）。セットアップ時の 1 回にまとめ、承認後は止まらない（同上） |
+| 14 | 解析を始めるときは、**その解析用のブランチを作って**始める | 解析用ブランチ（[scale-and-autonomous-run.md](scale-and-autonomous-run.md#解析用ブランチ)） |
 | 8 | 文書には要所に**図解**を入れる | Mermaid（`GP-14`） |
 | 9 | 解析用の **DevContainer**。環境によらず即時に解析できる | 解析用コンテナ（[../analysis-devcontainer.md](../analysis-devcontainer.md)） |
 
@@ -38,7 +41,7 @@ flowchart TB
     P0 --> CV --> IX1
     CV --> IX2
   end
-  IX1 --> P1["Phase 1 コードグラフ<br/>分母・作業リスト（GP-2・GP-17）"]
+  IX1 --> P1["Phase 1 コードグラフ<br/>分母・作業リスト（GP-2・GP-17）<br/>観点サンプリング → 調査計画 → 人のレビュー"]
   IX2 --> P2
   P1 --> P2["Phase 2 分析物<br/>根拠 path:line・構成の条件"]
   P2 --> H["人間用<br/>specs/（29148 章立て・図・統合ビュー）"]
@@ -51,7 +54,8 @@ flowchart TB
   AU --> P2
 ```
 
-- LLM が関わるのは Phase 1〜4 の読解と記述だけで、送り先は許可リストの提供元に限る。
+- LLM が関わるのは Phase 1〜4 の読解と記述だけで、送り先は許可リストの提供元に限る。LLM はクラウドの Claude を使い、手元では動かさない。
+- 解析は毎回その解析用のブランチで行い、検査に合格したら仕様リポジトリの本線（`spec/<spec-name>`）に自動で取り込む。
 - 構成ビューと索引は決定的なので、同じ断面・同じ道具の版から同じ結果が出る。道具の版は解析用コンテナで固定する。
 
 ## 2 系統のナレッジ
@@ -123,6 +127,13 @@ generated-by: <生成器と版>
 - **生成には Claude を既定で使い、GitHub Copilot CLI を補助に使う**（2026-12-18 決定）。
 - `gate-config.env` に許可リスト（例: `ALLOWED_MODEL_PROVIDERS=anthropic,github-copilot`）を持ち、
   走行の記録（進捗ノート）に実際に使った提供元とモデルを残す。許可リストに無い提供元を記録に見つけたら FAIL にする。
+- **LLM はクラウド SaaS 型の Claude を前提とする**（Claude Enterprise・Team・Pro プラン。2026-12-19 決定）。
+  ローカル LLM での実行は必須にしない。手元の機械は LLM を動かさないので、GPU は要らない。
+- **プランごとのデータの扱いを確かめてから使う。** Team と Enterprise は商用規約で、送ったコードとプロンプトは
+  生成モデルの学習に使われず、標準の保存期間は 30 日。Pro は個人向け規約で、「モデルの改善に使う」設定がオンだと
+  学習に使われ、保存期間は 5 年になる（オフなら 30 日）。業務のコードを Pro で扱うなら、この設定をオフにし、
+  組織の方針で使ってよいかを確かめる（[Claude Code のデータの扱い](https://code.claude.com/docs/en/data-usage)）。
+- **予算はプランの利用枠で考える。** 走行は利用枠に合わせて何回かに分け、作業リストと進捗ノートから再開する（`GP-28`）。
 - 構成ビュー・索引・分母の数え方は手元の決定的な処理で行い、コードを外に出さない（解析用コンテナで完結する）。
 - 埋め込み（エンベディング）や外部の索引サービスに送る場合も同じ許可リストに従う。
 
@@ -222,5 +233,6 @@ flowchart LR
 - OpenWiki（差分更新と PR）: https://docs.langchain.com/oss/openwiki/automate-updates.md
 - CodeWiki: https://arxiv.org/abs/2510.24428
 - OpenVEX（確認状態の形の手本）: https://github.com/openvex/spec/blob/main/OPENVEX-SPEC.md
+- Claude Code のデータの扱い（プランごとの学習と保存期間）: https://code.claude.com/docs/en/data-usage
 - SWE-QA: https://arxiv.org/abs/2509.14635v1
-- 条件コンパイルと 100 万行・自律走行の出典は、それぞれの文書の末尾にある。
+- 条件コンパイル・100 万行と自律走行・計画してから調べる方式の出典は、それぞれの文書の末尾にある。

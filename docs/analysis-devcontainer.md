@@ -8,6 +8,8 @@ Windows・macOS・Linux のどれでも、コンテナを開けば同じ版の�
 
 > codebase-atlas 自体は今も bash・Markdown・Python 標準ライブラリだけで動きます（依存ゼロの核心は変えません）。
 > 解析用コンテナは**任意の実行環境**で、使わずに手元の道具で進めることもできます。
+> コンテナは構成ビューと索引を作る決定的な処理のためのもので、LLM は動かしません（GPU は要りません）。
+> AI の読解はクラウドの Claude（Enterprise・Team・Pro プラン）で行います（2026-12-19 決定）。
 
 ## 何が入っているか
 
@@ -93,8 +95,12 @@ atlas-verify-tools                                    # 道具がそろってい
 cd /workspaces/codebase-atlas
 ./init.sh /workspaces/work/target my-system rebuild --playbook <名前>
 cd /workspaces/work/target-spec
+# この解析用のブランチを作る（本線 spec/my-system から。2026-12-19 決定）
+git switch -c "run/my-system/initial-$(date +%Y%m%d)-$(git -C /workspaces/work/target rev-parse --short=7 HEAD)"
 python3 spec-extraction/tools/atlas_graph.py build    # graphify でコードグラフを作る（GP-108）
 ```
+
+ブランチの名前と取り込み方は [designs/scale-and-autonomous-run.md](designs/scale-and-autonomous-run.md#解析用ブランチ) にあります。
 
 以降の進め方は [how-it-works.md](how-it-works.md) と同じです。仕様リポジトリは
 `/workspaces/work/target-spec`（PC では `ATLAS_WORK` の中の `target-spec`）にあります。
@@ -119,6 +125,12 @@ git ls-files '*.c' '*.h' '*.cc' '*.cpp' '*.hpp' | xargs -r grep -hoE '^[[:space:
 1. 結果を `00-ingestion/configurations.candidates.md` に書く（見つけたファイルの `path:line`、構成の候補、おすすめ）。
 2. 人に確認してもらい、対象にする構成・名前・意味を決める。
 3. 決まったものを `00-ingestion/configurations.md` に書き、外した候補とその理由を ADR に残す。
+
+### 5. 調査計画を立ててレビューを受ける
+
+構成の確定と同じ場で、調査計画を図でレビューしてもらいます（[designs/planned-exploration.md](designs/planned-exploration.md#計画レビュー)）。
+計画を作る道具は段階 A〜B で用意する予定で、それまでは観点の表に沿ってサンプルを読み、`01-code-graph/plan/overview.md` に
+仮の全体像の図と計画を書いて確認してもらいます。承認の後の走行は止めません。
 
 ## C/C++ の `compile_commands.json` を作る
 
