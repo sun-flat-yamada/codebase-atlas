@@ -255,6 +255,7 @@ The documents below are in Japanese.
 | Method for building two kinds of knowledge, for AI and for people (proposal) | [docs/designs/knowledge-atlas-method.md](docs/designs/knowledge-atlas-method.md) |
 | Per-configuration views for heavily `#ifdef`-ed code (proposal) | [docs/designs/configuration-views.md](docs/designs/configuration-views.md) |
 | Scaling to 1M–8M lines and running autonomously (proposal) | [docs/designs/scale-and-autonomous-run.md](docs/designs/scale-and-autonomous-run.md) |
+| Automatic ingestion, per-unit human review status (VEX-style), review campaigns and periodic audits (proposal) | [docs/designs/review-status-and-audit.md](docs/designs/review-status-and-audit.md) |
 | Design document (verifier isolation) | [docs/designs/verifier-isolation.md](docs/designs/verifier-isolation.md) |
 | How AI tool support works | [hosts/README.md](hosts/README.md) |
 | Generation rules and quality rules (documents the AI agent refers to; people do not need to read them) | [pipeline.md](pipeline.md) / [playbook.md](playbook.md) |

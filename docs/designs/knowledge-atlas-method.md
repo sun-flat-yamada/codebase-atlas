@@ -2,7 +2,7 @@
 
 **状態**: 提案（解析用コンテナは実装済み。ほかは段階的に実装する）
 **関連する規約**: GP-1〜GP-5（段階パイプライン・コードグラフ・分析・トレーサビリティ・UNKNOWN）・GP-6（監査）・GP-9（機械可読）・GP-14（図）・GP-16（敵対的検証）・GP-105（Playbook）・GP-106（Tier と HOLD）・GP-108（graphify）・SB-1（裏取り）・SB-5（非破壊）
-**詳細**: [configuration-views.md](configuration-views.md)（条件コンパイル）・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)（100 万〜800 万行と自律走行）・[../analysis-devcontainer.md](../analysis-devcontainer.md)（解析用コンテナ）
+**詳細**: [configuration-views.md](configuration-views.md)（条件コンパイル）・[review-status-and-audit.md](review-status-and-audit.md)（自動の取り込み・確認状態・定期監査）・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)（100 万〜800 万行と自律走行）・[../analysis-devcontainer.md](../analysis-devcontainer.md)（解析用コンテナ）
 **調査記録**: [../research/2026-12-knowledge-from-code.md](../research/2026-12-knowledge-from-code.md)（この提案の根拠になった調査。出典の全体もここにある）
 
 ---
@@ -19,7 +19,9 @@ codebase-atlas は、既存のソースコードから根拠付きの仕様（`s
 | 4 | 主に **C・C++・TypeScript**。ほかの言語も足せる | 言語ごとの差は Playbook と索引の設定に閉じ込める（「言語の足し方」） |
 | 5 | コンパイルオプション（プリプロセッサ条件）が大量にあっても、**指定した構成のソースを確定**できる | 構成ビュー（[configuration-views.md](configuration-views.md)） |
 | 6 | **100 万〜最大 800 万行**でも成り立つ。1 プロジェクトごと、モノリポジトリが基本 | 決定的な処理を全体に、AI の読解は小さな単位で。数百万行以上は区画に分けて並列に（[scale-and-autonomous-run.md](scale-and-autonomous-run.md)） |
-| 7 | 調査・探索は**自律で止まらずにやり切る** | 判断は積んで先へ進み、最後の PR で人に渡す（同上） |
+| 7 | 調査・探索は**自律で止まらずにやり切る** | 判断は積んで先へ進み、最後に判断待ちと保留を人に渡す（同上） |
+| 10 | 生成したナレッジは**自動で束に入れる**。人の確認は単位ごとの状態として持ち、使うときに見せる。全員での確認キャンペーンもできる | 確認状態（VEX にならう）と確認の単位（[review-status-and-audit.md](review-status-and-audit.md)） |
+| 11 | **定期的に監査**し、古くなったら更新する | 定期監査（同上） |
 | 8 | 文書には要所に**図解**を入れる | Mermaid（`GP-14`） |
 | 9 | 解析用の **DevContainer**。環境によらず即時に解析できる | 解析用コンテナ（[../analysis-devcontainer.md](../analysis-devcontainer.md)） |
 
@@ -43,7 +45,10 @@ flowchart TB
   P2 --> A["AI 用<br/>ai-knowledge/（入口・項目・手順・索引）"]
   H --> P4["Phase 4 監査<br/>引用の実在・網羅・2 系統の一致"]
   A --> P4
-  P4 --> PR["PR で人がレビュー"]
+  P4 --> B["束に自動で入れる<br/>確認状態は「未確認」"]
+  B --> RV["人が単位ごとに確認<br/>変更開発の PR・キャンペーン"]
+  RV --> AU["定期監査<br/>古さを検出して作り直す"]
+  AU --> P2
 ```
 
 - LLM が関わるのは Phase 1〜4 の読解と記述だけで、送り先は許可リストの提供元に限る。
@@ -67,14 +72,15 @@ AI 用と人間用で**別々に事実を作らない**。事実の正本は Pha
 | 根拠 | `[[分析物ID]]`・`path:line` | 同じ ID と `path:line` を front-matter に持つ |
 
 AI 用の入口を短く保つのは、リポジトリの指示ファイル（AGENTS.md など）を大きくしても成功率は上がらず、
-費用が 20% 以上増えたという評価（arXiv 2602.11988）による。
+推論の費用が増えたという評価（arXiv 2602.11988。LLM に書かせたファイルは成功率が上がらず費用が約 20〜23% 増、
+人が書いたファイルも成功率の差は有意でなく費用は最大 19% 増）による。
 
 ### AI 用バンドルの形（案）
 
 ```
 <仕様リポジトリ>/ai-knowledge/
   AGENTS.md                 # 入口。目次・用語・作業の約束だけ（目安 150 行以内）
-  index.json                # 全項目の一覧（id・種類・対象パス・presence・source-commit・verified）
+  index.json                # 全項目の一覧（id・種類・対象パス・presence・source-commit・verified・単位と確認状態）
   items/<領域>/<id>.md      # 1 項目 1 ファイル。front-matter に根拠と条件
   skills/<作業>/SKILL.md    # ビルド・テスト・構成の切り替えなど、手順として使うもの（Agent Skills 形式）
 ```
@@ -89,7 +95,10 @@ derived-from: [ARCH-12, API-31]    # 元の分析物（正本）
 source-commit: <hash>
 source-paths: [src/pay/charge.c:120-188]
 presence: "cfg-standard || cfg-enterprise"   # 構成の条件（configuration-views.md）
-verified: true|false               # GP-16 の検証を通ったか
+units: [UNIT-bc-payment]           # 確認の単位（review-status-and-audit.md）
+verified:
+  gp16: true|false                 # GP-16 の検証を通ったか
+  human: unreviewed                # 単位の確認状態（unreviewed|confirmed|corrected|disputed|stale|not_applicable）
 generated-by: <生成器と版>
 ---
 ```
@@ -146,12 +155,14 @@ sequenceDiagram
   V-->>W: 合否（不合格はやり直しか保留）
   W->>R: 1 単位ごとにコミット
   R->>R: 監査ゲート（2 系統の一致を含む）
-  R-->>G: PR（人がレビューして取り込む）
+  R->>R: 合格なら自動で束に入れる（確認済みの単位は要再確認に）
 ```
 
 - 変わっていない単位は作り直さない。影響の範囲はコードグラフのエッジと索引の呼び出し関係で決める。
 - 構成ビューの差（どの構成で通る行が変わったか）も影響の判定に入れる。
-- 更新は PR で人に渡す（自動で取り込まない）。
+- 自動の検査を通った更新は自動で束に入れる（2026-12-19 決定）。人の確認は束に入れたあと、単位ごとの確認状態として
+  積み上げる。根拠が変わった確認済みの単位は「要再確認」に戻す（[review-status-and-audit.md](review-status-and-audit.md)）。
+- 定期監査（週 1・リリース時・随時）で、根拠の変化・期限切れ・生成器の更新を検出し、作り直す（同上）。
 
 ## 新しい手法の取り込み（進化させ続ける）
 
@@ -161,6 +172,7 @@ flowchart LR
   C --> E["固定した評価で比べる<br/>同じ題材・同じ質問・同じ基準"]
   E --> D{"基準を超えたか"}
   D -- はい --> A["取り込む<br/>GP/SB の改訂・道具の版・Playbook"]
+  F["変更開発・キャンペーンでの<br/>確認率・否認率"] --> E
   D -- いいえ --> K["見送り<br/>理由を記録して再評価の条件を書く"]
   A --> PR["PR で人がレビュー"]
 ```
@@ -171,6 +183,7 @@ flowchart LR
    仕様の正しさ（`G-*` ゲート・検証役の fabricated 率）、AI 用ナレッジを使ったときのエージェントの作業成功率・費用を測る。
 3. **今の方式（A）と候補（B）を同じ条件で走らせる。** B が A を基準以上に上回ったものだけを取り込む。
    費用だけ増えて成功率が変わらないもの（例: 入口の指示ファイルを大きくする）は取り込まない。
+   運用で集まる人の確認（否認率など）も指標に加え、否認した単位は評価の題材に足す。
 4. **取り込みはフレームワークの規約として行う。** 取り込んだ知見は GP/SB の改訂として記録し
    （採番はこのリポジトリだけ。CLAUDE.md の「採番権の所在」）、道具の版は解析用コンテナで上げる。
 
@@ -183,6 +196,7 @@ flowchart LR
 | 3 | AI 用バンドルのテンプレートと `G-AIK-*` ゲート | 未着手 |
 | 4 | 差分更新（影響範囲の判定と作業リストの生成） | 未着手 |
 | 5 | 自律走行（作業リスト・予算・Decision Queue を使った止まらない走行）と評価の題材 | 未着手 |
+| 6 | 確認状態・使うときの表示・定期監査・変更開発での確認・確認キャンペーン（[review-status-and-audit.md](review-status-and-audit.md) の段階 A〜E） | 未着手 |
 
 ## 決めてほしいこと
 
@@ -207,5 +221,6 @@ flowchart LR
 - OKF v0.3: https://cloud.google.com/blog/products/data-analytics/introducing-okf-v0-3
 - OpenWiki（差分更新と PR）: https://docs.langchain.com/oss/openwiki/automate-updates.md
 - CodeWiki: https://arxiv.org/abs/2510.24428
+- OpenVEX（確認状態の形の手本）: https://github.com/openvex/spec/blob/main/OPENVEX-SPEC.md
 - SWE-QA: https://arxiv.org/abs/2509.14635v1
 - 条件コンパイルと 100 万行・自律走行の出典は、それぞれの文書の末尾にある。

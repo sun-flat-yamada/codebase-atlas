@@ -18,8 +18,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   records in `docs/research/README.md`.
 - Design proposals (not yet implemented): `docs/designs/knowledge-atlas-method.md` (two knowledge outputs, for
   AI and for people, from the same evidence), `docs/designs/configuration-views.md` (per-configuration views
-  for heavily `#ifdef`-ed C/C++) and `docs/designs/scale-and-autonomous-run.md` (1M to 8M lines, unattended
-  runs that do not stop).
+  for heavily `#ifdef`-ed C/C++), `docs/designs/scale-and-autonomous-run.md` (1M to 8M lines, unattended
+  runs that do not stop) and `docs/designs/review-status-and-audit.md` (generated knowledge enters the bundle
+  automatically once automatic checks pass; humans record a VEX-style review status per human-readable unit,
+  shown wherever the knowledge is used, during change development and in team-wide review campaigns; periodic
+  audits find stale knowledge and regenerate it).
 - Playbook `angular-typescript` for Angular SPAs (Angular CLI 6+ and Nx, NgModule and standalone): screens from
   the route definitions (`component`, `loadComponent`, `loadChildren`) cross-checked against components no
   template embeds, REST calls (`HttpClient`, URL-taking wrappers, `httpResource`) by two paths, workspace
