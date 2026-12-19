@@ -22,9 +22,13 @@ Python 標準ライブラリだけで動く。解析対象は読むだけで、�
   status        走行の状態を表示する
   check-mainline 本線に、許可していない直接のコミットが無いかを調べる（あれば exit 1）
   shard         並列の区画を git worktree で割り当てる（add）・統合する（merge）
-  ask           Claude Code を非対話で呼ぶ（空の作業ディレクトリ・読み取りの道具だけ）
+  ask           Claude Code を非対話で呼ぶ（空の作業ディレクトリ・読み取りの道具だけ）。単位ごとの利用量を記録する
+  resume        利用枠や中断で止まった走行を、止まった所から続ける（#51）
+  units         単位の進み具合（pending: 計画した単位のうち終わっていないもの / report: 利用量の集計）
+  queue         判断待ち・未検証のキュー（add・resolve・list。#50）
 
 終了コード: 0 = 成功 / 1 = 検出あり（check-mainline） / 2 = 入力の不備・前提を満たさない
+           3 = 解析の提供元が断った（認証・請求など。待っても直らない） / 75 = 一時停止（利用枠など。resume で続ける）
 """
 
 from __future__ import annotations
@@ -53,14 +57,30 @@ KINDS = ("setup", "plan", "explore", "update", "audit")
 LOCK_FILE = "00-setup/configurations.lock.json"
 PLAN_FILE = "01-plan/plan.md"
 APPROVAL_FILE = "01-plan/plan-approval.json"
-SKELETON_DIRS = ("00-setup", "01-plan", "facts", "ai-knowledge", "human-knowledge", "review", "runs")
+SKELETON_DIRS = ("00-setup", "01-plan", "facts", "ai-knowledge", "human-knowledge", "review", "queue", "runs")
 SHARD_DIR = ".atlas-shards"
 STATE_FILE = "atlas-state.json"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHARD_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-DEFAULT_MAINLINE_PATHS = "review/"
+DEFAULT_MAINLINE_PATHS = "review/ queue/"
 DEFAULT_ALLOWED_TOOLS = "Read Grep Glob"
 MERGE_MESSAGE_RE = re.compile(r"^atlas: (milestone|finish) run/[a-z0-9-]+/")
+UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+EXIT_REFUSED = 3
+EXIT_PAUSED = 75  # sysexits の EX_TEMPFAIL。待てば続けられる
+DEFAULT_RESUME_INTERVAL_S = 1800
+# 待っても直らない提供元の拒否（API の再試行イベントの error。公式文書 headless の「Handle API retries」）
+FATAL_ERRORS = {
+    "authentication_failed",
+    "oauth_org_not_allowed",
+    "account_on_hold",
+    "billing_error",
+    "invalid_request",
+    "model_not_found",
+    "cloud_credential_error",
+}
+QUEUE_FILES = {"decision": "queue/decisions.jsonl", "verification": "queue/verifications.jsonl"}
+QUEUE_PREFIX = {"decision": "DQ", "verification": "VQ"}
 
 
 class InputError(Exception):
@@ -295,7 +315,8 @@ README = """# {name}（コードベース調査リポジトリ）
 
 - 本線は `atlas/{name}`。解析は `run/{name}/<種類>-<日付>-<断面>` のブランチで行い、
   ゲートに合格した分をマージコミットで取り込みます。
-- 本線に直接コミットしてよいのは `review/`（確認台帳）だけです。`atlas_run.py check-mainline` が検査します。
+- 本線に直接コミットしてよいのは `review/`（確認台帳）と `queue/`（判断の記入）だけです。
+  `atlas_run.py check-mainline` が検査します。
 - 人を待つのは初期化の 2 段（`00-setup/` の構成の確定、`01-plan/` の計画のレビュー）だけです。
 
 | 置き場 | 中身 |
@@ -306,7 +327,8 @@ README = """# {name}（コードベース調査リポジトリ）
 | `ai-knowledge/` | AI 用のナレッジ（`index.json` は統合のときに決定的に組み立てる） |
 | `human-knowledge/` | 人間用のナレッジ |
 | `review/` | 確認台帳（追記だけ） |
-| `runs/` | 走行ごとの記録 |
+| `queue/` | 判断待ち・未検証のキュー（追記だけ。一覧は `atlas_run.py queue list` が `queue/README.md` に作る） |
+| `runs/` | 走行ごとの記録（`run.json`・単位ごとの利用量 `units.jsonl`・節目） |
 """
 
 CONFIG_TEMPLATE = """# コードベース調査リポジトリの設定（tools/atlas_run.py が読む）
@@ -323,6 +345,12 @@ ATLAS_ALLOWED_TOOLS='{tools}'
 ATLAS_GATE_CMD=
 # 本線に直接コミットしてよいパス（空白区切り。前方一致）。
 ATLAS_MAINLINE_PATHS='{mainline_paths}'
+# 利用枠が戻るのを 1 回の呼び出しで待つ上限（ミリ秒）。これより先なら一時停止し、resume で続ける。
+ATLAS_USAGE_LIMIT_WAIT_MS=900000
+# 混雑（429・529）を 1 回の呼び出しで待つ上限（ミリ秒）。
+ATLAS_CAPACITY_WAIT_MS=1800000
+# 利用枠の戻る時刻が分からないときに、resume が次に試すまでの間隔（秒）。
+ATLAS_RESUME_INTERVAL_S=1800
 """
 
 
@@ -401,7 +429,10 @@ def cmd_init(args: argparse.Namespace) -> int:
         newline="\n",
     )
     (repo / "README.md").write_text(README.format(name=name, source=source), encoding="utf-8", newline="\n")
-    (repo / ".gitignore").write_text(f"/{SHARD_DIR}/\n/.atlas-work/\n", encoding="utf-8", newline="\n")
+    # 生成する一覧（queue/README.md）は版管理しない。追記だけの記録は、両方の追記を残す union で併合する。
+    ignore = f"/{SHARD_DIR}/\n/.atlas-work/\n/queue/README.md\n"
+    (repo / ".gitignore").write_text(ignore, encoding="utf-8", newline="\n")
+    (repo / ".gitattributes").write_text("*.jsonl merge=union\n", encoding="utf-8", newline="\n")
     for d in SKELETON_DIRS:
         (repo / d).mkdir(exist_ok=True)
         (repo / d / ".gitkeep").write_text("", encoding="utf-8")
@@ -552,7 +583,7 @@ def shard_names(repo: Path, cfg: dict[str, str], branch: str) -> list[str]:
     return sorted(r[len(prefix) :] for r in refs if r)
 
 
-def assemble(repo: Path) -> list[str]:
+def assemble(repo: Path, branch: str) -> list[str]:
     """区画の成果を、共有の台帳と index.json に決定的に組み立てる（同じ区画の成果から同じ結果）。"""
     shards_root = repo / "shards"
     if not shards_root.is_dir():
@@ -596,6 +627,29 @@ def assemble(repo: Path) -> list[str]:
             dest = repo / "ai-knowledge" / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(f, dest)
+    # キュー: 区画が積んだ追記を、区画の名前の順に本体へ足す（同じ ID は 1 回だけ）。
+    for kind, rel in QUEUE_FILES.items():
+        known = {e["id"] for e in queue_events(repo, kind) if e["op"] == "add"}
+        for shard in shards:
+            f = shards_root / shard / rel
+            if not f.is_file():
+                continue
+            for line in f.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                event = json.loads(line)
+                if event["op"] == "add" and event["id"] in known:
+                    continue
+                known.add(event["id"])
+                append_event(repo, kind, event)
+    # 単位の記録: 区画の units.jsonl を、区画の名前の順に走行の記録へ足す。
+    run_units = repo / "runs" / run_id(branch) / "units.jsonl"
+    for shard in shards:
+        f = shards_root / shard / "units.jsonl"
+        if f.is_file():
+            run_units.parent.mkdir(parents=True, exist_ok=True)
+            with run_units.open("a", encoding="utf-8", newline="\n") as out:
+                out.write("".join(x + "\n" for x in f.read_text(encoding="utf-8").splitlines() if x.strip()))
     ai_root = repo / "ai-knowledge"
     index = [
         {"path": p.relative_to(ai_root).as_posix(), "sha256": sha256_file(p)}
@@ -626,8 +680,8 @@ def cmd_shard_merge(args: argparse.Namespace) -> int:
     for shard in names:
         sb = shard_branch(cfg, branch, shard)
         git(repo, "merge", "--no-ff", "-q", "-m", f"atlas: merge shard {shard}", sb)
-    merged = assemble(repo)
-    git(repo, "add", "-A", "facts", "ai-knowledge", "shards")
+    merged = assemble(repo, branch)
+    git(repo, "add", "-A", "facts", "ai-knowledge", "queue", "runs", "shards")
     git(repo, "commit", "-q", "-m", f"atlas: assemble shards ({', '.join(merged)})")
     for shard in names:
         git(repo, "worktree", "remove", "--force", str(repo / SHARD_DIR / shard), check=False)
@@ -649,7 +703,8 @@ def unsafe_reason(directory: Path) -> str:
 
 def claude_argv(cfg: dict[str, str], add_dirs: list[Path], model: str) -> list[str]:
     exe = shlex.split(os.environ.get("ATLAS_CLAUDE_CMD", "claude"))
-    argv = [*exe, "-p", "--output-format", "json", "--permission-mode", "dontAsk"]
+    # stream-json は API の再試行イベント（system/api_retry。error の種類と利用枠の戻る時刻）を受け取るため。
+    argv = [*exe, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk"]
     if cfg.get("ATLAS_AUTH", "subscription") == "api":
         argv.append("--bare")  # 商用 API のときだけ。購読プランは --bare では認証できない（#15）
     model = model or cfg.get("ATLAS_MODEL", "")
@@ -662,10 +717,108 @@ def claude_argv(cfg: dict[str, str], add_dirs: list[Path], model: str) -> list[s
     return argv
 
 
+def claude_env(cfg: dict[str, str]) -> dict[str, str]:
+    env = dict(os.environ)
+    if cfg.get("ATLAS_AUTH", "subscription") != "api":
+        env.pop("ANTHROPIC_API_KEY", None)  # プランで動かすときに、API キーへ黙って切り替わらないように
+    # 待てば戻る混雑・利用枠は Claude Code 自身に待たせ、上限を越える待ちは一時停止にする（#19・#51）。
+    env.setdefault("CLAUDE_CODE_RETRY_WATCHDOG", "1")
+    env.setdefault("CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS", cfg.get("ATLAS_USAGE_LIMIT_WAIT_MS", "900000"))
+    env.setdefault("CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS", cfg.get("ATLAS_CAPACITY_WAIT_MS", "1800000"))
+    return env
+
+
+def parse_stream(text: str) -> tuple[dict | None, list[dict]]:
+    """stream-json の出力から、最後の result と API の再試行イベントを取り出す。"""
+    result: dict | None = None
+    retries: list[dict] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if msg.get("type") == "result":
+            result = msg
+        elif msg.get("type") == "system" and msg.get("subtype") == "api_retry":
+            retries.append(msg)
+    return result, retries
+
+
+def classify(result: dict | None, retries: list[dict], returncode: int) -> tuple[str, str, int | None]:
+    """呼び出しの結末を done・paused（待てば続けられる）・failed（待っても直らない）に分ける。"""
+    resets = [r["usage_limit"]["resets_at"] for r in retries if isinstance(r.get("usage_limit"), dict)]
+    resets_at = max(int(x) for x in resets) if resets else None
+    error = retries[-1].get("error", "") if retries else ""
+    if result is not None and not result.get("is_error") and returncode == 0:
+        return "done", "", None
+    if resets_at is not None:
+        return "paused", "usage_limit", resets_at
+    text = str((result or {}).get("result", ""))
+    if re.search(r"hit your .*limit", text, re.IGNORECASE):
+        return "paused", "usage_limit", None
+    if error in FATAL_ERRORS:
+        return "failed", error, None
+    if error or returncode in (143, 130) or result is None:
+        return "paused", error or f"exit {returncode}", None  # 混雑・中断・途中で切れた
+    return "failed", "is_error", None
+
+
+def own_dir(repo: Path) -> Path:
+    """書いてよい場所。区画のブランチでは shards/<区画>/ だけ（#49 改善案 4）、それ以外はリポジトリ全体。"""
+    parts = current_branch(repo).split("/")
+    if len(parts) == 4 and parts[0] == "shard":
+        return repo / "shards" / parts[3]
+    return repo
+
+
+def units_path(repo: Path, branch: str) -> Path:
+    base = own_dir(repo)
+    return base / "units.jsonl" if base != repo else repo / "runs" / run_id(branch) / "units.jsonl"
+
+
+def unit_records(repo: Path, branch: str) -> list[dict]:
+    records: list[dict] = []
+    for path in dict.fromkeys((repo / "runs" / run_id(branch) / "units.jsonl", units_path(repo, branch))):
+        if path.is_file():
+            records += [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return records
+
+
+def unit_status(records: list[dict]) -> dict[str, str]:
+    """単位ごとの最後の状態（追記だけの記録を畳む）。"""
+    status: dict[str, str] = {}
+    for r in records:
+        status[r["unit"]] = r["status"]
+    return status
+
+
+def append_unit(repo: Path, branch: str, record: dict) -> Path:
+    path = units_path(repo, branch)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(dumps_line(record) + "\n")
+    return path
+
+
+def discard_partial(repo: Path) -> None:
+    """単位の途中で止まったときの書きかけを捨てる（コミット済みの成果は残る。#19・#51）。"""
+    git(repo, "reset", "-q", "--hard", "HEAD")
+    git(repo, "clean", "-q", "-fd")
+
+
 def cmd_ask(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
-    working_run(repo, load_state(repo))  # 本線では呼ばない
+    state = load_state(repo)
+    branch = working_run(repo, state)  # 本線では呼ばない
+    if args.unit:
+        if not UNIT_RE.match(args.unit):
+            raise InputError(f"単位の名前に使えない文字があります: {args.unit}")
+        if unit_status(unit_records(repo, branch)).get(args.unit) == "done" and not args.redo:
+            raise InputError(f"単位 {args.unit} はもう終わっています（作り直すときは --redo）")
     prompt = Path(args.prompt_file).read_text(encoding="utf-8")
     source = Path(native_path(cfg["SOURCE_PATH"])).resolve()
     add_dirs = [source, repo, *(Path(d).resolve() for d in args.add_dir)]
@@ -673,23 +826,269 @@ def cmd_ask(args: argparse.Namespace) -> int:
         reason = unsafe_reason(d)
         if reason:
             raise InputError(f"{reason}。確認なしに走りうるので、ここを読ませて呼びません")
-    env = dict(os.environ)
-    if cfg.get("ATLAS_AUTH", "subscription") != "api":
-        env.pop("ANTHROPIC_API_KEY", None)  # プランで動かすときに、API キーへ黙って切り替わらないように
+    model = args.model or cfg.get("ATLAS_MODEL", "")
     with tempfile.TemporaryDirectory(prefix="atlas-session-") as workdir:
         proc = subprocess.run(
-            claude_argv(cfg, add_dirs, args.model or ""),
+            claude_argv(cfg, add_dirs, model),
             cwd=workdir,
             input=prompt,
             capture_output=True,
             text=True,
             encoding="utf-8",
-            env=env,
+            env=claude_env(cfg),
         )
-    sys.stdout.write(proc.stdout)
-    if proc.returncode != 0:
+    result, retries = parse_stream(proc.stdout)
+    status, error, resets_at = classify(result, retries, proc.returncode)
+    record = {
+        "unit": args.unit or "",
+        "status": status,
+        "error": error,
+        "resets_at": resets_at,
+        "model": model,
+        "cost_usd": (result or {}).get("total_cost_usd"),  # 手元の見積もり（請求額と違いうる）
+        "usage": (result or {}).get("usage"),
+        "num_turns": (result or {}).get("num_turns"),
+        "duration_ms": (result or {}).get("duration_ms"),
+        "session_id": (result or {}).get("session_id", ""),
+        "context_sha256": args.context_sha256 or "",
+        "input_fingerprint": args.input_fingerprint or "",
+        "at": now_iso(),
+    }
+    if status == "done":
+        if args.unit:
+            append_unit(repo, branch, record)  # 単位の成果と一緒にコミットする
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    # 止まった: 書きかけを捨て、止まった記録だけをコミットする。
+    discard_partial(repo)
+    path = append_unit(repo, branch, record)
+    git(repo, "add", str(path.relative_to(repo)))
+    git(repo, "commit", "-q", "-m", f"atlas: {status} at unit {args.unit or '-'} ({error})")
+    run = state["runs"][branch]
+    if status == "paused":
+        run.update(status="paused", paused_at=now_iso(), resets_at=resets_at, reason=error, unit=args.unit or "")
+        save_state(repo, state)
+        when = _dt.datetime.fromtimestamp(resets_at, _dt.timezone.utc).isoformat() if resets_at else "不明"
+        unit = args.unit or "-"
+        print(f"PAUSED {error}: 単位 {unit} は未完了。利用枠が戻る時刻: {when}。resume で続ける", file=sys.stderr)
+        return EXIT_PAUSED
+    print(f"FAILED {error}: 解析の提供元が断りました（待っても直らない）。設定を確かめてください", file=sys.stderr)
+    if proc.stderr:
         sys.stderr.write(proc.stderr)
-    return proc.returncode
+    return EXIT_REFUSED
+
+
+# ---- 再開（#51） -----------------------------------------------------------------------------
+
+
+def resume_time(run: dict, cfg: dict[str, str]) -> _dt.datetime | None:
+    if run.get("status") != "paused":
+        return None
+    if run.get("resets_at"):
+        return _dt.datetime.fromtimestamp(int(run["resets_at"]), _dt.timezone.utc)
+    paused = _dt.datetime.fromisoformat(run.get("paused_at") or now_iso())
+    interval = int(cfg.get("ATLAS_RESUME_INTERVAL_S", str(DEFAULT_RESUME_INTERVAL_S)))
+    return paused + _dt.timedelta(seconds=interval)
+
+
+def utcnow() -> _dt.datetime:
+    fixed = os.environ.get("ATLAS_NOW", "")  # テストで時刻を固定する（ISO 8601）
+    return _dt.datetime.fromisoformat(fixed) if fixed else _dt.datetime.now(_dt.timezone.utc)
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    state = load_state(repo)
+    candidates = open_runs(state)  # 取り込み済み・取りやめた走行は選ばない
+    if not candidates:
+        raise InputError("続きから走らせる走行がありません（start で始める）")
+    if len(candidates) > 1:
+        raise InputError(f"進行中の走行が複数あります: {', '.join(candidates)}（abandon で整理する）")
+    branch = candidates[0]
+    run = state["runs"][branch]
+    if not git_ok(repo, "rev-parse", "--verify", f"refs/heads/{branch}"):
+        raise InputError(f"解析用ブランチがありません: {branch}")
+    when = resume_time(run, cfg)
+    if when is not None and utcnow() < when and not args.now:
+        print(f"WAIT {branch} は {when.isoformat()} 以降に続けます（{run.get('reason', '')}）", file=sys.stderr)
+        return EXIT_PAUSED
+    if current_branch(repo) != branch:
+        if git(repo, "status", "--porcelain"):
+            discard_partial(repo)
+        git(repo, "switch", "-q", branch)
+    elif git(repo, "status", "--porcelain"):
+        print("note: 書きかけの変更を捨てて続けます", file=sys.stderr)
+        discard_partial(repo)
+    run_gate(repo, cfg, "resume")  # 壊れていないことを確かめてから次の単位へ
+    run.update(status="active", resumed_at=now_iso())
+    for key in ("resets_at", "reason"):
+        run.pop(key, None)
+    save_state(repo, state)
+    pending = sorted(u for u, st in unit_status(unit_records(repo, branch)).items() if st != "done")
+    print(f"resumed {branch}")
+    for u in pending:
+        print(f"pending {u}")
+    return 0
+
+
+def cmd_units_pending(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    branch = working_run(repo, load_state(repo))
+    done = {u for u, st in unit_status(unit_records(repo, branch)).items() if st == "done"}
+    planned = [x.strip() for x in Path(args.plan).read_text(encoding="utf-8").splitlines()]
+    seen: set[str] = set()
+    for u in planned:
+        if u and not u.startswith("#") and u not in done and u not in seen:
+            seen.add(u)
+            print(u)
+    return 0
+
+
+def cmd_units_report(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    branch = working_run(repo, load_state(repo))
+    records = unit_records(repo, branch)
+    status = unit_status(records)
+    counts: dict[str, int] = {}
+    for st in status.values():
+        counts[st] = counts.get(st, 0) + 1
+    tokens: dict[str, int] = {}
+    cost = 0.0
+    for r in records:
+        cost += float(r.get("cost_usd") or 0)
+        for k, v in (r.get("usage") or {}).items():
+            if isinstance(v, int):
+                tokens[k] = tokens.get(k, 0) + v
+    report = {
+        "branch": branch,
+        "units": counts,
+        "calls": len(records),
+        "cost_usd_estimate": round(cost, 6),
+        "tokens": dict(sorted(tokens.items())),
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+# ---- 判断待ち・未検証のキュー（#50） ---------------------------------------------------------------
+
+
+def queue_events(repo: Path, kind: str, base: Path | None = None) -> list[dict]:
+    events: list[dict] = []
+    for path in dict.fromkeys((repo / QUEUE_FILES[kind], (base or repo) / QUEUE_FILES[kind])):
+        if path.is_file():
+            events += [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return events
+
+
+def queue_items(events: list[dict]) -> dict[str, dict]:
+    """追記だけの記録を畳んで、項目ごとのいまの姿にする。"""
+    # 併合（union）で行の順が入れ替わっても同じ姿になるよう、追加を先に、決着を後に畳む。
+    items: dict[str, dict] = {}
+    for e in events:
+        if e["op"] == "add" and e["id"] not in items:
+            items[e["id"]] = {**e, "resolution": None}
+    for e in events:
+        if e["op"] == "resolve" and e["id"] in items and items[e["id"]]["resolution"] is None:
+            items[e["id"]]["resolution"] = e
+    return items
+
+
+def queue_id(kind: str, subject: str, unit: str) -> str:
+    digest = hashlib.sha256(f"{kind}\n{unit}\n{subject}".encode()).hexdigest()[:10]
+    return f"{QUEUE_PREFIX[kind]}-{digest}"
+
+
+def append_event(base: Path, kind: str, event: dict) -> None:
+    path = base / QUEUE_FILES[kind]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(dumps_line(event) + "\n")
+
+
+def render_queue(repo: Path) -> str:
+    """キューの一覧（人が読む）。同じ記録から同じ一覧を作る（時刻は記録にあるものだけを使う）。"""
+    lines = ["# 判断待ち・未検証のキュー", "", "`atlas_run.py queue list` が `queue/*.jsonl` から作る。", ""]
+    for kind, title in (("decision", "判断待ち（Decision Queue）"), ("verification", "未検証（Verification Queue）")):
+        items = queue_items(queue_events(repo, kind))
+        open_ = [i for k, i in sorted(items.items()) if i["resolution"] is None]
+        closed = [i for k, i in sorted(items.items()) if i["resolution"] is not None]
+        lines += [f"## {title}: 未決 {len(open_)} 件 / 決着 {len(closed)} 件", ""]
+        if open_:
+            lines += ["| ID | 決めること | 候補 | おすすめ | 根拠 | 単位 |", "|---|---|---|---|---|---|"]
+            for i in open_:
+                candidates = " / ".join(i.get("candidates") or [])
+                evidence = "<br>".join(i.get("evidence") or [])
+                lines.append(
+                    f"| {i['id']} | {i['subject']} | {candidates} | {i.get('recommendation') or ''} | "
+                    f"{evidence} | {i.get('unit') or ''} |"
+                )
+            lines.append("")
+        if closed:
+            lines += ["| ID | 決めること | 決めた内容 | 決めた人 |", "|---|---|---|---|"]
+            for i in closed:
+                r = i["resolution"]
+                lines.append(f"| {i['id']} | {i['subject']} | {r.get('choice', '')} | {r.get('by', '')} |")
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_queue_list(repo: Path) -> Path:
+    path = repo / "queue" / "README.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(render_queue(repo), encoding="utf-8", newline="\n")
+    return path
+
+
+def cmd_queue_add(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    branch = working_run(repo, load_state(repo))  # 走行のあいだに積む（本線では積まない）
+    base = own_dir(repo)
+    qid = queue_id(args.kind, args.subject, args.unit or "")
+    if qid in queue_items(queue_events(repo, args.kind, base)):
+        print(f"exists {qid}")
+        return 0
+    if args.kind == "decision" and not args.candidate:
+        raise InputError("判断待ちには候補（--candidate）を 1 つ以上つけてください")
+    event = {
+        "op": "add",
+        "id": qid,
+        "kind": args.kind,
+        "subject": args.subject,
+        "candidates": args.candidate,
+        "recommendation": args.recommend or "",
+        "evidence": args.evidence,
+        "unit": args.unit or "",
+        "run": branch,
+        "at": now_iso(),
+    }
+    append_event(base, args.kind, event)
+    print(qid)
+    return 0
+
+
+def cmd_queue_resolve(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    kind = next((k for k, pre in QUEUE_PREFIX.items() if args.id.startswith(pre + "-")), "")
+    if not kind:
+        raise InputError(f"キューの ID ではありません: {args.id}")
+    base = own_dir(repo)
+    items = queue_items(queue_events(repo, kind, base))
+    if args.id not in items:
+        raise InputError(f"キューにありません: {args.id}")
+    if items[args.id]["resolution"] is not None:
+        raise InputError(f"もう決着しています: {args.id}")
+    append_event(base, kind, {"op": "resolve", "id": args.id, "choice": args.choice, "by": args.by, "at": now_iso()})
+    print(f"resolved {args.id}")
+    return 0
+
+
+def cmd_queue_list(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    path = write_queue_list(repo)
+    print(f"wrote {path.relative_to(repo)}")
+    return 0
 
 
 # ---- 引数 -----------------------------------------------------------------------------
@@ -748,7 +1147,39 @@ def build_parser() -> argparse.ArgumentParser:
     k.add_argument("--prompt-file", required=True)
     k.add_argument("--add-dir", action="append", default=[], help="ほかに読ませるディレクトリ（構成ビューなど）")
     k.add_argument("--model")
+    k.add_argument("--unit", help="単位の名前（利用量を runs/<走行>/units.jsonl に記録し、二重に作らない）")
+    k.add_argument("--redo", action="store_true", help="終わった単位を作り直す")
+    k.add_argument("--context-sha256", help="渡した文脈のハッシュ（#17）")
+    k.add_argument("--input-fingerprint", help="単位の入力指紋（#14）")
     k.set_defaults(func=cmd_ask)
+
+    rs = with_repo(sub.add_parser("resume", help="止まった走行を続きから"))
+    rs.add_argument("--now", action="store_true", help="利用枠の戻る時刻を待たずに試す")
+    rs.set_defaults(func=cmd_resume)
+
+    un = sub.add_parser("units", help="単位の進み具合")
+    uns = un.add_subparsers(dest="units_cmd", required=True)
+    up = with_repo(uns.add_parser("pending", help="計画した単位のうち、終わっていないもの"))
+    up.add_argument("--plan", required=True, help="単位の名前を 1 行に 1 つ書いたファイル")
+    up.set_defaults(func=cmd_units_pending)
+    with_repo(uns.add_parser("report", help="単位の数と利用量の集計")).set_defaults(func=cmd_units_report)
+
+    q = sub.add_parser("queue", help="判断待ち・未検証のキュー")
+    qs = q.add_subparsers(dest="queue_cmd", required=True)
+    qa = with_repo(qs.add_parser("add", help="項目を積む（走行のあいだに）"))
+    qa.add_argument("kind", choices=sorted(QUEUE_FILES))
+    qa.add_argument("--subject", required=True, help="決めること・確かめること")
+    qa.add_argument("--candidate", action="append", default=[], help="候補（判断待ちは 1 つ以上）")
+    qa.add_argument("--recommend", help="おすすめ")
+    qa.add_argument("--evidence", action="append", default=[], help="根拠（path:line など）")
+    qa.add_argument("--unit")
+    qa.set_defaults(func=cmd_queue_add)
+    qr = with_repo(qs.add_parser("resolve", help="人が決めた内容を記録する"))
+    qr.add_argument("id")
+    qr.add_argument("--choice", required=True)
+    qr.add_argument("--by", required=True)
+    qr.set_defaults(func=cmd_queue_resolve)
+    with_repo(qs.add_parser("list", help="一覧を queue/README.md に作る")).set_defaults(func=cmd_queue_list)
     return p
 
 
