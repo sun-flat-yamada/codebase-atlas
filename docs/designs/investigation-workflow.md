@@ -356,7 +356,7 @@ Playbook が仕様生成ワークフローの `00-ingestion/gate-config.env` か
 | コマンド | すること |
 |----------|----------|
 | `atlas_run.py pointer [--location <URL かパス>]` | 解析対象の入口に貼る数行を出す（場所の既定は `ATLAS_BUNDLE_LOCATION`、空なら同じリポジトリの `codebase-atlas`） |
-| `atlas_run.py pointer --check <解析対象の入口ファイル>` | いまの数行がそのまま入っているかを調べる（書かない。無いか古ければ exit 1） |
+| `atlas_run.py pointer --check <解析対象の入口ファイル>` | いまの数行がそのまま入っているかを調べる（書かない。無いか古ければ exit 1。`--check` は何度でも指定できる）。`AGENTS.md` を調べるとき、同じ所に `CLAUDE.md`（か `.claude/CLAUDE.md`）があって数行も `@AGENTS.md` の取り込みも無ければ、Claude Code には届かないとして exit 1（Claude Code は `CLAUDE.md` があると既定で `AGENTS.md` を読まない。#13） |
 
 - 貼るのは解析対象のチームの PR で、機構はチームの入口ファイルを書き換えない。数行には断面を入れないので、初回の 1 回だけで済む。
 - 束の中身を解析対象に写さないのは、正本と確認状態を 1 か所に保つため、また大きな指示ファイルは費用を増やすだけという評価があるため
