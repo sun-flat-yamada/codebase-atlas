@@ -141,6 +141,42 @@ class PlanCommandTest(RunnerCase):
     def plan(self, *argv: str) -> tuple[int, str, str]:
         return run("plan", argv[0], "--repo", str(self.repo), *argv[1:])
 
+    def unit(self, name: str, part: str = "net", depends_on: tuple[str, ...] = ()) -> None:
+        spec = {
+            "unit": name,
+            "part": part,
+            "type": "module",
+            "key": f"module:{name}",
+            "sources": [{"path": "src/a.c", "start": 1, "end": 1}],
+            "depends_on": list(depends_on),
+        }
+        self.commit(f"01-plan/units/{name.replace('/', '__')}.json", json.dumps(spec))
+
+    def test_dependency_cycles_and_bad_units_stop_the_approval(self):
+        self.unit("mod/a", depends_on=("mod/b",))
+        self.unit("mod/b", depends_on=("mod/c",))
+        self.unit("mod/c", depends_on=("mod/a",))
+        self.unit("mod/d", depends_on=("mod/d", "mod/missing"))
+        self.unit("mod/e", part="Net_Core")
+        problems = atlas_run.unit_graph_problems(self.repo)
+        self.assertEqual(len(problems), 4, problems)
+        self.assertIn("mod/a → mod/b → mod/c", "\n".join(problems))
+        self.assertIn("mod/d の依存先 mod/missing", "\n".join(problems))
+        self.assertIn("Net_Core", "\n".join(problems))
+        self.write_plan()
+        rc, _, err = self.plan("sync-units")
+        self.assertEqual(rc, 1)
+        self.assertIn("輪", err)
+        rc, _, err = self.r("approve-plan", "--by", "reviewer")
+        self.assertEqual(rc, 2)
+        self.assertIn("単位の定義を直してから承認", err)
+        self.assertFalse((self.repo / atlas_run.APPROVAL_FILE).exists())
+
+    def test_dependency_cycles_finds_each_group_once(self):
+        graph = {"a": ["b"], "b": ["a", "c"], "c": [], "d": ["d"], "e": ["c"]}
+        self.assertEqual(atlas_run.dependency_cycles(graph), [["a", "b"], ["d"]])
+        self.assertEqual(atlas_run.dependency_cycles({"x": ["y"], "y": []}), [])
+
     def test_init_sample_render_and_check(self):
         self.commit("01-plan/units/a.json", json.dumps({"unit": "web/a"}))
         self.assertEqual(self.plan("init", "--graph", str(GRAPH), "--depth", "5")[0], 0)
@@ -173,7 +209,9 @@ class PlanCommandTest(RunnerCase):
         self.commit("01-plan/units/b.json", json.dumps({"unit": "web/b"}))
         rc, out, _ = self.r("gate", "milestone")
         self.assertIn("計画の単位と 01-plan/units が合いません", out)
-        self.assertEqual(self.plan("sync-units")[0], 0)
+        rc, _, err = self.plan("sync-units")  # 正本には入れるが、足りない定義は知らせる（#14）
+        self.assertEqual(rc, 1)
+        self.assertIn("part がありません", err)
         self.assertEqual(self.plan("render")[0], 0)
         self.assertEqual(self.r("gate", "milestone")[0], 0)
 
