@@ -17,6 +17,7 @@ Python 標準ライブラリだけで動く。単体でも ``python3 atlas_unit.
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import math
@@ -134,6 +135,38 @@ def load_spec(path: Path) -> dict:
 # ---- 文脈（#17） -----------------------------------------------------------------------------
 
 
+# UTF-8 で読めないソースを試す文字コードの順（#85。atlas_run が設定 ATLAS_SOURCE_ENCODINGS で上書きする）
+SOURCE_ENCODINGS: list[str] = ["cp932", "euc_jp"]
+
+
+def decode_source(data: bytes, encodings: list[str] | None = None) -> str:
+    """解析対象のバイト列を文字列にする（#85。同じバイト列からは同じ文字列）。
+
+    BOM を外し、UTF-8 で読めなければ encodings（既定 SOURCE_ENCODINGS）の順に厳密に試す。
+    どれでも読めなければ UTF-8 の置換で読む（化けた文字は U+FFFD）。
+    """
+    if data.startswith(codecs.BOM_UTF8):
+        data = data[len(codecs.BOM_UTF8) :]
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    for enc in SOURCE_ENCODINGS if encodings is None else encodings:
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def source_lines(text: str) -> list[str]:
+    """行に分ける（#85）。\n だけで分け、行末の \r を外す（改ページ \x0c などでは分けない。エディタと同じ行番号）。"""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [x[:-1] if x.endswith("\r") else x for x in lines]
+
+
 def read_lines(root: Path, rel: str) -> list[str]:
     path = (root / rel).resolve()
     try:
@@ -142,7 +175,7 @@ def read_lines(root: Path, rel: str) -> list[str]:
         raise UnitError(f"解析対象の外を指しています: {rel}") from e
     if not path.is_file():
         raise UnitError(f"ファイルがありません: {rel}")
-    return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return source_lines(decode_source(path.read_bytes()))
 
 
 def build_prefix(repo: Path, spec: dict) -> str:

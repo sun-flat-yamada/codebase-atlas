@@ -144,6 +144,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Source encodings and line numbers (#85): source bytes are decoded in one place. After removing a BOM, UTF-8 is
+  tried first, then the encodings in the new setting `ATLAS_SOURCE_ENCODINGS` (default `cp932 euc_jp`), strictly
+  and in order, and only then UTF-8 with replacement characters, so Shift_JIS and EUC-JP comments are no longer
+  garbled. Lines are split on `\n` only (trailing `\r` removed), so a form feed or other separator that
+  `str.splitlines()` treats as a line break no longer shifts evidence line numbers.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.

@@ -60,6 +60,50 @@ def output(path: str = "src/net.c", start: int = 3, end: int = 5, text: str = "�
     }
 
 
+class SourceTextTest(unittest.TestCase):
+    """解析対象のバイト列の読み方（#85）。"""
+
+    def test_encodings_are_tried_in_order_and_fall_back_to_replacement(self):
+        text = "日本語の注釈"
+        self.assertEqual(atlas_unit.decode_source(("\ufeff" + text).encode("utf-8")), text)
+        self.assertEqual(atlas_unit.decode_source(text.encode("cp932")), text)
+        self.assertEqual(atlas_unit.decode_source(text.encode("euc_jp"), ["euc_jp"]), text)
+        self.assertIn("\ufffd", atlas_unit.decode_source(b"\xff\xfe\xfd", []))
+
+    def test_lines_split_on_newline_only(self):
+        self.assertEqual(atlas_unit.source_lines("a\x0cb\nc\r\nd\x85e\n"), ["a\x0cb", "c", "d\x85e"])
+        self.assertEqual(atlas_unit.source_lines(""), [])
+        self.assertEqual(atlas_unit.source_lines("x"), ["x"])
+
+    def test_read_lines_uses_both(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "old.c").write_bytes("/* 注釈 */\n\x0c\nint a;\r\n".encode("cp932"))
+            self.assertEqual(atlas_unit.read_lines(root, "old.c"), ["/* 注釈 */", "\x0c", "int a;"])
+
+
+class SourceTextGitTest(RunnerCase):
+    def test_gate_reads_the_same_lines_as_the_generator(self):
+        data = "/* 注釈 */\n\x0c\nint a;\r\n".encode("cp932")
+        (self.source / "src" / "old.c").write_bytes(data)
+        sh(self.source, "git", "add", "-A")
+        sh(self.source, "git", "commit", "-q", "-m", "old")
+        commit = sh(self.source, "git", "rev-parse", "HEAD")
+        at = atlas_run.source_lines_at(self.source, commit, "src/old.c", {})
+        self.assertEqual(at, atlas_unit.read_lines(self.source, "src/old.c"))
+        self.assertEqual(at[2], "int a;")  # 改ページの行で数がずれない
+
+    def test_unknown_encoding_in_the_config_is_refused(self):
+        self.init()
+        cfg = self.repo / atlas_run.CONFIG_FILE
+        cfg.write_text(cfg.read_text("utf-8") + "ATLAS_SOURCE_ENCODINGS='cp932 no-such-codec'\n", encoding="utf-8")
+        with self.assertRaises(atlas_run.InputError):
+            atlas_run.load_config(self.repo)
+        atlas_unit.SOURCE_ENCODINGS = ["cp932", "euc_jp"]
+
+
 class UnitPipelineCase(RunnerCase):
     def setUp(self) -> None:
         super().setUp()

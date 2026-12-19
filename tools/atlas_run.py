@@ -48,6 +48,7 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
 from __future__ import annotations
 
 import argparse
+import codecs
 import datetime as _dt
 import hashlib
 import io
@@ -234,6 +235,14 @@ def load_config(repo: Path) -> dict[str, str]:
     # 解析対象は置き場を含むリポジトリそのもの。機械ごとのパスは設定に書かない（解析対象に残すのは相対の関係だけ）。
     cfg["SOURCE_PATH"] = str(repo.parent)
     cfg["ATLAS_ROOT"] = str(repo)
+    if "ATLAS_SOURCE_ENCODINGS" in cfg:  # UTF-8 で読めないソースを試す文字コードの順（#85）
+        names = cfg["ATLAS_SOURCE_ENCODINGS"].split()
+        for name in names:
+            try:
+                codecs.lookup(name)
+            except LookupError as e:
+                raise InputError(f"ATLAS_SOURCE_ENCODINGS に知らない文字コードがあります: {name}") from e
+        atlas_unit.SOURCE_ENCODINGS = names
     return cfg
 
 
@@ -461,6 +470,8 @@ ATLAS_CAPACITY_WAIT_MS=1800000
 ATLAS_RESUME_INTERVAL_S=1800
 # 秘密情報の検査器（#27）。gitleaks（解析用コンテナに版固定で入れる）。見つからないときは送らずに止まる。
 ATLAS_SECRET_SCANNER=gitleaks
+# 解析対象のソースが UTF-8 で読めないときに試す文字コード（空白区切り・この順。#85）。どれでも読めなければ置換で読む。
+ATLAS_SOURCE_ENCODINGS='cp932 euc_jp'
 # 1 つの単位の検査（1 段目・検証役）に合わない回数の上限。超えたら保留にしてキューに積む（#16）。
 ATLAS_MAX_TRIES=3
 # 完了のゲートで検証役の合格を求めるか（required か optional）。
@@ -2303,14 +2314,8 @@ def adr_problems(repo: Path, cfg: dict[str, str], branch: str) -> list[str]:
 def source_lines_at(source: Path, commit: str, rel: str, cache: dict) -> list[str] | None:
     key = (commit, rel)
     if key not in cache:
-        proc = subprocess.run(
-            ["git", "-C", str(source), "show", f"{commit}:{rel}"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        cache[key] = proc.stdout.splitlines() if proc.returncode == 0 else None
+        proc = subprocess.run(["git", "-C", str(source), "show", f"{commit}:{rel}"], capture_output=True)
+        cache[key] = atlas_unit.source_lines(atlas_unit.decode_source(proc.stdout)) if proc.returncode == 0 else None
     return cache[key]
 
 
@@ -2345,7 +2350,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
         for ref in f.get("refs", []):
             if f.get("view"):
                 path = Path(f["view"]) / ref["path"]
-                lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else None
+                lines = atlas_unit.source_lines(atlas_unit.decode_source(path.read_bytes())) if path.is_file() else None
             else:
                 lines = source_lines_at(source, snapshot, ref["path"], cache) if snapshot else None
             where = f"{f['id']} {ref['path']}:{ref['start']}-{ref['end']}"
