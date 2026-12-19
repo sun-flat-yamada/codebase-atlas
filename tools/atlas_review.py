@@ -11,6 +11,7 @@
   集合として変わらず残っていること（読めなければ不合格）、許される状態の遷移、生成器（``bot:``・``generator:``）が
   書ける状態の制限、対象外の理由・否認の理由と対処。JSON Schema の検証は標準ライブラリで要る範囲だけ実装する。
 - 根拠のハッシュ（#24）: 引用範囲のコードを、先頭のライセンスヘッダとコメントと空白を除いたトークンの並びで比べる。
+  コメントの書き方は拡張子で分ける（C 系は // と /* */、Python・シェル・CMake などは #、不明な形式は捨てない）。
   行がずれたら同じトークンの並びを探して追い、見つからなければ宣言の行で探し（中身が変わった）、
   それも無ければ「根拠が消えた」とする。presence の条件もハッシュに入れる。コードのハッシュ（``evidence_hash``）と
   項目の版（``item_versions``）は分ける。
@@ -219,65 +220,129 @@ def item_state(units: list[str], latest: dict[str, dict]) -> str:
 
 # ---- 根拠のハッシュ（#24） --------------------------------------------------------------------------
 
-TOKEN_RE = re.compile(
-    r"//[^\n]*|/\*.*?\*/|#[^\n]*|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|[A-Za-z_][A-Za-z0-9_]*|\d[\w.]*|\S",
-    re.S,
+_STR = r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"
+_WORD = r"[A-Za-z_][A-Za-z0-9_]*|\d[\w.]*|\S"
+# コメントの書き方ごとのトークンの正規表現（#24）。言語で `#` や `//` の意味が違うので、拡張子で分ける。
+# c: // と /* */ がコメント。# の行（プリプロセッサ）は 1 つのトークンとして残す（変われば分かる）。
+# hash: 行頭か空白の後の # から行末がコメント（Python の // は割り算なので消さない）。
+# plain: コメントを持たない（JSON・不明な形式など）。何も捨てない。
+TOKEN_RES = {
+    "c": re.compile(r"//[^\n]*|/\*.*?\*/|#[^\n]*|" + _STR + "|" + _WORD, re.S),
+    "hash": re.compile(r"(?<![^\s])#[^\n]*|" + _STR + "|" + _WORD, re.S),
+    "plain": re.compile(_STR + "|" + _WORD, re.S),
+}
+TOKEN_RE = TOKEN_RES["c"]  # 互換のため（既定は C の書き方）
+C_EXTS = frozenset(
+    ".c .h .cc .cpp .cxx .c++ .hh .hpp .hxx .h++ .ipp .inl .tcc .m .mm .java .js .jsx .mjs .cjs .ts .tsx .mts "
+    ".cts .go .rs .cs .swift .kt .kts .scala .groovy .gradle .dart .proto .fidl .mojom .idl".split()
+)
+HASH_EXTS = frozenset(
+    ".py .pyi .sh .bash .zsh .ksh .rb .pl .pm .cmake .yaml .yml .toml .gn .gni .mk .mak .r .ps1 .conf .cfg "
+    ".bzl .bazel .star .nix .tf .dockerfile".split()
+)
+HASH_NAMES = frozenset(
+    "CMakeLists.txt Makefile makefile GNUmakefile Dockerfile Containerfile BUILD BUILD.gn WORKSPACE Kconfig "
+    "Rakefile Gemfile .gn".split()
 )
 LICENSE_RE = re.compile(r"copyright|license|spdx-license-identifier", re.I)
 
 
-def tokens(text: str) -> list[str]:
-    """コメントと空白を除いたトークン。プリプロセッサの行は 1 つのトークンにまとめ、空白を詰める。"""
+def comment_style(path: str) -> str:
+    """パスからコメントの書き方を決める（c・hash・plain）。パスが無ければ c（以前と同じ）。"""
+    if not path:
+        return "c"
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    if name in HASH_NAMES or name.startswith("Kconfig"):
+        return "hash"
+    ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+    if ext in C_EXTS:
+        return "c"
+    if ext in HASH_EXTS:
+        return "hash"
+    return "plain"
+
+
+def tokens(text: str, style: str = "c") -> list[str]:
+    """コメントと空白を除いたトークン。C の書き方では、プリプロセッサの行を 1 つのトークンにまとめ、空白を詰める。"""
     out = []
-    for tok in TOKEN_RE.findall(text.replace("\r\n", "\n")):
-        if tok.startswith(("//", "/*")):
+    for tok in TOKEN_RES[style].findall(text.replace("\r\n", "\n")):
+        if style == "c" and tok.startswith(("//", "/*")):
             continue
-        out.append(" ".join(tok.split()) if tok.startswith("#") else tok)
+        if style == "hash" and tok.startswith("#"):
+            continue
+        out.append(" ".join(tok.split()) if style == "c" and tok.startswith("#") else tok)
     return out
 
 
-def strip_license(lines: list[str], start: int) -> list[str]:
+def strip_license(lines: list[str], start: int, style: str = "c") -> list[str]:
     """範囲がファイルの先頭から始まるとき、先頭のライセンスヘッダ（コメントの塊）を除く。"""
-    if start != 1:
+    if start != 1 or style == "plain":
         return lines
     text = "\n".join(lines)
+    if style == "hash":
+        m = re.match(r"(?:#![^\n]*\n)?((?:[ \t]*#[^\n]*\n)+)", text + "\n")
+        if m and LICENSE_RE.search(m.group(1)):
+            return text[m.end() :].splitlines()
+        return lines
     m = re.match(r"\s*(/\*.*?\*/|(?:\s*//[^\n]*\n)+)", text, re.S)
     if m and LICENSE_RE.search(m.group(1)):
         return text[m.end() :].splitlines()
     return lines
 
 
-def token_hash(lines: list[str], start: int = 0) -> str:
-    return hashlib.sha256("\x1f".join(tokens("\n".join(strip_license(lines, start)))).encode("utf-8")).hexdigest()
+def token_hash(lines: list[str], start: int = 0, path: str = "") -> str:
+    style = comment_style(path)
+    toks = tokens("\n".join(strip_license(lines, start, style)), style)
+    return hashlib.sha256("\x1f".join(toks).encode("utf-8")).hexdigest()
 
 
-def anchor(lines: list[str]) -> str:
+def anchor(lines: list[str], path: str = "") -> str:
     """宣言の行（範囲の最初の、コメントでも空でもない行）を、空白を詰めた形で。"""
+    style = comment_style(path)
     for line in lines:
-        t = tokens(line)
+        t = tokens(line, style)
         if t:
             return " ".join(t)
     return ""
 
 
-def locate(old: list[str], start: int, new: list[str] | None) -> tuple[str, int, int]:
+def line_tokens(lines: list[str], path: str = "") -> list[str]:
+    """行ごとのトークンを空白でつないだもの（ファイルごとに 1 回だけ作って使い回す）。"""
+    style = comment_style(path)
+    return [" ".join(tokens(line, style)) for line in lines]
+
+
+def locate(
+    old: list[str], start: int, new: list[str] | None, path: str = "", new_lines: list[str] | None = None
+) -> tuple[str, int, int]:
     """前の断面の範囲（old、開始行 start）を、いまのファイル（new）で探す。
 
     返す状態: same（同じ場所で同じ中身）・moved（行がずれただけ）・changed（宣言の行は見つかるが中身が違う）・gone。
+    行がずれた先を探すときは、範囲の最初の宣言の行と同じトークンの行だけを候補にして、そこだけでハッシュを比べる
+    （ファイルの全部の位置でハッシュを取り直すと、大きなファイルで遅い。#24）。new_lines は new の line_tokens。
     """
     if new is None or not old:
         return GONE, 0, 0
     n = len(old)
-    want = token_hash(old, start)
+    want = token_hash(old, start, path)
     here = new[start - 1 : start - 1 + n]
-    if len(here) == n and token_hash(here, start) == want:
+    if len(here) == n and token_hash(here, start, path) == want:
         return "same", start, start + n - 1
-    candidates = [i for i in range(len(new) - n + 1) if token_hash(new[i : i + n], i + 1) == want]
+    per_line = new_lines if new_lines is not None else line_tokens(new, path)
+    old_lines = line_tokens(old, path)
+    first = next((k for k, x in enumerate(old_lines) if x), None)
+    if first is None:  # 範囲がコメントと空行だけ: 宣言の行が無いので、全部の位置で比べる
+        positions = range(len(new) - n + 1)
+    else:
+        positions = (
+            i - first for i, x in enumerate(per_line) if x == old_lines[first] and 0 <= i - first <= len(new) - n
+        )
+    candidates = [i for i in positions if token_hash(new[i : i + n], i + 1, path) == want]
     if candidates:
         i = min(candidates, key=lambda c: (abs(c + 1 - start), c))
         return "moved", i + 1, i + n
-    key = anchor(old)
-    hits = [i for i, line in enumerate(new) if key and " ".join(tokens(line)) == key]
+    key = old_lines[first] if first is not None else ""
+    hits = [i for i, x in enumerate(per_line) if key and x == key]
     if len(hits) == 1:
         i = hits[0]
         return "changed", i + 1, min(len(new), i + n)
@@ -293,15 +358,23 @@ def evidence_hash(
     行がずれただけならハッシュは変わらない。presence の条件も入れる。
     """
     rows, trace = [], []
+    current: dict[
+        str, tuple[list[str] | None, list[str] | None]
+    ] = {}  # いまのファイルと行ごとのトークン（1 回だけ作る）
     for f in sorted(facts, key=lambda f: f["id"]):
         for ref in sorted(f.get("refs", []), key=lambda r: (r["path"], r["start"], r["end"])):
-            old_file = read(f.get("source_commit", ""), ref["path"]) or []
+            path = ref["path"]
+            old_file = read(f.get("source_commit", ""), path) or []
             old = old_file[ref["start"] - 1 : ref["end"]]
-            state, s, e = locate(old, ref["start"], read(commit, ref["path"]))
+            if path not in current:
+                lines = read(commit, path)
+                current[path] = (lines, line_tokens(lines, path) if lines is not None else None)
+            new, new_lines = current[path]
+            state, s, e = locate(old, ref["start"], new, path, new_lines)
             if state == GONE:
                 digest = GONE
             else:
-                digest = token_hash(read(commit, ref["path"])[s - 1 : e], s)  # type: ignore[index]
+                digest = token_hash(new[s - 1 : e], s, path)  # type: ignore[index]
             rows.append(f"{f['id']}\t{ref['path']}\t{digest}\t{f.get('presence', '')}")
             trace.append({"fact": f["id"], "path": ref["path"], "state": state, "start": s, "end": e})
     return "sha256:" + hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest(), trace
