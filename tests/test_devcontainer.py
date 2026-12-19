@@ -107,8 +107,12 @@ class DevcontainerTest(unittest.TestCase):
     def test_nonessential_traffic_is_disabled(self) -> None:
         # #39: Claude Code の必須でない外向き通信を止める。
         text = DOCKERFILE.read_text(encoding="utf-8")
-        for name in ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY",
-                     "DISABLE_ERROR_REPORTING", "DISABLE_FEEDBACK_COMMAND"):
+        for name in (
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "DISABLE_TELEMETRY",
+            "DISABLE_ERROR_REPORTING",
+            "DISABLE_FEEDBACK_COMMAND",
+        ):
             with self.subTest(name=name):
                 self.assertRegex(text, rf"\b{name}=1\b")
 
@@ -123,6 +127,7 @@ class DevcontainerTest(unittest.TestCase):
         self.assertIn("/workspaces/work/target:ro", build)
         self.assertNotIn("/workspaces/codebase-atlas", build)
         self.assertNotIn("environment:", build)
+
 
 if __name__ == "__main__":
     unittest.main()
