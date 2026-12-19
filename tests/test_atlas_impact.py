@@ -46,15 +46,25 @@ class HighImpactTest(GateCase):
         self.assertEqual((fact["impact"], fact["scope"]), ("unique", "src/ 全体で connect を grep した"))
         item = next((self.repo / "ai-knowledge" / "items" / "net").glob("*.md")).read_text("utf-8")
         self.assertIn("〔高影響: 唯一・検証範囲: src/ 全体で connect を grep した〕", item)
-        part = (self.repo / "human-knowledge" / "02-partitions" / "net.md").read_text("utf-8")
-        self.assertIn("〔高影響: 唯一", part)
+        self.assertIn("  gp16: false\n", item)
+        human = self.repo / "human-knowledge" / "02-partitions" / "net.md"
+        self.assertIn(
+            "〔高影響: 唯一・検証範囲: src/ 全体で connect を grep した・未検証（独立検証の前）〕",
+            human.read_text("utf-8"),
+        )
         self.commit_all("unit")
         self.assertEqual(gate(self.repo, "milestone"), [])
         self.assertTrue(any("独立検証の前" in p and fact["id"] in p for p in gate(self.repo, "finish")))
+        item_path = next((self.repo / "ai-knowledge" / "items" / "net").glob("*.md"))
+        before = atlas_run.item_version(item_path)
         rc, _, err = self.r("verify", "--unit-file", str(spec))
         self.assertEqual(rc, 0, err)
+        self.assertIn("  gp16: true\n", item_path.read_text("utf-8"))  # 項目だけを読む側にも分かる
+        self.assertEqual(atlas_run.item_version(item_path), before)  # 人の確認は外れない
+        self.assertIn("・独立検証済み〕", human.read_text("utf-8"))
         self.commit_all("verified")
         self.assertFalse(any("G-INDEP" in p for p in gate(self.repo, "finish")))
+        self.assertEqual(gate(self.repo, "milestone"), [])
 
     def test_scope_missing_in_ledger_fails_the_milestone(self):
         self.set_output(text="接続を張る")
