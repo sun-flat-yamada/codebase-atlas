@@ -144,6 +144,13 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Unit graph and dependency fingerprint (#14, #43): the fingerprint of a unit now hashes only the part of each
+  lower unit's output that it relies on (title, summary and the shape of high-impact claims: kind, scope and
+  where the evidence is), so rewording a lower unit's claims no longer regenerates the units above it.
+  `plan sync-units` reports dependency cycles, unknown `depends_on` targets and partition names that item IDs
+  cannot use (exit 1), and `approve-plan` refuses a plan with such units, instead of the run stopping later with
+  "not finished yet" on both sides of a cycle or after a paid generation. Plan and unit input errors now print
+  one `ERROR:` line instead of a traceback.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.

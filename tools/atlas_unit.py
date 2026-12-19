@@ -113,6 +113,9 @@ def norm_path(path: str) -> str:
     return p
 
 
+PART_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")  # atlas_run.NAME_RE と同じ
+
+
 def slug(unit: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "__", unit)
 
@@ -128,7 +131,38 @@ def load_spec(path: Path) -> dict:
     for src in spec["sources"]:
         if not {"path", "start", "end"} <= set(src):
             raise UnitError(f"sources の要素には path・start・end が要ります: {src}")
+    # 区画は項目の ID に入る（atlas_run.make_id）。生成のあとで止まらないよう、先に確かめる（#43）
+    if not PART_RE.match(str(spec["part"])):
+        raise UnitError(f"part は英小文字・数字・ハイフンにしてください: {spec['part']}（{path}）")
     return spec
+
+
+def dependency_view(output: dict) -> dict:
+    """下流の入力指紋に入れる、上流の出力の投影（#14）。
+
+    下流が文脈として読む表題と要約、高影響の宣言の形（種類・確かめた範囲・根拠の場所）だけを持つ。
+    主張の言い回しが変わっただけでは、下流を作り直さない。
+    """
+    high = sorted(
+        (
+            str(c.get("kind", "")),
+            str(c.get("impact", "")),
+            " ".join(str(c.get("scope", "")).split()),
+            tuple(
+                sorted(
+                    (str(r.get("path", "")), int(r.get("start", 0)), int(r.get("end", 0)))
+                    for r in c.get("source_refs", [])
+                )
+            ),
+        )
+        for c in output.get("claims", [])
+        if c.get("impact")
+    )
+    return {
+        "title": output.get("title", ""),
+        "summary": output.get("summary", ""),
+        "high_impact": [list(h[:3]) + [[list(r) for r in h[3]]] for h in high],
+    }
 
 
 # ---- 文脈（#17） -----------------------------------------------------------------------------

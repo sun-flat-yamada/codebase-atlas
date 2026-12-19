@@ -719,6 +719,9 @@ def cmd_approve_plan(args: argparse.Namespace) -> int:
     plan = repo / PLAN_FILE
     if not plan.is_file():
         raise InputError(f"調査計画がありません: {PLAN_FILE}")
+    problems = unit_graph_problems(repo)
+    if problems:  # 承認したあとで、走行の途中で止まらないように
+        raise InputError("単位の定義を直してから承認してください:\n" + "\n".join(f"  - {p}" for p in problems))
     require_clean(repo)
     write_json(
         repo / APPROVAL_FILE,
@@ -1535,7 +1538,7 @@ def prepare_unit(repo: Path, branch: str, spec: dict, view_root: Path, model: st
         if out is None:
             raise InputError(f"下位の単位 {dep} がまだ終わっていません（先に作る）")
         summaries[dep] = {"title": out.get("title", ""), "summary": out.get("summary", "")}
-        dep_hashes[dep] = atlas_unit.sha256_text(atlas_unit.canonical(out))
+        dep_hashes[dep] = atlas_unit.sha256_text(atlas_unit.canonical(atlas_unit.dependency_view(out)))
     body, meta = atlas_unit.build_body(spec, view_root, summaries)
     prefix, prefix_red = atlas_unit.redact(prefix, scan_text(cfg, prefix))
     body, body_red = atlas_unit.redact(body, scan_text(cfg, body))
@@ -2054,6 +2057,75 @@ def rendered_plan(repo: Path) -> dict[str, str] | None:
     return atlas_plan.render_all(model, part_edges, files_by_part, atlas_plan.read_samples(repo))
 
 
+def unit_graph_problems(repo: Path) -> list[str]:
+    """単位の定義のつながりを確かめる（#14・#43）: 区画の名前、知らない依存先、依存の輪。"""
+    specs: dict[str, dict] = {}
+    problems: list[str] = []
+    for path in sorted((repo / atlas_plan.UNITS_DIR).glob("*.json")):
+        try:
+            spec = atlas_unit.load_spec(path)
+        except (atlas_unit.UnitError, json.JSONDecodeError) as e:
+            problems.append(str(e))
+            continue
+        specs[spec["unit"]] = spec
+    for unit, spec in sorted(specs.items()):
+        for dep in spec.get("depends_on", []):
+            if dep not in specs:
+                problems.append(f"{unit} の依存先 {dep} は、どの単位の定義にもありません")
+    for group in dependency_cycles({u: [d for d in s.get("depends_on", []) if d in specs] for u, s in specs.items()}):
+        problems.append(
+            "依存が輪になっています（どれも先に作れません）: "
+            + " → ".join(group)
+            + "。1 つの単位にまとめるか、片方の depends_on を外してください"
+        )
+    return problems
+
+
+def dependency_cycles(graph: dict[str, list[str]]) -> list[list[str]]:
+    """強連結成分のうち輪になっているもの（2 つ以上か、自分への依存）を、名前の順に返す（Tarjan、再帰なし）。"""
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    groups: list[list[str]] = []
+    counter = 0
+    for root in sorted(graph):
+        if root in index:
+            continue
+        work = [(root, iter(sorted(graph[root])))]
+        index[root] = low[root] = counter
+        counter += 1
+        stack.append(root)
+        on_stack.add(root)
+        while work:
+            node, it = work[-1]
+            nxt = next(it, None)
+            if nxt is not None:
+                if nxt not in index:
+                    index[nxt] = low[nxt] = counter
+                    counter += 1
+                    stack.append(nxt)
+                    on_stack.add(nxt)
+                    work.append((nxt, iter(sorted(graph[nxt]))))
+                elif nxt in on_stack:
+                    low[node] = min(low[node], index[nxt])
+                continue
+            work.pop()
+            if work:
+                low[work[-1][0]] = min(low[work[-1][0]], low[node])
+            if low[node] == index[node]:
+                group = []
+                while True:
+                    w = stack.pop()
+                    on_stack.discard(w)
+                    group.append(w)
+                    if w == node:
+                        break
+                if len(group) > 1 or node in graph[node]:
+                    groups.append(sorted(group))
+    return sorted(groups)
+
+
 def planned_units(repo: Path) -> list[str]:
     return sorted(
         json.loads(p.read_text(encoding="utf-8")).get("unit", p.stem)
@@ -2085,7 +2157,10 @@ def cmd_plan_sync_units(args: argparse.Namespace) -> int:
     model["units"] = planned_units(repo)
     atlas_plan.write_model(repo, model)
     print(f"units {len(model['units'])}")
-    return 0
+    problems = unit_graph_problems(repo)
+    for p in problems:
+        print(f"NG {p}", file=sys.stderr)
+    return 1 if problems else 0
 
 
 def churn_counts(source: Path, commit: str, commits: int) -> dict[str, int]:
@@ -2947,7 +3022,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     try:
         return args.func(args)
-    except InputError as e:
+    except (InputError, atlas_plan.PlanError, atlas_unit.UnitError) as e:  # 入力の誤りは 1 行で知らせる
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
 
