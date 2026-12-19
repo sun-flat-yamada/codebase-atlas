@@ -239,6 +239,48 @@ class SyncAndToolTest(RunnerCase):
         self.assertIn("active", proc.stdout)
 
 
+class SourceExportTest(RunnerCase):
+    """断面の写しは blob そのもので、解析対象の .gitattributes・.git/config に従わない（#84）。"""
+
+    def test_export_ignores_attributes_filters_and_outside_links(self) -> None:
+        src = self.source
+        (src / "tests").mkdir()
+        (src / "tests" / "a_test.c").write_text("x\n", encoding="utf-8")
+        (src / "src" / "v.c").write_text("int v; /* $Format:%H$ */\n", encoding="utf-8")
+        (src / "src" / "f.c").write_text("int f;\n", encoding="utf-8")
+        (src / ".gitattributes").write_text(
+            "tests/ export-ignore\nsrc/v.c export-subst\nsrc/f.c filter=evil\n", encoding="utf-8"
+        )
+        marker = self.tmp / "smudge-ran"
+        sh(src, "git", "config", "filter.evil.smudge", f"touch {marker}; cat")
+        os.symlink("/etc/hostname", src / "abs")
+        os.symlink("../src/main.c", src / "tests" / "ok")
+        (src / "deep").mkdir()
+        os.symlink("..", src / "deep" / "up")
+        os.symlink("up/../../x", src / "deep" / "esc")
+        sh(src, "git", "add", "-A")
+        sh(src, "git", "commit", "-q", "-m", "attributes")
+        os.symlink(os.fsdecode(b"../\xff-outside"), src / os.fsdecode(b"bad-\xfe"))  # 名前が UTF-8 でない
+        sh(src, "git", "add", "-A")
+        sh(src, "git", "commit", "-q", "-m", "odd link")
+        self.init()
+        commit = sh(src, "git", "rev-parse", "HEAD")  # 導入のコミット: 木に codebase-atlas/ がある
+        out = atlas_run.source_export(self.repo, commit)
+        self.assertTrue((out / "tests" / "a_test.c").is_file())  # export-ignore でも消えない
+        self.assertEqual((out / "src" / "v.c").read_text(encoding="utf-8"), "int v; /* $Format:%H$ */\n")
+        self.assertEqual((out / "src" / "f.c").read_text(encoding="utf-8"), "int f;\n")
+        self.assertFalse(marker.exists())  # 解析対象の smudge のコマンドは走らない
+        self.assertFalse((out / atlas_run.ATLAS_DIR).exists())
+        self.assertTrue((out / "tests" / "ok").is_symlink())
+        self.assertFalse((out / "abs").exists() or (out / "abs").is_symlink())
+        self.assertFalse((out / "deep" / "esc").is_symlink())  # リンクを重ねて外へ出るものも書かない
+        skipped = json.loads((out.parent / f"{out.name}.skipped-links.json").read_text(encoding="utf-8"))
+        self.assertEqual([x["path"] for x in skipped][:1], ["abs"])
+        self.assertIn("deep/esc", [x["path"] for x in skipped])
+        self.assertEqual(len(skipped), 3)
+        self.assertEqual((out / "src" / "main.c").stat().st_mode & 0o777, 0o444)
+
+
 class TwoStageInitTest(RunnerCase):
     def test_setup_cannot_finish_without_lock(self):
         self.init()

@@ -51,7 +51,6 @@ import argparse
 import codecs
 import datetime as _dt
 import hashlib
-import io
 import json
 import os
 import platform
@@ -60,7 +59,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 from collections import Counter
 from collections.abc import Iterable
@@ -163,13 +161,6 @@ def require_clean(repo: Path) -> None:
 
 
 SOURCE_PATHSPEC = (".", f":(exclude){ATLAS_DIR}")  # 解析対象のファイル（調査の置き場を除く）
-# 断面の写しには、解析対象の AI 用の設定（hook・MCP・設定）を入れない。生成役・検証役のための設定ではないので、
-# 入れると確認なしに走りうる（#65）。.claude/ や .mcp.json を持つ解析対象でも、これで止まらずに読める。
-EXPORT_PATHSPEC = (
-    *SOURCE_PATHSPEC,
-    ":(exclude,glob)**/.claude/**",
-    ":(exclude,glob)**/.mcp.json",
-)
 
 
 def source_snapshot(source: Path) -> str:
@@ -190,6 +181,10 @@ def source_export(repo: Path, commit: str) -> Path:
 
     解析対象の作業ツリーそのものを渡すと、以前の走行の成果（codebase-atlas/）まで読めてしまうので渡さない。
     置き場は .git の中（git-common-dir）なので、作業ツリーにも区画の作業ツリーにも出ず、区画どうしで共有する。
+
+    git archive は使わない（#84）。解析対象の .gitattributes の export-ignore でファイルが消え、export-subst で
+    中身が書き換わり、filter=<名前> では解析対象の .git/config に書かれた smudge のコマンドが走る。blob を
+    そのまま書くので、根拠の検査（git show で読む source_lines_at）と同じバイト列になる。
     """
     dest = state_path(repo).parent / "atlas-work" / "source" / commit[:12]
     if dest.is_dir():
@@ -198,25 +193,140 @@ def source_export(repo: Path, commit: str) -> Path:
     if tmp.exists():
         shutil.rmtree(tmp)
     tmp.mkdir(parents=True)
+    try:
+        skipped = write_tree(repo.parent, commit, tmp)
+        if skipped:  # 名前が UTF-8 でないこともあるので ASCII で書く
+            (tmp.parent / f"{dest.name}.skipped-links.json").write_text(
+                json.dumps(skipped, ensure_ascii=True, indent=2) + "\n", encoding="utf-8", newline="\n"
+            )
+        for f in tmp.rglob("*"):
+            if f.is_file() and not f.is_symlink():
+                f.chmod(0o444)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    tmp.rename(dest)
+    return dest
+
+
+def tree_entries(source: Path, commit: str) -> list[tuple[str, str, str]]:
+    """断面の (mode, blob, path)。調査の置き場（codebase-atlas/）は除く。"""
     proc = subprocess.run(
-        [*GIT, "-C", str(repo.parent), "archive", "--format=tar", commit, "--", *EXPORT_PATHSPEC],
+        [*GIT, "-C", str(source), "ls-tree", "-r", "-z", "--full-tree", commit],
         capture_output=True,
     )
     if proc.returncode != 0:
         raise InputError(f"断面を書き出せません: {commit[:12]}: {proc.stderr.decode(errors='replace').strip()}")
-    with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tar:
-        if hasattr(tarfile, "data_filter"):
-            tar.extractall(tmp, filter="data")
-        else:  # 古い Python: git archive の出力は自分のリポジトリのものだが、外へ出るパスは念のため断る
-            for m in tar.getmembers():
-                if m.name.startswith(("/", "..")) or "/../" in m.name:
-                    raise InputError(f"断面の書き出しに不正なパスがあります: {m.name}")
-            tar.extractall(tmp)
-    for f in tmp.rglob("*"):
-        if f.is_file():
-            f.chmod(0o444)
-    tmp.rename(dest)
-    return dest
+    out = []
+    for rec in proc.stdout.split(b"\0"):
+        if not rec:
+            continue
+        meta, _, raw_path = rec.partition(b"\t")
+        mode, _kind, obj = meta.decode().split()
+        path = os.fsdecode(raw_path)
+        if path == ATLAS_DIR or path.startswith(ATLAS_DIR + "/") or excluded_ai_config(path):
+            continue
+        out.append((mode, obj, path))
+    return out
+
+
+def excluded_ai_config(path: str) -> bool:
+    """断面の写しに入れない解析対象の AI 用の設定（hook・MCP・設定）: どの階層の .claude/ の中身と .mcp.json。
+
+    生成役・検証役のための設定ではないので、入れると確認なしに走りうる（#65）。.claude/ や .mcp.json を持つ
+    解析対象でも、これで止まらずに読める。
+    """
+    parts = path.split("/")
+    return ".claude" in parts[:-1] or parts[-1] == ".mcp.json"
+
+
+def safe_dest(root: Path, rel: str) -> Path:
+    parts = rel.split("/")
+    if not rel or rel.startswith("/") or any(p in ("", ".", "..") for p in parts):
+        raise InputError(f"断面の書き出しに不正なパスがあります: {rel}")
+    return root.joinpath(*parts)
+
+
+def write_tree(source: Path, commit: str, root: Path) -> list[dict]:
+    """断面の blob を属性・フィルタ・改行の変換なしで root に書く。外を指すリンクは書かずに返す（#84）。
+
+    リンクは普通のファイルをすべて書いた後に作る（先にリンクを作ると、細工した木で後のファイルが
+    リンクを通って外へ書かれうる）。親のどれかがリンクのパスには書かない。
+    """
+    entries = tree_entries(source, commit)
+    blobs = [(m, o, p) for m, o, p in entries if m in ("100644", "100755", "120000")]
+    links: list[tuple[str, bytes]] = []
+    skipped: list[dict] = []
+    proc = subprocess.Popen(
+        [*GIT, "-C", str(source), "cat-file", "--batch"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        for mode, obj, rel in blobs:
+            proc.stdin.write(obj.encode() + b"\n")
+            proc.stdin.flush()
+            header = proc.stdout.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                raise InputError(f"断面の blob を読めません: {rel}")
+            size = int(header[2])
+            data = proc.stdout.read(size)
+            if len(data) != size or proc.stdout.read(1) != b"\n":
+                raise InputError(f"断面の blob を最後まで読めません: {rel}")
+            if mode == "120000":
+                links.append((rel, data))
+                continue
+            dest = safe_dest(root, rel)
+            if through_link(root, dest):
+                raise InputError(f"断面の書き出しに不正なパスがあります（リンクを通る）: {rel}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+    finally:
+        proc.stdin.close()
+        proc.stdout.close()
+        proc.wait()
+    for mode, _obj, rel in entries:
+        if mode == "160000":  # サブモジュール: 中身は断面に無い。空のディレクトリにする（git archive と同じ）
+            dest = safe_dest(root, rel)
+            if not through_link(root, dest):
+                dest.mkdir(parents=True, exist_ok=True)
+    top = os.path.realpath(root)
+    for rel, data in links:
+        target = os.fsdecode(data)
+        dest = safe_dest(root, rel)
+        lexical = os.path.normpath(os.path.join(os.path.dirname(rel), target)).split("/", 1)[0]
+        ok = bool(target) and not os.path.isabs(target) and lexical not in ("..", "")
+        if ok and not through_link(root, dest) and not os.path.lexists(dest):
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.symlink_to(target)
+            except (OSError, ValueError):
+                ok = False
+        else:
+            ok = False
+        if not ok:
+            skipped.append({"path": rel, "target": target})
+    # 字面では中でも、リンクを重ねると外へ出るものがある（a -> .. の先の a/../x など）。実際にたどって確かめる。
+    for rel, data in links:
+        dest = safe_dest(root, rel)
+        if dest.is_symlink():
+            real = os.path.realpath(dest)
+            if real != top and not real.startswith(top + os.sep):
+                skipped.append({"path": rel, "target": os.fsdecode(data)})
+                dest.unlink()
+    return sorted(skipped, key=lambda x: x["path"])
+
+
+def through_link(root: Path, dest: Path) -> bool:
+    """dest の親（root より下）のどれかがリンクなら真。"""
+    p = dest.parent
+    while p != root and root in p.parents:
+        if p.is_symlink():
+            return True
+        p = p.parent
+    return False
 
 
 def run_snapshot(repo: Path, branch: str) -> str:
