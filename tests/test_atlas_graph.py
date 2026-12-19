@@ -374,6 +374,48 @@ class BuildGuardTest(unittest.TestCase):
         self.assertFalse((Path(t) / "out").exists())
 
 
+class InvestigationLayoutTest(unittest.TestCase):
+    """#46: 仕様リポジトリの置き場（gate-config.env・01-code-graph/）が無くても、引数だけで build できる。"""
+
+    def test_build_without_spec_layout(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            source = root / "target"
+            (source / "src").mkdir(parents=True)
+            (source / "src" / "main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            # graphify の代わり: extract で fixture の graph.json を出力先に置くだけ
+            fake = root / "fake_graphify.py"
+            fake.write_text(
+                "import shutil, sys\n"
+                "from pathlib import Path\n"
+                "if sys.argv[1:] == ['--version']:\n"
+                "    print('graphify 0.0-test')\n"
+                "elif sys.argv[1] == 'extract':\n"
+                f"    out = Path(sys.argv[sys.argv.index('--out') + 1]) / {atlas_graph.GRAPH_SUBDIR!r}\n"
+                "    out.mkdir(parents=True, exist_ok=True)\n"
+                f"    shutil.copy({str(GRAPH)!r}, out / {atlas_graph.GRAPH_FILE!r})\n",
+                encoding="utf-8",
+            )
+            out = root / "atlas" / "graph"
+            rc, _, err = run(
+                "build",
+                "--source",
+                str(source),
+                "--out",
+                str(out),
+                "--config",
+                str(root / "no-such" / "gate-config.env"),
+                "--graphify",
+                f'"{sys.executable}" "{fake}"',
+                "--no-report",
+            )
+            self.assertEqual(rc, 0, err)
+            info = json.loads((out / atlas_graph.BUILD_INFO).read_text(encoding="utf-8"))
+            self.assertEqual(Path(info["source_path"]), source.resolve())
+            self.assertTrue((out / atlas_graph.INVENTORY_FILE).is_file())
+            self.assertFalse((root / "spec-extraction").exists())
+
+
 class BuildInfoTest(unittest.TestCase):
     def test_stale_rejects_corrupt_build_info_with_exit_2(self):
         with tempfile.TemporaryDirectory() as t:
