@@ -24,7 +24,7 @@ import re
 import sys
 from pathlib import Path
 
-GENERATOR = "atlas_unit/1"  # 文脈の組み立て方・スキーマ・項目の書式を変えたら上げる（入力指紋に入る）
+GENERATOR = "atlas_unit/2"  # 文脈の組み立て方・スキーマ・項目の書式を変えたら上げる（入力指紋に入る）
 DEFAULT_BUDGET_TOKENS = 24000
 CLAIM_KINDS = ["responsibility", "invariant", "dependency", "flow", "api", "note"]
 
@@ -437,7 +437,8 @@ def render_item(
         fm.append(f"presence: {json.dumps(spec['presence'], ensure_ascii=False)}")
     if spec.get("review_units"):
         fm.append(f"units: {yaml_list(list(spec['review_units']))}")
-    fm += ["verified:", "  gp16: false", "  human: unreviewed", f"generated-by: {generated_by}", "---"]
+    # 人の確認状態は review/status.review.jsonl だけが正本で、項目には書かない（#38）。
+    fm += ["verified:", "  gp16: false", f"generated-by: {generated_by}", "---"]
     body = [f"# {output['title']}", "", output["summary"].strip(), ""]
     by_kind: dict[str, list[dict]] = {}
     for f in facts:
