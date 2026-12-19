@@ -105,7 +105,7 @@ presence: "cfg-standard || cfg-enterprise"   # 構成の条件（configuration-v
 units: [UNIT-payment-02b7e9f413]   # 確認の単位（review/units.jsonl。review-status-and-audit.md）
 verified:
   gp16: true|false                 # GP-16 の検証を通ったか
-  human: unreviewed                # 単位の確認状態（unreviewed|confirmed|corrected|disputed|stale|not_applicable）
+                                   # 人の確認状態は review/status.review.jsonl が正本で、項目には書かない（#38）
 generated-by: <生成器と版>
 ---
 ```
