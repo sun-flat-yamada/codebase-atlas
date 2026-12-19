@@ -101,6 +101,8 @@ python3 spec-extraction/tools/atlas_graph.py build    # graphify でコードグ
 ```
 
 ブランチの名前と取り込み方は [designs/scale-and-autonomous-run.md](designs/scale-and-autonomous-run.md#解析用ブランチ) にあります。
+ここで始めるのは既存の仕様生成ワークフローです。AI 用と人間用の 2 系統のナレッジを作るコードベース調査ワークフローは、
+それとは独立したもので、入口ができてから別の手順で始めます（[designs/investigation-workflow.md](designs/investigation-workflow.md)。2026-12-19 決定）。
 
 以降の進め方は [how-it-works.md](how-it-works.md) と同じです。仕様リポジトリは
 `/workspaces/work/target-spec`（PC では `ATLAS_WORK` の中の `target-spec`）にあります。

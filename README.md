@@ -257,6 +257,7 @@ The documents below are in Japanese.
 | Scaling to 1M–8M lines and running autonomously (proposal) | [docs/designs/scale-and-autonomous-run.md](docs/designs/scale-and-autonomous-run.md) |
 | Automatic ingestion, per-unit human review status (VEX-style), review campaigns and periodic audits (proposal) | [docs/designs/review-status-and-audit.md](docs/designs/review-status-and-audit.md) |
 | Planning before exploring: viewpoint-based sampling, milestones with checkpoints, plan review by a person (proposal) | [docs/designs/planned-exploration.md](docs/designs/planned-exploration.md) |
+| Codebase investigation as a separate workflow, with its own entry point, repository, rules and gates, apart from spec generation (direction decided, details proposed; Japanese) | [docs/designs/investigation-workflow.md](docs/designs/investigation-workflow.md) |
 | Design document (verifier isolation) | [docs/designs/verifier-isolation.md](docs/designs/verifier-isolation.md) |
 | How AI tool support works | [hosts/README.md](hosts/README.md) |
 | Generation rules and quality rules (documents the AI agent refers to; people do not need to read them) | [pipeline.md](pipeline.md) / [playbook.md](playbook.md) |

@@ -3,6 +3,7 @@
 **状態**: 提案（道具は解析用コンテナに同梱済み。生成器・ゲートは未実装）
 **対象言語**: C・C++ が主。TypeScript のビルド時定数にも同じ考え方を使う
 **関連する規約**: GP-2（コードグラフ）・GP-4（トレーサビリティ）・GP-5（UNKNOWN）・GP-7（スコープ）・GP-9（機械可読）・GP-108（決定的な検算）・SB-1（裏取り）・SB-5（非破壊）
+**ワークフロー**: 既存の仕様生成パイプライン（`init.sh`・Phase 0〜4・`gates.sh`）とは独立したコードベース調査ワークフローとして動かす（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。ここに出てくる GP・SB は考え方を借りる元で、既存のゲートや規約をこのために書き換えない。
 **全体の設計**: [knowledge-atlas-method.md](knowledge-atlas-method.md)
 
 ---
@@ -55,7 +56,7 @@ flowchart TB
 ```
 
 1. **構成の一覧を確定する。** セットアップ時の調査（次の節）で出た候補を人が確認し、
-   `00-ingestion/configurations.md` に、構成名・ビルドのオプション（`-D`・CMake の変数・Kconfig の `.config`）・
+   `00-setup/configurations.md` に、構成名・ビルドのオプション（`-D`・CMake の変数・Kconfig の `.config`）・
    その構成が表す製品や用途を書く。断面のコミット（`scope.md`）と対にする。
 2. **構成ごとに `compile_commands.json` を作る。** 置き場は作業フォルダ（解析対象の外。`SB-5`）。
 3. **翻訳単位ごとに pp-trace を動かす。** `compile_commands.json` の各項目のコマンドで
@@ -86,12 +87,12 @@ flowchart TB
   presence.json                     # { "<相対パス>": [{"lines": [a, b], "configs": ["cfgA", "cfgB"]}] }
 ```
 
-`presence.json` と `configurations.lock.json` は小さいので仕様リポジトリに入れる。構成ビュー本体は作り直せる
+`presence.json` と `configurations.lock.json` は小さいので調査リポジトリ（`00-setup/`）に入れる。構成ビュー本体は作り直せる
 派生物なので git 管理外にする（`GP-108` の `graphify-out` と同じ扱い）。
 
 ## ナレッジ項目の条件の書き方
 
-人間用の仕様（`specs/`）にも AI 用のナレッジにも、構成で変わる記述には条件を付ける。
+人間用（`human-knowledge/`）にも AI 用（`ai-knowledge/`）にも、構成で変わる記述には条件を付ける。
 
 ```yaml
 presence: "cfg-standard || cfg-enterprise"      # 成り立つ構成の集合（configurations.md の名前）
@@ -143,10 +144,10 @@ Angular の `environment.*.ts` の差し替え、Vue のコンパイル時フラ
 sequenceDiagram
   participant M as 機構（決定的な走査）
   participant H as 人
-  participant R as 仕様リポジトリ
+  participant R as 調査リポジトリ
   M->>M: ビルドの仕組みを見分ける（ファイルの有無と中身）
   M->>M: 構成の候補を集める（プリセット・defconfig・CI の行列など）
-  M->>R: 候補を書く<br/>00-ingestion/configurations.candidates.md
+  M->>R: 候補を書く<br/>00-setup/configurations.candidates.md
   M->>H: 確認を依頼（見分けた根拠・候補・おすすめ・決めること）
   H->>R: 採否・名前・意味を返す
   M->>R: 確定を記録<br/>configurations.md・configurations.lock.json・ADR
@@ -181,9 +182,9 @@ sequenceDiagram
 
 | ファイル | 中身 |
 |---------|------|
-| `00-ingestion/configurations.candidates.md` | 調査の結果（候補と根拠）。確定後も残し、何を見て決めたかを追えるようにする |
-| `00-ingestion/configurations.md` | 確定した構成の一覧（名前・ビルドのオプション・意味）。人が読む正本 |
-| `<作業フォルダ>/views/configurations.lock.json` | 機械が読む形。構成名 → ビルドのオプション・断面コミット・道具の版 |
+| `00-setup/configurations.candidates.md` | 調査の結果（候補と根拠）。確定後も残し、何を見て決めたかを追えるようにする |
+| `00-setup/configurations.md` | 確定した構成の一覧（名前・ビルドのオプション・意味）。人が読む正本 |
+| `00-setup/configurations.lock.json` | 機械が読む形。構成名 → ビルドのオプション・断面コミット・道具の版 |
 | ADR | 対象から外した候補と、その理由（後から足すときの手がかり） |
 
 確定した一覧から構成を減らすのは分母を縮める判断なので HOLD-1（`GP-106`）として扱う。足すのは
@@ -192,20 +193,22 @@ sequenceDiagram
 ### セットアップ手順への組み込み
 
 - 調査は段階 2 の構成ビュー生成器と同じ道具（`tools/`、Python 標準ライブラリ）に `survey` として置く予定。
-- `init.sh` は、最後に出す「次のステップ」に、Phase 0 の最初の作業として調査と確認を足す。
-  Phase 0 の手順書（取り込み・スコープ確定）にも同じ手順を書く。
+- 調査ワークフローの入口（[investigation-workflow.md](investigation-workflow.md)）が、初期化の 1 段目として調査と確認を行う。
+  既存の `init.sh` と Phase 0 の手順書は変えない（2026-12-19 決定）。
 - 道具ができるまでは、解析用コンテナの手順（[analysis-devcontainer.md](../analysis-devcontainer.md) の
   「ビルドの仕組みと構成を確定する」）にある手作業で同じ流れを踏む。
 
-## 既存の仕組みとのつなぎ方
+## 既存の仕組みから借りるもの
 
-| 既存の仕組み | 変えること |
+調査ワークフローの中での扱いを書く。既存の仕様生成パイプライン（`scope.md`・`gates.sh` の `G-GRAPHIFY` など）は変えない（2026-12-19 決定）。
+
+| 借りる仕組み | 調査ワークフローでの扱い |
 |--------------|-----------|
-| `00-ingestion/scope.md`（断面） | 対象の構成の一覧（`configurations.md`）と調査の結果（`configurations.candidates.md`）を足す |
-| `GP-108` graphify | 構成ビューに対して動かし、構成ごとの分母を作る。`G-GRAPHIFY` は「どれかの構成で通るファイル」を分母にする |
+| 断面（既存の `scope.md` の考え方） | 調査リポジトリの `00-setup/` に、断面・構成の一覧（`configurations.md`）・調査の結果（`configurations.candidates.md`）を置く |
+| `GP-108` graphify | 構成ビューに対して動かし、構成ごとの分母を作る。調査用のゲートでは「どれかの構成で通るファイル」を分母にする（既存の `G-GRAPHIFY` は変えない） |
 | `GP-2` コードグラフ | ノードに「成り立つ構成」の列を足す（全構成なら `all`） |
 | `GP-4` 根拠 `path:line` | 原典の行のまま（構成ビューは行が同じなのでそのまま書ける） |
-| ゲート（案） | `G-PRESENCE`: 構成で変わる範囲を根拠に持つ記述に `presence` があるか。`G-NEVER-BUILT`: どの構成でも通らない範囲が仕様か ADR のどちらかで扱われているか |
+| ゲート（案。調査用） | `G-PRESENCE`: 構成で変わる範囲を根拠に持つ記述に `presence` があるか。`G-NEVER-BUILT`: どの構成でも通らない範囲が人間用のナレッジか ADR のどちらかで扱われているか |
 
 ## 決めておきたいこと
 
