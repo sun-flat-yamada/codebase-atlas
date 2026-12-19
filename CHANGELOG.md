@@ -8,6 +8,15 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Unit processing for the investigation workflow (#14, #15, #17): `atlas_run.py ask --unit-file <spec.json>`
+  builds the unit's context in a fixed order (a stable prefix of conventions, frozen glossary, procedure and
+  output schema passed with `--append-system-prompt-file`, then the unit body with numbered source excerpts
+  cut at a declaration boundary when over budget), computes an input fingerprint (prefix, body, presence,
+  the unit's configurations from the lock, dependency outputs, model, generator version) and skips the unit
+  when it matches the last done record. Claude returns only structured content (`--json-schema`); the
+  script rejects missing or schema-violating output and references outside the given excerpt (exit 4), and
+  assembles the fact ledger and the AI item with its front-matter. `units order` groups units with the same
+  prefix so the prompt cache stays warm. New module `tools/atlas_unit.py`.
 - Item IDs for the investigation workflow (#43): `atlas_run.py id` makes `<kind>-<partition>-<hash>` IDs from
   the kind, the stable partition name and a key, so regenerated and parallel shards keep the same IDs and do
   not collide; `atlas_run.py check-ids` finds malformed and duplicate IDs and unresolved `derived-from`,

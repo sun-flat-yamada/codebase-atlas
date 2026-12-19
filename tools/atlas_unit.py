@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""atlas_unit.py — 調査の単位ごとの文脈・入力指紋・構造化出力の部品（調査ランナー tools/atlas_run.py が使う）。
+
+決定的に作れる所をスクリプトにして、LLM には判断の要る所だけを返させる（#15・#17・#14）。
+
+- 文脈（#17）: 変わらない前置き（規約・凍らせた用語集・手順・出力スキーマ）と、単位ごとに変わる本文
+  （構成ビューまたは解析対象の抜粋・下位単位の要約）を、決まった順に組み立てる。前置きは Claude Code の
+  ``--append-system-prompt-file`` に渡し、同じ前置きの単位でキャッシュが効くようにする。本文は上限の
+  トークンの目安を超えたら、行頭から始まる宣言の境目で切り詰め、切り詰めたことを記録する。
+- 入力指紋（#14）: 文脈のハッシュ・presence・その単位に効く構成の lock・下位単位の出力のハッシュ・モデル・
+  生成器の版から決める。前回と同じなら生成を飛ばす。
+- 構造化出力（#15）: LLM は JSON Schema に合う中身（要約・主張・主張ごとの根拠の範囲）だけを返す。
+  スクリプトが根拠を解析対象と照らして検証し、事実の台帳と AI 用の項目（front-matter つき Markdown）を組み立てる。
+
+Python 標準ライブラリだけで動く。単体でも ``python3 atlas_unit.py schema`` でスキーマを出せる。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import sys
+from pathlib import Path
+
+GENERATOR = "atlas_unit/1"  # 文脈の組み立て方・スキーマ・項目の書式を変えたら上げる（入力指紋に入る）
+DEFAULT_BUDGET_TOKENS = 24000
+CLAIM_KINDS = ["responsibility", "invariant", "dependency", "flow", "api", "note"]
+
+# AI 用の項目の中身（LLM が返すもの）。id・front-matter・根拠の正規化はスクリプトが受け持つ。
+ITEM_SCHEMA: dict = {
+    "type": "object",
+    "required": ["title", "summary", "claims"],
+    "properties": {
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+        "claims": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["text", "kind", "source_refs"],
+                "properties": {
+                    "text": {"type": "string"},
+                    "kind": {"type": "string", "enum": CLAIM_KINDS},
+                    "source_refs": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["path", "start", "end"],
+                            "properties": {
+                                "path": {"type": "string"},
+                                "start": {"type": "integer"},
+                                "end": {"type": "integer"},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+        "relations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["target", "kind"],
+                "properties": {"target": {"type": "string"}, "kind": {"type": "string"}},
+            },
+        },
+    },
+}
+
+
+class UnitError(Exception):
+    """単位の定義・出力の不備。"""
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def canonical(obj: object) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def approx_tokens(text: str) -> int:
+    """トークン数の目安（UTF-8 のバイト数 / 4 を切り上げ）。トークナイザーを持たないので上限の判断だけに使う。"""
+    return math.ceil(len(text.encode("utf-8")) / 4)
+
+
+def slug(unit: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "__", unit)
+
+
+# ---- 単位の定義 ---------------------------------------------------------------------------
+
+
+def load_spec(path: Path) -> dict:
+    spec = json.loads(path.read_text(encoding="utf-8"))
+    for key in ("unit", "part", "type", "key", "sources"):
+        if key not in spec:
+            raise UnitError(f"単位の定義に {key} がありません: {path}")
+    for src in spec["sources"]:
+        if not {"path", "start", "end"} <= set(src):
+            raise UnitError(f"sources の要素には path・start・end が要ります: {src}")
+    return spec
+
+
+# ---- 文脈（#17） -----------------------------------------------------------------------------
+
+
+def read_lines(root: Path, rel: str) -> list[str]:
+    path = (root / rel).resolve()
+    try:
+        path.relative_to(root.resolve())
+    except ValueError as e:
+        raise UnitError(f"解析対象の外を指しています: {rel}") from e
+    if not path.is_file():
+        raise UnitError(f"ファイルがありません: {rel}")
+    return path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+
+def build_prefix(repo: Path, spec: dict) -> str:
+    """変わらない前置き: 定義に並べた順の規約・用語集・手順と、出力スキーマ。"""
+    parts = [f"<!-- {GENERATOR} -->"]
+    for rel in [*spec.get("prefix", []), *([spec["prompt"]] if spec.get("prompt") else [])]:
+        path = repo / rel
+        if not path.is_file():
+            raise UnitError(f"前置きのファイルがありません: {rel}")
+        parts.append(f"## {rel}\n\n{path.read_text(encoding='utf-8').rstrip()}")
+    parts.append("## 出力スキーマ\n\n" + json.dumps(ITEM_SCHEMA, ensure_ascii=False, indent=1, sort_keys=True))
+    return "\n\n".join(parts) + "\n"
+
+
+def boundary_cut(lines: list[str], limit: int) -> int:
+    """lines[:k] の k を返す。limit 行以内で、行頭（字下げなし）から始まる宣言の手前で切る。無ければ limit。"""
+    for k in range(min(limit, len(lines)), 0, -1):
+        nxt = lines[k] if k < len(lines) else ""
+        prev = lines[k - 1]
+        if (nxt[:1] not in (" ", "\t", "") and prev.strip() in ("", "}", "};", "end")) or not prev.strip():
+            return k
+    return min(limit, len(lines))
+
+
+def excerpt(root: Path, src: dict) -> list[str]:
+    lines = read_lines(root, src["path"])
+    start, end = int(src["start"]), min(int(src["end"]), len(lines))
+    if start < 1 or start > end:
+        raise UnitError(f"範囲が正しくありません: {src}")
+    return [f"{n:>6}| {lines[n - 1]}" for n in range(start, end + 1)]
+
+
+def build_body(spec: dict, source_root: Path, dep_summaries: dict[str, dict]) -> tuple[str, dict]:
+    """単位ごとに変わる本文と、その記録（各抜粋のハッシュ・切り詰め）。"""
+    budget = int(spec.get("budget_tokens", DEFAULT_BUDGET_TOKENS))
+    head = [f"# 単位: {spec['unit']}（{spec['type']}）"]
+    if spec.get("presence"):
+        head.append(f"構成の条件（presence）: `{spec['presence']}`")
+    if dep_summaries:
+        head.append("## 下位の単位の要約")
+        for dep in sorted(dep_summaries):
+            d = dep_summaries[dep]
+            head.append(f"- {dep}: {d.get('title', '')} — {d.get('summary', '')}")
+    head.append("## 根拠（行番号つき。根拠はこの範囲の path:行 で示す）")
+    text = "\n\n".join(head) + "\n"
+    meta: dict = {"sources": [], "truncated": False}
+    for src in spec["sources"]:
+        body = excerpt(source_root, src)
+        room = budget - approx_tokens(text) - 32
+        kept = body
+        if approx_tokens("\n".join(body)) > room:
+            limit = 0
+            used = 0
+            for line in body:  # 目安に収まる行数を数える
+                used += approx_tokens(line + "\n")
+                if used > room:
+                    break
+                limit += 1
+            kept = body[: boundary_cut(body, limit)] if limit > 0 else []
+            meta["truncated"] = True
+        end = int(src["start"]) + len(kept) - 1
+        meta["sources"].append(
+            {"path": src["path"], "start": int(src["start"]), "end": end, "requested_end": int(src["end"])}
+        )
+        if kept:
+            text += f"\n### {src['path']}:{src['start']}-{end}\n```\n" + "\n".join(kept) + "\n```\n"
+        if meta["truncated"]:
+            text += "\n（上限のため、ここで切り詰めた。続きは別の単位で扱う）\n"
+            break
+    meta["approx_tokens"] = approx_tokens(text)
+    return text, meta
+
+
+# ---- 入力指紋（#14） -------------------------------------------------------------------------------
+
+
+def lock_subset(lock: object, configs: list[str]) -> object:
+    """構成の lock から、その単位に効く構成だけを取り出す（1 構成の追加で全単位が作り直しにならないように）。"""
+    if not configs:
+        return None
+    if isinstance(lock, dict) and isinstance(lock.get("configurations"), dict):
+        return {c: lock["configurations"].get(c) for c in sorted(configs)}
+    if isinstance(lock, dict) and isinstance(lock.get("configurations"), list):
+        return sorted(
+            (c for c in lock["configurations"] if isinstance(c, dict) and c.get("name") in configs),
+            key=lambda c: str(c.get("name")),
+        )
+    return lock
+
+
+def fingerprint(
+    prefix: str, body: str, spec: dict, lock: object, dep_outputs: dict[str, str], model: str
+) -> tuple[str, dict]:
+    parts = {
+        "generator": GENERATOR,
+        "prefix_sha256": sha256_text(prefix),
+        "body_sha256": sha256_text(body),
+        "presence": spec.get("presence", ""),
+        "configs": lock_subset(lock, list(spec.get("configs", []))),
+        "depends_on": {d: dep_outputs[d] for d in sorted(dep_outputs)},
+        "model": model,
+    }
+    return hashlib.sha256(canonical(parts).encode("utf-8")).hexdigest(), parts
+
+
+# ---- 構造化出力の検査（#15） ----------------------------------------------------------------------
+
+
+def validate(value: object, schema: dict, where: str = "$") -> list[str]:
+    """JSON Schema の一部（type・required・properties・items・enum）で検査する。"""
+    errors: list[str] = []
+    types = {"object": dict, "array": list, "string": str, "integer": int, "number": (int, float), "boolean": bool}
+    want = schema.get("type")
+    if want:
+        ok = isinstance(value, types[want]) and not (want in ("integer", "number") and isinstance(value, bool))
+        if not ok:
+            return [f"{where}: {want} ではありません"]
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append(f"{where}: {value!r} は {schema['enum']} のどれでもありません")
+    if isinstance(value, dict):
+        for key in schema.get("required", []):
+            if key not in value:
+                errors.append(f"{where}: {key} がありません")
+        for key, sub in schema.get("properties", {}).items():
+            if key in value:
+                errors += validate(value[key], sub, f"{where}.{key}")
+    if isinstance(value, list) and "items" in schema:
+        for i, item in enumerate(value):
+            errors += validate(item, schema["items"], f"{where}[{i}]")
+    return errors
+
+
+def check_refs(output: dict, included: list[dict], source_root: Path) -> list[str]:
+    """根拠の範囲が、その単位に渡した抜粋（切り詰めた後の範囲）の中で、実在する行を指しているか（根拠の捏造 0）。"""
+    errors: list[str] = []
+    allowed = [(s["path"], int(s["start"]), int(s["end"])) for s in included if int(s["end"]) >= int(s["start"])]
+    for i, claim in enumerate(output.get("claims", [])):
+        if not claim.get("source_refs"):
+            errors.append(f"claims[{i}]: 根拠がありません")
+        for ref in claim.get("source_refs", []):
+            path = str(ref["path"]).replace("\\", "/").lstrip("./")
+            start, end = int(ref["start"]), int(ref["end"])
+            if not any(path == p and s <= start <= end <= e for p, s, e in allowed):
+                errors.append(f"claims[{i}]: 渡していない範囲を根拠にしています: {path}:{start}-{end}")
+                continue
+            if end > len(read_lines(source_root, path)):
+                errors.append(f"claims[{i}]: ファイルの行数を超えています: {path}:{start}-{end}")
+    return errors
+
+
+# ---- 組み立て（#15） --------------------------------------------------------------------------------
+
+
+def norm_ref(ref: dict) -> dict:
+    return {
+        "path": str(ref["path"]).replace("\\", "/").lstrip("./"),
+        "start": int(ref["start"]),
+        "end": int(ref["end"]),
+    }
+
+
+def build_facts(output: dict, spec: dict, source_root: Path, source_commit: str, fact_id) -> list[dict]:
+    """主張ごとに事実を作る。ID は単位・種類・主張の文から決定的に作る（fact_id は atlas_run.make_id）。"""
+    facts: list[dict] = []
+    seen: set[str] = set()
+    for claim in output["claims"]:
+        refs = [norm_ref(r) for r in claim["source_refs"]]
+        for r in refs:
+            lines = read_lines(source_root, r["path"])[r["start"] - 1 : r["end"]]
+            r["sha256"] = sha256_text("\n".join(lines))  # 根拠の中身が変わったら分かるように
+        text = " ".join(str(claim["text"]).split())
+        fid = fact_id("fact", spec["part"], f"{spec['unit']}\n{claim['kind']}\n{text}")
+        if fid in seen:
+            continue
+        seen.add(fid)
+        facts.append(
+            {
+                "id": fid,
+                "unit": spec["unit"],
+                "kind": claim["kind"],
+                "claim": text,
+                "refs": refs,
+                "presence": spec.get("presence", ""),
+                "source_commit": source_commit,
+            }
+        )
+    return facts
+
+
+def yaml_list(values: list[str]) -> str:
+    return "[" + ", ".join(values) + "]"
+
+
+def render_item(
+    item_id: str, spec: dict, output: dict, facts: list[dict], source_commit: str, generated_by: str
+) -> str:
+    """AI 用の項目（front-matter は機械が埋める欄だけ。本文はテンプレートで組み立てる）。"""
+    paths = sorted({f"{r['path']}:{r['start']}-{r['end']}" for f in facts for r in f["refs"]})
+    fm = [
+        "---",
+        f"id: {item_id}",
+        f"type: {spec['type']}",
+        f"title: {json.dumps(output['title'], ensure_ascii=False)}",
+        f"derived-from: {yaml_list([f['id'] for f in facts])}",
+        f"source-commit: {source_commit}",
+        f"source-paths: {yaml_list(paths)}",
+    ]
+    if spec.get("presence"):
+        fm.append(f"presence: {json.dumps(spec['presence'], ensure_ascii=False)}")
+    if spec.get("review_units"):
+        fm.append(f"units: {yaml_list(list(spec['review_units']))}")
+    fm += ["verified:", "  gp16: false", "  human: unreviewed", f"generated-by: {generated_by}", "---"]
+    body = [f"# {output['title']}", "", output["summary"].strip(), ""]
+    by_kind: dict[str, list[dict]] = {}
+    for f in facts:
+        by_kind.setdefault(f["kind"], []).append(f)
+    for kind in CLAIM_KINDS:
+        if kind not in by_kind:
+            continue
+        body += [f"## {kind}", ""]
+        for f in by_kind[kind]:
+            refs = ", ".join(f"{r['path']}:{r['start']}-{r['end']}" for r in f["refs"])
+            body.append(f"- {f['claim']}（{refs}）[[{f['id']}]]")
+        body.append("")
+    if output.get("relations"):
+        body += ["## 関係", ""]
+        for rel in sorted(output["relations"], key=lambda r: (r["kind"], r["target"])):
+            body.append(f"- {rel['kind']}: {rel['target']}")
+        body.append("")
+    return "\n".join(fm) + "\n\n" + "\n".join(body).rstrip() + "\n"
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["schema"]:
+        print(json.dumps(ITEM_SCHEMA, ensure_ascii=False, indent=2, sort_keys=True))
+        sys.exit(0)
+    print("使い方: python3 atlas_unit.py schema（ほかは tools/atlas_run.py から使う）", file=sys.stderr)
+    sys.exit(2)
