@@ -2606,7 +2606,14 @@ def adr_drops(text: str) -> tuple[set[str], list[str]]:
     problems: list[str] = []
     numbers: list[int] = []
     in_adr = False
+    fence = ""
     for n, line in enumerate(text.splitlines(), 1):
+        mark = re.match(r"\s*(`{3,}|~{3,})", line)
+        if mark and (not fence or mark.group(1).startswith(fence)):
+            fence = "" if fence else mark.group(1)[:3]  # コードの例は ADR として読まない（#44）
+            continue
+        if fence:
+            continue
         if line.startswith("## "):
             m = ADR_HEAD_RE.match(line)
             in_adr = bool(m)
