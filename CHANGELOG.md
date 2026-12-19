@@ -8,6 +8,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Item IDs for the investigation workflow (#43): `atlas_run.py id` makes `<kind>-<partition>-<hash>` IDs from
+  the kind, the stable partition name and a key, so regenerated and parallel shards keep the same IDs and do
+  not collide; `atlas_run.py check-ids` finds malformed and duplicate IDs and unresolved `derived-from`,
+  `units`, `[[ID]]` and review-ledger references. `ai-knowledge/index.json` now carries each item's `id` and
+  `type`.
 - Investigation runner, run records and resume (#50, #51, #19): `ask --unit` records each unit's estimated
   cost, tokens, context hash and input fingerprint in `runs/<run>/units.jsonl` and does not redo finished
   units; usage limits and capacity errors that outlast the configured wait pause the run (exit 75) after

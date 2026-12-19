@@ -26,6 +26,8 @@ Python 標準ライブラリだけで動く。解析対象は読むだけで、�
   resume        利用枠や中断で止まった走行を、止まった所から続ける（#51）
   units         単位の進み具合（pending: 計画した単位のうち終わっていないもの / report: 利用量の集計）
   queue         判断待ち・未検証のキュー（add・resolve・list。#50）
+  id            項目の ID を決定的に作る（同じ入力から同じ ID。#43）
+  check-ids     ID の重複と、参照（derived-from・units・[[ID]]）の解決を調べる（あれば exit 1。#43）
 
 終了コード: 0 = 成功 / 1 = 検出あり（check-mainline） / 2 = 入力の不備・前提を満たさない
            3 = 解析の提供元が断った（認証・請求など。待っても直らない） / 75 = 一時停止（利用枠など。resume で続ける）
@@ -80,6 +82,12 @@ FATAL_ERRORS = {
     "cloud_credential_error",
 }
 QUEUE_FILES = {"decision": "queue/decisions.jsonl", "verification": "queue/verifications.jsonl"}
+# 項目の ID（#43）。<種類>-<区画>-<ハッシュ 10 桁>。区画は #23 の安定した区画名（分けないときは all）。
+# 種類と区画を含めるので、並列の区画どうしでぶつからず、同じ入力（種類・区画・鍵）からは同じ ID になる。
+ID_KINDS = {"fact": "F", "aik": "AIK", "human": "HK", "unit": "UNIT"}
+ID_RE = re.compile(r"^(F|AIK|HK|UNIT)-[a-z0-9][a-z0-9.-]*$")
+UNITS_FILE = "review/units.jsonl"
+REF_RE = re.compile(r"\[\[([A-Z]+-[a-z0-9][a-z0-9.-]*)\]\]")
 QUEUE_PREFIX = {"decision": "DQ", "verification": "VQ"}
 
 
@@ -651,11 +659,17 @@ def assemble(repo: Path, branch: str) -> list[str]:
             with run_units.open("a", encoding="utf-8", newline="\n") as out:
                 out.write("".join(x + "\n" for x in f.read_text(encoding="utf-8").splitlines() if x.strip()))
     ai_root = repo / "ai-knowledge"
-    index = [
-        {"path": p.relative_to(ai_root).as_posix(), "sha256": sha256_file(p)}
-        for p in sorted(ai_root.rglob("*"))
-        if p.is_file() and p.name not in ("index.json", ".gitkeep")
-    ]
+    index = []
+    for p in sorted(ai_root.rglob("*")):
+        if not p.is_file() or p.name in ("index.json", ".gitkeep"):
+            continue
+        entry: dict[str, object] = {"path": p.relative_to(ai_root).as_posix(), "sha256": sha256_file(p)}
+        if p.suffix == ".md":
+            meta, _ = front_matter(p.read_text(encoding="utf-8"))
+            for key in ("id", "type"):
+                if meta.get(key):
+                    entry[key] = meta[key]
+        index.append(entry)
     write_json(ai_root / "index.json", index)
     shutil.rmtree(shards_root)
     return shards
@@ -1091,6 +1105,127 @@ def cmd_queue_list(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---- 項目の ID と参照の解決（#43） ---------------------------------------------------------------
+
+
+def make_id(kind: str, part: str, key: str) -> str:
+    if kind not in ID_KINDS:
+        raise InputError(f"ID の種類は {', '.join(sorted(ID_KINDS))} のどれかです: {kind}")
+    if not NAME_RE.match(part):
+        raise InputError(f"区画の名前は英小文字・数字・ハイフンにしてください: {part}")
+    norm = " ".join(key.split())  # 空白の揺れで ID が変わらないように
+    if not norm:
+        raise InputError("ID の鍵が空です")
+    digest = hashlib.sha256(f"{kind}\n{part}\n{norm}".encode()).hexdigest()[:10]
+    return f"{ID_KINDS[kind]}-{part}-{digest}"
+
+
+def front_matter(text: str) -> tuple[dict[str, object], int]:
+    """Markdown の先頭の front-matter（--- で囲んだ部分）から、平らな key: value と一覧だけを読む。"""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, 0
+    data: dict[str, object] = {}
+    key = ""
+    for n, line in enumerate(lines[1:], 2):
+        if line.strip() == "---":
+            return data, n
+        m = re.match(r"^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$", line)
+        if m:
+            key, value = m.group(1), m.group(2).split(" #", 1)[0].strip()
+            if value.startswith("[") and value.endswith("]"):
+                data[key] = [v.strip().strip("'\"") for v in value[1:-1].split(",") if v.strip()]
+            elif value:
+                data[key] = value.strip("'\"")
+            else:
+                data[key] = []
+            continue
+        m = re.match(r"^\s+-\s+(.*)$", line)
+        if m and key and isinstance(data.get(key), list):
+            data[key].append(m.group(1).split(" #", 1)[0].strip().strip("'\""))  # type: ignore[union-attr]
+    return {}, 0
+
+
+def as_list(value: object) -> list[str]:
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    return [str(value)] if value else []
+
+
+def check_ids(repo: Path) -> list[str]:
+    """ID の形・重複・参照の解決を調べ、問題を `場所: 内容` で返す（G-AIK-DERIVED を広げたもの）。"""
+    problems: list[str] = []
+    defined: dict[str, str] = {}
+
+    def define(ident: str, where: str) -> None:
+        if not ID_RE.match(ident):
+            problems.append(f"{where}: ID の形が違います: {ident}")
+        if ident in defined:
+            problems.append(f"{where}: ID が {defined[ident]} と重複しています: {ident}")
+        else:
+            defined[ident] = where
+
+    facts: set[str] = set()
+    ledger = repo / "facts" / "ledger.jsonl"
+    if ledger.is_file():
+        for n, line in enumerate(ledger.read_text(encoding="utf-8").splitlines(), 1):
+            if line.strip():
+                ident = str(json.loads(line).get("id", ""))
+                define(ident, f"facts/ledger.jsonl:{n}")
+                facts.add(ident)
+    units: set[str] = set()
+    units_file = repo / UNITS_FILE
+    if units_file.is_file():
+        for n, line in enumerate(units_file.read_text(encoding="utf-8").splitlines(), 1):
+            if line.strip():
+                ident = str(json.loads(line).get("id", ""))
+                define(ident, f"{UNITS_FILE}:{n}")
+                units.add(ident)
+    docs: list[tuple[str, dict[str, object], str]] = []
+    for folder in ("ai-knowledge", "human-knowledge"):
+        for path in sorted((repo / folder).rglob("*.md")):
+            rel = path.relative_to(repo).as_posix()
+            text = path.read_text(encoding="utf-8")
+            meta, _ = front_matter(text)
+            if meta.get("id"):
+                define(str(meta["id"]), rel)
+            docs.append((rel, meta, text))
+    for rel, meta, text in docs:
+        for ref in as_list(meta.get("derived-from")):
+            if ref not in facts:
+                problems.append(f"{rel}: derived-from の事実が台帳にありません: {ref}")
+        for ref in as_list(meta.get("units")):
+            if ref not in units:
+                problems.append(f"{rel}: 確認の単位が {UNITS_FILE} にありません: {ref}")
+        for n, line in enumerate(text.splitlines(), 1):
+            for ref in REF_RE.findall(line):
+                if ref not in defined:
+                    problems.append(f"{rel}:{n}: [[{ref}]] の参照先がありません")
+    for path in sorted((repo / "review").glob("*.jsonl")):
+        if path.name == Path(UNITS_FILE).name:
+            continue
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            unit = json.loads(line).get("unit") if line.strip() else None
+            if unit and unit not in units:
+                problems.append(f"review/{path.name}:{n}: 確認の単位が {UNITS_FILE} にありません: {unit}")
+    return problems
+
+
+def cmd_id(args: argparse.Namespace) -> int:
+    print(make_id(args.kind, args.part, args.key))
+    return 0
+
+
+def cmd_check_ids(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    problems = check_ids(repo)
+    for p in problems:
+        print(p)
+    if not problems:
+        print("ok ID は一意で、参照はすべて解決する")
+    return 1 if problems else 0
+
+
 # ---- 引数 -----------------------------------------------------------------------------
 
 
@@ -1180,6 +1315,13 @@ def build_parser() -> argparse.ArgumentParser:
     qr.add_argument("--by", required=True)
     qr.set_defaults(func=cmd_queue_resolve)
     with_repo(qs.add_parser("list", help="一覧を queue/README.md に作る")).set_defaults(func=cmd_queue_list)
+
+    ident = sub.add_parser("id", help="項目の ID を決定的に作る")
+    ident.add_argument("kind", choices=sorted(ID_KINDS))
+    ident.add_argument("--part", default="all", help="区画（#23 の安定した区画名。分けないときは all）")
+    ident.add_argument("--key", required=True, help="鍵（例: module:src/pay、fact:src/pay/charge.c:charge）")
+    ident.set_defaults(func=cmd_id)
+    with_repo(sub.add_parser("check-ids", help="ID の重複と参照の解決")).set_defaults(func=cmd_check_ids)
     return p
 
 
