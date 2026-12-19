@@ -24,13 +24,14 @@ Python 標準ライブラリだけで動く。解析対象は読むだけで、�
   shard         並列の区画を git worktree で割り当てる（add）・統合する（merge）
   ask           Claude Code を非対話で呼ぶ（空の作業ディレクトリ・読み取りの道具だけ）。単位ごとの利用量を記録する
   resume        利用枠や中断で止まった走行を、止まった所から続ける（#51）
-  units         単位の進み具合（pending: 計画した単位のうち終わっていないもの / report: 利用量の集計）
+  units         単位の進み具合（pending: 終わっていない単位 / report: 利用量 / order: 前置きの同じ単位を続ける）
   queue         判断待ち・未検証のキュー（add・resolve・list。#50）
   id            項目の ID を決定的に作る（同じ入力から同じ ID。#43）
   check-ids     ID の重複と、参照（derived-from・units・[[ID]]）の解決を調べる（あれば exit 1。#43）
 
 終了コード: 0 = 成功 / 1 = 検出あり（check-mainline） / 2 = 入力の不備・前提を満たさない
-           3 = 解析の提供元が断った（認証・請求など。待っても直らない） / 75 = 一時停止（利用枠など。resume で続ける）
+           3 = 解析の提供元が断った（認証・請求など。待っても直らない） / 4 = 出力が検査に合わない（その単位をやり直す）
+           75 = 一時停止（利用枠など。resume で続ける）
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import atlas_unit  # noqa: E402
 from atlas_graph import native_path, read_gate_config  # noqa: E402
 
 VERSION = "0.1.0"
@@ -69,6 +71,7 @@ DEFAULT_ALLOWED_TOOLS = "Read Grep Glob"
 MERGE_MESSAGE_RE = re.compile(r"^atlas: (milestone|finish) run/[a-z0-9-]+/")
 UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
 EXIT_REFUSED = 3
+EXIT_INVALID = 4  # 出力がスキーマや根拠の検査に合わない。その単位をやり直す
 EXIT_PAUSED = 75  # sysexits の EX_TEMPFAIL。待てば続けられる
 DEFAULT_RESUME_INTERVAL_S = 1800
 # 待っても直らない提供元の拒否（API の再試行イベントの error。公式文書 headless の「Handle API retries」）
@@ -605,6 +608,15 @@ def assemble(repo: Path, branch: str) -> list[str]:
             if line.strip():
                 obj = json.loads(line)
                 ledger[obj["id"]] = obj
+    # 区画が作り直した単位の古い事実は外す（主張が変わると ID も変わるので、置き換えだけでは残る）。
+    redone = {
+        json.loads(line).get("unit")
+        for shard in shards
+        for f in (shards_root / shard / "facts").glob("*.jsonl")
+        for line in f.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    } - {None, ""}
+    ledger = {k: v for k, v in ledger.items() if v.get("unit") not in redone}
     seen: dict[str, str] = {}
     for shard in shards:
         for f in sorted((shards_root / shard / "facts").glob("*.jsonl")):
@@ -658,6 +670,19 @@ def assemble(repo: Path, branch: str) -> list[str]:
             run_units.parent.mkdir(parents=True, exist_ok=True)
             with run_units.open("a", encoding="utf-8", newline="\n") as out:
                 out.write("".join(x + "\n" for x in f.read_text(encoding="utf-8").splitlines() if x.strip()))
+    # 単位の出力（構造化出力）: 区画の outputs/ を走行の記録へ写す。
+    for shard in shards:
+        for f in sorted((shards_root / shard / "outputs").glob("*.json")):
+            dest = repo / "runs" / run_id(branch) / "outputs" / f.name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(f, dest)
+    rebuild_index(repo)
+    shutil.rmtree(shards_root)
+    return shards
+
+
+def rebuild_index(repo: Path) -> None:
+    """ai-knowledge/index.json を、置いてある項目から決定的に作る。"""
     ai_root = repo / "ai-knowledge"
     index = []
     for p in sorted(ai_root.rglob("*")):
@@ -666,13 +691,11 @@ def assemble(repo: Path, branch: str) -> list[str]:
         entry: dict[str, object] = {"path": p.relative_to(ai_root).as_posix(), "sha256": sha256_file(p)}
         if p.suffix == ".md":
             meta, _ = front_matter(p.read_text(encoding="utf-8"))
-            for key in ("id", "type"):
+            for key in ("id", "type", "presence"):
                 if meta.get(key):
                     entry[key] = meta[key]
         index.append(entry)
     write_json(ai_root / "index.json", index)
-    shutil.rmtree(shards_root)
-    return shards
 
 
 def cmd_shard_merge(args: argparse.Namespace) -> int:
@@ -823,27 +846,145 @@ def discard_partial(repo: Path) -> None:
     git(repo, "clean", "-q", "-fd")
 
 
+def all_unit_records(repo: Path, unit: str) -> list[dict]:
+    """これまでの走行すべてと、いまの区画の記録から、ある単位の記録を集める。"""
+    paths = sorted(repo.glob("runs/*/units.jsonl"))
+    own = own_dir(repo) / "units.jsonl"
+    if own.is_file() and own not in paths:
+        paths.append(own)
+    out: list[dict] = []
+    for path in paths:
+        out += [r for r in (json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip())]
+    return [r for r in out if r.get("unit") == unit]
+
+
+def find_output(repo: Path, branch: str, unit: str) -> dict | None:
+    """単位の最新の構造化出力（いまの区画 → いまの走行 → 過去の走行の新しい順）。"""
+    name = f"{atlas_unit.slug(unit)}.json"
+    candidates = [own_dir(repo) / "outputs" / name, repo / "runs" / run_id(branch) / "outputs" / name]
+    candidates += sorted(repo.glob(f"runs/*/outputs/{name}"), key=lambda p: p.parent.parent.name.split("-", 1)[-1])[
+        ::-1
+    ]
+    for path in candidates:
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    return None
+
+
+def prepare_unit(repo: Path, branch: str, spec: dict, view_root: Path, model: str) -> dict:
+    """単位の文脈（前置きと本文）と入力指紋を決定的に作り、.atlas-work/ に置く（#17・#14）。"""
+    prefix = atlas_unit.build_prefix(repo, spec)
+    summaries: dict[str, dict] = {}
+    dep_hashes: dict[str, str] = {}
+    for dep in spec.get("depends_on", []):
+        out = find_output(repo, branch, dep)
+        if out is None:
+            raise InputError(f"下位の単位 {dep} がまだ終わっていません（先に作る）")
+        summaries[dep] = {"title": out.get("title", ""), "summary": out.get("summary", "")}
+        dep_hashes[dep] = atlas_unit.sha256_text(atlas_unit.canonical(out))
+    body, meta = atlas_unit.build_body(spec, view_root, summaries)
+    lock_path = repo / LOCK_FILE
+    lock = json.loads(lock_path.read_text(encoding="utf-8")) if lock_path.is_file() else None
+    fp, parts = atlas_unit.fingerprint(prefix, body, spec, lock, dep_hashes, model)
+    work = repo / ".atlas-work" / run_id(branch) / atlas_unit.slug(spec["unit"])
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "prefix.md").write_text(prefix, encoding="utf-8", newline="\n")
+    (work / "body.md").write_text(body, encoding="utf-8", newline="\n")
+    context_sha = atlas_unit.sha256_text(prefix + "\n" + body)
+    write_json(work / "context.json", {"fingerprint": fp, "parts": parts, "context_sha256": context_sha, **meta})
+    return {
+        "prefix_path": work / "prefix.md",
+        "body": body,
+        "meta": meta,
+        "fingerprint": fp,
+        "context_sha256": context_sha,
+    }
+
+
+def write_unit_outputs(repo: Path, branch: str, spec: dict, output: dict, view_root: Path, model: str) -> str:
+    """構造化出力から、事実と AI 用の項目をスクリプトで組み立てて置く（#15）。項目の ID を返す。"""
+    base = own_dir(repo)
+    in_shard = base != repo
+    name = atlas_unit.slug(spec["unit"])
+    run_dir = repo / "runs" / run_id(branch)
+    source_commit = json.loads((run_dir / "run.json").read_text(encoding="utf-8")).get("source_commit", "")
+    out_path = (base / "outputs" if in_shard else run_dir / "outputs") / f"{name}.json"
+    write_json(out_path, output)
+    facts = atlas_unit.build_facts(output, spec, view_root, source_commit, make_id)
+    if in_shard:
+        f = base / "facts" / f"{name}.jsonl"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("".join(dumps_line(x) + "\n" for x in facts), encoding="utf-8", newline="\n")
+    else:
+        ledger_path = repo / "facts" / "ledger.jsonl"
+        ledger = {}
+        if ledger_path.is_file():
+            ledger = {
+                o["id"]: o
+                for o in (json.loads(x) for x in ledger_path.read_text(encoding="utf-8").splitlines() if x.strip())
+                if o.get("unit") != spec["unit"]
+            }
+        ledger.update({x["id"]: x for x in facts})
+        ledger_path.parent.mkdir(exist_ok=True)
+        ledger_path.write_text("".join(dumps_line(ledger[k]) + "\n" for k in sorted(ledger)), encoding="utf-8")
+    item_id = make_id("aik", spec["part"], spec["key"])
+    prompt_sha = (
+        atlas_unit.sha256_text((repo / spec["prompt"]).read_text(encoding="utf-8"))[:12] if spec.get("prompt") else "-"
+    )
+    generated_by = f"{atlas_unit.GENERATOR} model={model or 'default'} prompt={prompt_sha}"
+    md = atlas_unit.render_item(item_id, spec, output, facts, source_commit, generated_by)
+    item = base / "ai-knowledge" / "items" / spec["part"] / f"{item_id}.md"
+    item.parent.mkdir(parents=True, exist_ok=True)
+    item.write_text(md, encoding="utf-8", newline="\n")
+    if not in_shard:
+        rebuild_index(repo)
+    return item_id
+
+
 def cmd_ask(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
     state = load_state(repo)
     branch = working_run(repo, state)  # 本線では呼ばない
-    if args.unit:
-        if not UNIT_RE.match(args.unit):
-            raise InputError(f"単位の名前に使えない文字があります: {args.unit}")
-        if unit_status(unit_records(repo, branch)).get(args.unit) == "done" and not args.redo:
-            raise InputError(f"単位 {args.unit} はもう終わっています（作り直すときは --redo）")
-    prompt = Path(args.prompt_file).read_text(encoding="utf-8")
+    spec = None
+    if args.unit_file:
+        try:
+            spec = atlas_unit.load_spec(Path(args.unit_file))
+        except (atlas_unit.UnitError, json.JSONDecodeError) as e:
+            raise InputError(str(e)) from e
+    unit = spec["unit"] if spec else (args.unit or "")
+    if unit and not UNIT_RE.match(unit):
+        raise InputError(f"単位の名前に使えない文字があります: {unit}")
+    if not spec and not args.prompt_file:
+        raise InputError("--prompt-file か --unit-file のどちらかを渡してください")
+    if unit and not spec and unit_status(unit_records(repo, branch)).get(unit) == "done" and not args.redo:
+        raise InputError(f"単位 {unit} はもう終わっています（作り直すときは --redo）")
     source = Path(native_path(cfg["SOURCE_PATH"])).resolve()
-    add_dirs = [source, repo, *(Path(d).resolve() for d in args.add_dir)]
+    view_root = Path(native_path(spec["view_root"])).resolve() if spec and spec.get("view_root") else source
+    add_dirs = list(dict.fromkeys([source, view_root, repo, *(Path(d).resolve() for d in args.add_dir)]))
     for d in add_dirs:
         reason = unsafe_reason(d)
         if reason:
             raise InputError(f"{reason}。確認なしに走りうるので、ここを読ませて呼びません")
     model = args.model or cfg.get("ATLAS_MODEL", "")
+    prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else ""
+    extra: list[str] = []
+    ctx: dict = {}
+    if spec:
+        try:
+            ctx = prepare_unit(repo, branch, spec, view_root, model)
+        except atlas_unit.UnitError as e:
+            raise InputError(str(e)) from e
+        same = [r for r in all_unit_records(repo, unit) if r.get("status") == "done"]
+        if not args.redo and same and same[-1].get("input_fingerprint") == ctx["fingerprint"]:
+            print(f"skip {unit}（入力指紋が前回と同じ: {ctx['fingerprint'][:12]}）")
+            return 0
+        extra = ["--append-system-prompt-file", str(ctx["prefix_path"])]
+        extra += ["--json-schema", atlas_unit.canonical(atlas_unit.ITEM_SCHEMA)]
+        prompt = (prompt + "\n\n" if prompt else "") + ctx["body"]
     with tempfile.TemporaryDirectory(prefix="atlas-session-") as workdir:
         proc = subprocess.run(
-            claude_argv(cfg, add_dirs, model),
+            [*claude_argv(cfg, add_dirs, model), *extra],
             cwd=workdir,
             input=prompt,
             capture_output=True,
@@ -853,8 +994,19 @@ def cmd_ask(args: argparse.Namespace) -> int:
         )
     result, retries = parse_stream(proc.stdout)
     status, error, resets_at = classify(result, retries, proc.returncode)
+    output = (result or {}).get("structured_output")
+    if spec and status == "done":
+        problems = (
+            ["structured_output がありません"]
+            if output is None
+            else atlas_unit.validate(output, atlas_unit.ITEM_SCHEMA)
+        )
+        if not problems:
+            problems = atlas_unit.check_refs(output, ctx["meta"]["sources"], view_root)
+        if problems:
+            status, error = "invalid", "; ".join(problems[:5])
     record = {
-        "unit": args.unit or "",
+        "unit": unit,
         "status": status,
         "error": error,
         "resets_at": resets_at,
@@ -864,32 +1016,56 @@ def cmd_ask(args: argparse.Namespace) -> int:
         "num_turns": (result or {}).get("num_turns"),
         "duration_ms": (result or {}).get("duration_ms"),
         "session_id": (result or {}).get("session_id", ""),
-        "context_sha256": args.context_sha256 or "",
-        "input_fingerprint": args.input_fingerprint or "",
+        "context_sha256": ctx.get("context_sha256") or args.context_sha256 or "",
+        "input_fingerprint": ctx.get("fingerprint") or args.input_fingerprint or "",
+        "truncated": bool(ctx.get("meta", {}).get("truncated")),
         "at": now_iso(),
     }
     if status == "done":
-        if args.unit:
+        if spec:
+            record["item_id"] = write_unit_outputs(repo, branch, spec, output, view_root, model)
+            record["output_sha256"] = atlas_unit.sha256_text(atlas_unit.canonical(output))
+        if unit:
             append_unit(repo, branch, record)  # 単位の成果と一緒にコミットする
         print(json.dumps(result, ensure_ascii=False))
         return 0
-    # 止まった: 書きかけを捨て、止まった記録だけをコミットする。
+    # 止まった・合わなかった: 書きかけを捨て、その記録だけをコミットする。
     discard_partial(repo)
     path = append_unit(repo, branch, record)
     git(repo, "add", str(path.relative_to(repo)))
-    git(repo, "commit", "-q", "-m", f"atlas: {status} at unit {args.unit or '-'} ({error})")
+    git(repo, "commit", "-q", "-m", f"atlas: {status} at unit {unit or '-'} ({error[:60]})")
+    if status == "invalid":
+        print(f"INVALID 単位 {unit} の出力が検査に合いません（やり直す）: {error}", file=sys.stderr)
+        return EXIT_INVALID
     run = state["runs"][branch]
     if status == "paused":
-        run.update(status="paused", paused_at=now_iso(), resets_at=resets_at, reason=error, unit=args.unit or "")
+        run.update(status="paused", paused_at=now_iso(), resets_at=resets_at, reason=error, unit=unit)
         save_state(repo, state)
         when = _dt.datetime.fromtimestamp(resets_at, _dt.timezone.utc).isoformat() if resets_at else "不明"
-        unit = args.unit or "-"
-        print(f"PAUSED {error}: 単位 {unit} は未完了。利用枠が戻る時刻: {when}。resume で続ける", file=sys.stderr)
+        print(
+            f"PAUSED {error}: 単位 {unit or '-'} は未完了。利用枠が戻る時刻: {when}。resume で続ける", file=sys.stderr
+        )
         return EXIT_PAUSED
     print(f"FAILED {error}: 解析の提供元が断りました（待っても直らない）。設定を確かめてください", file=sys.stderr)
     if proc.stderr:
         sys.stderr.write(proc.stderr)
     return EXIT_REFUSED
+
+
+def cmd_units_order(args: argparse.Namespace) -> int:
+    """前置きが同じ単位を続けて並べる（プロンプトキャッシュの 5 分の間に続けて使う。#17）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    rows = []
+    for path in sorted(Path(args.specs).glob("*.json")):
+        try:
+            spec = atlas_unit.load_spec(path)
+            prefix = atlas_unit.build_prefix(repo, spec)
+        except (atlas_unit.UnitError, json.JSONDecodeError) as e:
+            raise InputError(f"{path}: {e}") from e
+        rows.append((atlas_unit.sha256_text(prefix), spec["unit"], path))
+    for prefix_sha, unit, path in sorted(rows):
+        print(f"{prefix_sha[:12]}\t{unit}\t{path}")
+    return 0
 
 
 # ---- 再開（#51） -----------------------------------------------------------------------------
@@ -1279,7 +1455,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     k = with_repo(sub.add_parser("ask", help="Claude Code を非対話で呼ぶ（読み取りの道具だけ）"))
-    k.add_argument("--prompt-file", required=True)
+    k.add_argument("--prompt-file", help="渡す指示（--unit-file のときは本文の前に置く）")
+    k.add_argument(
+        "--unit-file", help="単位の定義（JSON）。文脈・入力指紋・構造化出力・項目の組み立てを行う（#14・#15・#17）"
+    )
     k.add_argument("--add-dir", action="append", default=[], help="ほかに読ませるディレクトリ（構成ビューなど）")
     k.add_argument("--model")
     k.add_argument("--unit", help="単位の名前（利用量を runs/<走行>/units.jsonl に記録し、二重に作らない）")
@@ -1298,6 +1477,9 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--plan", required=True, help="単位の名前を 1 行に 1 つ書いたファイル")
     up.set_defaults(func=cmd_units_pending)
     with_repo(uns.add_parser("report", help="単位の数と利用量の集計")).set_defaults(func=cmd_units_report)
+    uo = with_repo(uns.add_parser("order", help="前置きが同じ単位を続けて並べる"))
+    uo.add_argument("--specs", required=True, help="単位の定義（*.json）を置いたディレクトリ")
+    uo.set_defaults(func=cmd_units_order)
 
     q = sub.add_parser("queue", help="判断待ち・未検証のキュー")
     qs = q.add_subparsers(dest="queue_cmd", required=True)
