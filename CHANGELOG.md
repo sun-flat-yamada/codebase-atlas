@@ -8,6 +8,13 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- High-impact claims and investigation rules (#47, #48): claims may carry `impact` (universal, unique,
+  absence, boundary) and `scope`; claims that match fixed words are treated as high-impact even without it.
+  The first-stage check sends back a high-impact claim without a scope, items and human chapters show it,
+  the milestone gate fails on a high-impact fact without a scope and the finish gate on one whose unit the
+  verifier has not passed (G-INDEP, also with `ATLAS_VERIFY=optional`). Investigation rules live in
+  `docs/investigation/rules.md` as IV-N (IV-1 is this rule) and are numbered with `./next-id.sh IV`, which
+  fails closed when the ledger cannot be read; `init` writes `review/lessons.md` for LL-N lessons.
 - Review status ledger (#38, #25, #24, #26): `atlas_run.py review` keeps the human review states in
   `review/status.review.jsonl` (the only source of truth; items keep only `units:` and their state is
   composed when shown, in `review/states.json` and `review/states.md`, with disputed items withheld from AI

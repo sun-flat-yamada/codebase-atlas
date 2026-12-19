@@ -252,6 +252,8 @@ Playbook の中身も呼び方も変えない。走行の始めに、Playbook �
 |----|------|
 | 節目（`milestone`・`resume`） | ID の形・重複・参照の解決（`check-ids`）。台帳の全事実の根拠が、いまの走行の断面で同じ中身のまま実在するか（根拠の行のハッシュ。差分更新で作り直さなかった項目も、中身が同じなら通る）。構成で変わる根拠を持つ項目の `presence`。入口の行数。束に入れる成果物（`facts/`・`ai-knowledge/`・`human-knowledge/`）の秘密情報。この走行で終えた単位の項目がそろっているか |
 | 節目（続き） | 人間用の章が台帳からの投影と合い、AI 用と両向きで一致する（`G-AIK-COVER`。#42） |
+| 節目（続き） | 高影響の宣言（全称・唯一・不在・外部との境界）に検証範囲がある（`G-INDEP`。#47・[IV-1](../investigation/rules.md)） |
+| 完了（続き） | 高影響の宣言の単位が検証役に合格している（`ATLAS_VERIFY=optional` でも。#47） |
 | 節目（続き） | 確認の台帳（`review/status.review.jsonl`）が検証に合い、表示（`review/states.*`）と合う（#25・#38。[review-status-and-audit.md](review-status-and-audit.md) の「実装」） |
 | 完了（`finish`。explore・update・audit） | 節目の検査に加えて、計画の単位（`01-plan/units/*.json`）がすべて終わっている（生成と検証役の合格。`ATLAS_VERIFY=optional` なら生成まで）か保留としてキューにあること、判断待ちが 0 件 |
 | 完了（`finish`。すべての種類） | 前の走行より減った分母（構成・区画・単位）に ADR がある（#44） |
@@ -263,6 +265,12 @@ Playbook の中身も呼び方も変えない。走行の始めに、Playbook �
 **秘密情報（#27）**: 文脈を組み立てた後に gitleaks（解析用コンテナに版固定で入れる）で検査し、見つけた秘密は同じ行の中で
 `[REDACTED:<規則>]` に置き換えてから送る（行はずれない）。伏せた位置（本文の行と解析対象の `path:行`）は実行記録に残す。
 束に入れる前の検査は節目のゲートが行う。検査器が無いときは送らない（fail-closed）。
+
+## 調査用の規約と教訓（#48）
+
+調査ワークフローの規約は `docs/investigation/rules.md` に `IV-N` で置き、`./next-id.sh IV` で採番する（GP・SB とは別の系列）。
+解析対象に固有の教訓は調査リポジトリの `review/lessons.md`（`LL-N`。`init` が作る）に書く。仕様生成側にも効く知見は、
+IV に混ぜず `dev/backport-procedure.md` の手順で GP・SB の改訂として提案する。
 
 ## 既存の仕組みに頼っていた所（点検、2026-12-19）
 

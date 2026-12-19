@@ -72,6 +72,7 @@ KINDS = ("setup", "plan", "explore", "update", "audit")
 LOCK_FILE = "00-setup/configurations.lock.json"
 PLAN_FILE = atlas_plan.PLAN_MODEL  # 計画の正本（#41）。承認はこのファイルのハッシュに付く
 APPROVAL_FILE = "01-plan/plan-approval.json"
+LESSONS_FILE = "review/lessons.md"  # この解析対象に固有の教訓（LL-N。#48）
 DECISIONS_FILE = "00-setup/decisions.md"  # 分母を縮める判断の記録（ADR。#44）
 DENOMINATOR_FILE = "denominator.json"  # runs/<走行>/ に置く。完了のゲートが前の走行と比べる
 DENOMINATOR_KINDS = {"configurations": "config", "partitions": "partition", "units": "unit"}
@@ -397,6 +398,14 @@ ATLAS_ENTRY_MAX_LINES=150
 ATLAS_PLAYBOOK={playbook}
 """
 
+LESSONS_TEMPLATE = """# この解析対象の教訓（LL-N）
+
+走行で得た、この解析対象に固有の教訓を書く（#48）。`review/` は本線に直接積めるので、走行の外でも足せる。
+複数の解析対象に効く教訓は、codebase-atlas の docs/investigation/rules.md に調査用の規約（IV-N）として提案する。
+
+追記のしかた: 末尾に `## LL-N: <題>` を足し、「起きたこと」「原因」「次からすること」を書く。過去の教訓は書き換えない。
+"""
+
 DECISIONS_TEMPLATE = """# 調査の判断の記録（ADR）
 
 構成を外す・区画を外す・単位を外すなど、調査の分母を縮める判断はここに残す（#44）。
@@ -515,6 +524,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         (repo / d).mkdir(exist_ok=True)
         (repo / d / ".gitkeep").write_text("", encoding="utf-8")
     (repo / DECISIONS_FILE).write_text(DECISIONS_TEMPLATE, encoding="utf-8", newline="\n")
+    (repo / LESSONS_FILE).write_text(LESSONS_TEMPLATE, encoding="utf-8", newline="\n")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", f"atlas: init {name}")
     print(f"created {repo} (mainline atlas/{name})")
@@ -2093,6 +2103,14 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
                 and atlas_unit.sha256_text("\n".join(lines[ref["start"] - 1 : ref["end"]])) != ref["sha256"]
             ):
                 problems.append(f"根拠の中身が変わりました（作り直す）: {where}")
+    # 高影響の宣言（#47・IV-1）: 検証範囲の記録欄が空なら止める。完了までに独立検証（検証役の合格）が要る。
+    for f in facts:
+        if not f.get("impact"):
+            continue
+        if not str(f.get("scope", "")).strip():
+            problems.append(f"高影響の宣言に検証範囲がありません: {f['id']}（G-INDEP）")
+        elif layer == "finish" and unit_state(all_unit_records(repo, f.get("unit", ""))).get("verify") != "verified":
+            problems.append(f"高影響の宣言が独立検証の前（候補）のままです: {f['id']}（G-INDEP。verify で確かめる）")
     # 項目: 構成で変わる根拠を持つ項目に presence があるか（G-AIK-PRESENCE）。
     for item in sorted((repo / "ai-knowledge").rglob("*.md")):
         meta, _ = front_matter(item.read_text(encoding="utf-8"))
