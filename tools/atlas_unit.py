@@ -398,17 +398,28 @@ def builtin_scan(text: str) -> list[dict]:
 
 
 def redact(text: str, findings: list[dict]) -> tuple[str, list[dict]]:
-    """見つけた秘密を、同じ行の中で伏せ字にする（行がずれないように。複数行の秘密は行ごとに置き換える）。"""
+    """見つけた秘密を、見つかった行の中で伏せ字にする（行がずれないように。複数行の秘密は行ごとに置き換える）。
+
+    置き換えるのは検査器が示した行だけ（#27。短い断片が無関係の識別子と重なっても、ほかの行は壊さない）。
+    示した行に見当たらないときだけ、送らないことを優先して全体から置き換える。
+    """
+    lines = text.split("\n")
     redactions = []
     for f in sorted(findings, key=lambda x: (x["line"], x["rule"])):
         secret = str(f.get("secret") or "")
         if not secret:
             continue
-        for part in secret.split("\n"):
-            if part.strip():
-                text = text.replace(part, f"[REDACTED:{f['rule']}]")
+        tag = f"[REDACTED:{f['rule']}]"
+        for k, part in enumerate(secret.split("\n")):
+            if not part.strip():
+                continue
+            i = int(f["line"]) - 1 + k
+            if 0 <= i < len(lines) and part in lines[i]:
+                lines[i] = lines[i].replace(part, tag)
+            else:
+                lines = [x.replace(part, tag) for x in lines]
         redactions.append({"line": int(f["line"]), "rule": f["rule"], "lines": secret.count("\n") + 1})
-    return text, redactions
+    return "\n".join(lines), redactions
 
 
 # ---- 組み立て（#15） --------------------------------------------------------------------------------

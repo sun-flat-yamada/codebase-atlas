@@ -36,6 +36,26 @@ print(json.dumps(result))
 
 FAKE_KEY = "AKIA" + "QWERTYUIOPASDFGH"  # 偽の鍵（検出の型に合う形だけ）
 
+# gitleaks dir の偽物: AKIA で始まる語を探し、見つけたら JSON の報告を書いて 7 で終わる。
+FAKE_GITLEAKS = """
+import json, os, re, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_GITLEAKS_CALLS"], "a", encoding="utf-8") as log:
+    log.write(" ".join(args[:1]) + "\\n")
+assert args[0] == "dir"
+root = args[1]
+report = args[args.index("--report-path") + 1]
+found = []
+for d, _, files in os.walk(root):
+    for name in files:
+        path = os.path.join(d, name)
+        for n, line in enumerate(open(path, encoding="utf-8"), 1):
+            for m in re.finditer(r"AKIA[A-Z0-9]{16}", line):
+                found.append({"File": path, "StartLine": n, "RuleID": "aws-access-token", "Secret": m.group(0)})
+json.dump(found, open(report, "w", encoding="utf-8"))
+sys.exit(7 if found else 0)
+"""
+
 
 class GateCase(UnitPipelineCase):
     def setUp(self) -> None:
@@ -104,6 +124,47 @@ class SecretTest(GateCase):
         self.assertEqual(rc, 2)
         self.assertIn("検査器が見つかりません", err)
         self.assertEqual(self.calls(), [])
+
+    def test_redaction_stays_on_the_reported_line(self):
+        text = "a = 1\ntoken = 'ab12cd'\nname_ab12cd_x = 2"
+        redacted, _ = atlas_run.atlas_unit.redact(text, [{"rule": "r", "secret": "ab12cd", "line": 2}])
+        self.assertEqual(redacted, "a = 1\ntoken = '[REDACTED:r]'\nname_ab12cd_x = 2")
+        # 示された行に無いときは、送らないことを優先して全体から伏せる
+        redacted, _ = atlas_run.atlas_unit.redact(text, [{"rule": "r", "secret": "ab12cd", "line": 1}])
+        self.assertNotIn("ab12cd", redacted)
+        self.assertEqual(redacted.count("\n"), 2)
+
+    def test_every_committed_output_is_scanned_except_the_tool_copy(self):
+        for rel in ("runs/x/outputs/u.json", "queue/decisions.jsonl", "01-plan/prompts/p.md", "review/notes.md"):
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f'{{"k": "{FAKE_KEY}"}}\n', encoding="utf-8")
+        tool = self.repo / atlas_run.TOOL_DIR / "tests" / "fixture.txt"
+        tool.parent.mkdir(parents=True, exist_ok=True)
+        tool.write_text(FAKE_KEY + "\n", encoding="utf-8")
+        problems = [p for p in atlas_run.gate_problems(self.repo, atlas_run.load_config(self.repo), "milestone")]
+        found = sorted(p.split(":")[1].strip() for p in problems if p.startswith("秘密情報の疑い"))
+        self.assertEqual(
+            found, ["01-plan/prompts/p.md", "queue/decisions.jsonl", "review/notes.md", "runs/x/outputs/u.json"]
+        )
+
+    def test_gitleaks_scans_a_copy_of_the_files_in_one_call(self):
+        fake = self.tmp / "fake_gitleaks.py"
+        fake.write_text(FAKE_GITLEAKS, encoding="utf-8")
+        calls = self.tmp / "gitleaks-calls.txt"
+        os.environ["FAKE_GITLEAKS_CALLS"] = str(calls)
+        for rel in ("facts/a.jsonl", "queue/b.jsonl", "facts/clean.jsonl"):
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("ok\n" + (FAKE_KEY if "clean" not in rel else "") + "\n", encoding="utf-8")
+        cfg = {"ATLAS_SECRET_SCANNER": f"{sys.executable} {fake}"}
+        old = os.environ.pop("ATLAS_SECRET_SCANNER")
+        try:
+            found = atlas_run.scan_files(cfg, self.repo, ["facts/a.jsonl", "facts/clean.jsonl", "queue/b.jsonl"])
+        finally:
+            os.environ["ATLAS_SECRET_SCANNER"] = old
+        self.assertEqual([(rel, f["line"]) for rel, f in found], [("facts/a.jsonl", 2), ("queue/b.jsonl", 2)])
+        self.assertEqual(len(calls.read_text("utf-8").splitlines()), 1)  # ファイルごとに起動しない
 
     def test_secret_in_bundle_fails_the_gate(self):
         self.commit("ai-knowledge/items/net/leak.md", f"token: '{FAKE_KEY}'\n")
