@@ -419,6 +419,9 @@ GP/SB の根拠となった**実運用の失敗**を一元定義した台帳で�
 `init.sh` は解析対象の隣に `<source>-spec/` という**独立した新規 git リポジトリ**を作り、テンプレートを配置して
 初期コミットし、`spec/<spec-name>` ブランチに切り替えます。**解析対象ソースはコピーも変更もしません。**
 
+コードベース調査ワークフロー（AI 用と人間用の 2 系統のナレッジを自律で作る。設計は
+[investigation-workflow.md](designs/investigation-workflow.md)）の入口は、これとは別の `python3 tools/atlas_run.py init <解析対象> <名前>` です。
+
 - **`purpose`**（`maintenance` / `evaluation` / `rebuild`。省略時は対話・既定は `rebuild`）が
   **rebuild 層の要否・密度ゲートの強さ・そして「完了条件」を決めます**。結果は
   `00-ingestion/gate-config.env` に書き出され、`gates.sh` が毎回読みます（[6.7](#67-完成度は-2-軸網羅と密度)）。
