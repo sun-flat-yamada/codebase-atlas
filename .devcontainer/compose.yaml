@@ -13,12 +13,27 @@ services:
       ATLAS_WORK_DIR: /workspaces/work
       ATLAS_TARGET_DIR: /workspaces/work/target
     volumes:
-      # このリポジトリ（init.sh・テンプレート・ツール）
-      - ..:/workspaces/codebase-atlas
+      # このリポジトリ（init.sh・テンプレート・ツール）。解析のあいだは読み取り専用にする（#39）。
+      # フレームワーク自体をコンテナの中で直すときだけ、環境変数 ATLAS_REPO_MODE=rw を入れてから開く。
+      - ..:/workspaces/codebase-atlas:${ATLAS_REPO_MODE:-ro}
       # 作業フォルダ（書き込み可）。init.sh が作る仕様リポジトリ・ビルド・構成ビュー・索引をここに置く。
       # 環境変数 ATLAS_WORK に置き場のパスを入れる。未設定ならこのリポジトリの .atlas-work（git 管理外）。
       - ${ATLAS_WORK:-../.atlas-work}:/workspaces/work
       # 解析対象は読み取り専用で作業フォルダの中に入れる（SB-5: 解析対象を変更しない）。
       # init.sh は解析対象の隣に <名前>-spec を作るので、仕様リポジトリは /workspaces/work/target-spec になり、ホストに残る。
       # 環境変数 ATLAS_TARGET に解析対象のパスを入れてから開く。未設定なら空の .atlas-target が入る。
+      - ${ATLAS_TARGET:-../.atlas-target}:/workspaces/work/target:ro
+
+  # compile_commands.json を作るビルド（cmake の構成・make -n など）を走らせる別のコンテナ（#39）。
+  # 解析対象のビルドスクリプトが外へ通信したり認証情報を読んだりできないよう、ネットワークを切り、
+  # このリポジトリも環境変数も渡さない。使うときだけ起動する:
+  #   docker compose -f .devcontainer/compose.yaml run --rm atlas-build bash
+  atlas-build:
+    image: codebase-atlas-analysis:local
+    profiles: ["build"]
+    network_mode: none
+    init: true
+    working_dir: /workspaces/work
+    volumes:
+      - ${ATLAS_WORK:-../.atlas-work}:/workspaces/work
       - ${ATLAS_TARGET:-../.atlas-target}:/workspaces/work/target:ro
