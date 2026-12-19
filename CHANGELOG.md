@@ -236,6 +236,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   `AGENTS.md` next to a `CLAUDE.md` or `.claude/CLAUDE.md` that neither has the pointer nor imports `@AGENTS.md`,
   it reports that Claude Code will not see the pointer (Claude Code reads `AGENTS.md` by default only when there
   is no `CLAUDE.md`) and exits 1.
+- Secret handling (#27): redaction replaces a secret only on the line the scanner reported (and the whole text
+  only when it is not found there), so a short fragment no longer rewrites unrelated identifiers. The milestone
+  gate now scans every committed file in the investigation folder except the tool copy and work folders, adding
+  `runs/`, `queue/`, `01-plan/` and `review/`; with gitleaks it scans a copy of those files in one `gitleaks dir`
+  call instead of starting the scanner once per file.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.
