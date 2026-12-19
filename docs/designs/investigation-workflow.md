@@ -133,7 +133,7 @@ flowchart TB
 
 | 仕組み | 当てにしていた所 | 今の実装の前提 | 手直し |
 |--------|------------------|----------------|--------|
-| `tools/atlas_graph.py` | 広い索引・分母の検算 | 設定を `spec-extraction/00-ingestion/gate-config.env` から読み、出力を `01-code-graph/graphify/` に書く | 設定ファイルと出力先を引数で渡せるようにする（今の既定は変えない） |
+| `tools/atlas_graph.py` | 広い索引・分母の検算 | 既定では設定を `spec-extraction/00-ingestion/gate-config.env` から読み、出力を `01-code-graph/graphify/` に書く。ただし `build` は `--source`・`--out`・`--config` を、ほかのサブコマンドはグラフの場所を引数で受け取る | 手直しは要らない（2026-12-19 に確認。仕様リポジトリの置き場が無くても引数だけで `build` が通ることをテストで押さえた） |
 | 検証官の隔離（`hosts/` の harness・`verifier-guard.sh`） | 検証役（`GP-16`） | 読める範囲を仕様リポジトリの `gate-config.env` の `SOURCE_PATH` だけにする。構成ビューは読めない | 調査用の設定を読む入口を足すか、調査用の隔離を別に置く（#37 の改善案 3） |
 | Playbook の `gate-snippets.sh` | 言語ごとの分母の検査 | `gates.sh` から呼ばれる形 | 調査用のゲートから同じ関数を呼べるかを確かめ、呼び方を決める |
 | `apply-host.sh`・`hosts/` | AI ツールごとの配置 | skill と設定を仕様リポジトリに置く。対応は Claude Code と Kiro で、GitHub Copilot CLI は無い | 調査ランナーは `claude -p` で動かす前提にする。Copilot CLI の補助の動かし方は別に決める |
@@ -166,7 +166,7 @@ flowchart TB
 
 ### 点検の結論
 
-- 独立させても、道具（コンテナ・graphify）と言語の知識は共有できる。手直しは `atlas_graph.py` と検証官の隔離の 2 つが中心。
+- 独立させても、道具（コンテナ・graphify）と言語の知識は共有できる。`atlas_graph.py` はもともと場所を引数で受け取れたので、手直しの中心は検証官の隔離。
 - 進め方の土台（キュー・再開・計画・分母・検証役・ADR・ID）は、既存の実装を流用できず、調査ワークフロー用に作る必要がある。
   大半は既存の Issue（#16・#18・#25・#37・#39）の範囲に入る。入らない 8 つは 1 つずつ Issue にした（2026-12-19）:
   計画のテンプレート #41、`human-knowledge/` のテンプレート #42、項目 ID と参照の解決 #43、ADR の置き場 #44、
