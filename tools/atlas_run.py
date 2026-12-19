@@ -133,15 +133,20 @@ class InputError(Exception):
 # ---- git ---------------------------------------------------------------------
 
 
+# 解析対象のリポジトリで git を動かすときの守り（#65）。解析対象の設定やフック（husky の core.hooksPath など）に
+# 書かれたコマンドを、調査ランナーのコミットや差分のたびに走らせない。
+GIT = ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false"]
+
+
 def git(repo: Path, *args: str, check: bool = True) -> str:
-    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8")
+    proc = subprocess.run([*GIT, "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8")
     if check and proc.returncode != 0:
         raise InputError(f"git {' '.join(args)} が失敗しました: {proc.stderr.strip() or proc.stdout.strip()}")
     return proc.stdout.strip()
 
 
 def git_ok(repo: Path, *args: str) -> bool:
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True).returncode == 0
+    return subprocess.run([*GIT, "-C", str(repo), *args], capture_output=True).returncode == 0
 
 
 def current_branch(repo: Path) -> str:
@@ -154,6 +159,13 @@ def require_clean(repo: Path) -> None:
 
 
 SOURCE_PATHSPEC = (".", f":(exclude){ATLAS_DIR}")  # 解析対象のファイル（調査の置き場を除く）
+# 断面の写しには、解析対象の AI 用の設定（hook・MCP・設定）を入れない。生成役・検証役のための設定ではないので、
+# 入れると確認なしに走りうる（#65）。.claude/ や .mcp.json を持つ解析対象でも、これで止まらずに読める。
+EXPORT_PATHSPEC = (
+    *SOURCE_PATHSPEC,
+    ":(exclude,glob)**/.claude/**",
+    ":(exclude,glob)**/.mcp.json",
+)
 
 
 def source_snapshot(source: Path) -> str:
@@ -183,7 +195,7 @@ def source_export(repo: Path, commit: str) -> Path:
         shutil.rmtree(tmp)
     tmp.mkdir(parents=True)
     proc = subprocess.run(
-        ["git", "-C", str(repo.parent), "archive", "--format=tar", commit, "--", *SOURCE_PATHSPEC],
+        [*GIT, "-C", str(repo.parent), "archive", "--format=tar", commit, "--", *EXPORT_PATHSPEC],
         capture_output=True,
     )
     if proc.returncode != 0:
@@ -573,7 +585,7 @@ def install_tool(repo: Path, playbook: str) -> None:
         shutil.copyfile(src, dest / "tools" / src.name)
     if playbook:
         shutil.copytree(playbook_dir({"ATLAS_PLAYBOOK": playbook}), dest / "playbooks" / Path(playbook).name)
-    proc = subprocess.run(["git", "-C", str(FRAMEWORK_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
+    proc = subprocess.run([*GIT, "-C", str(FRAMEWORK_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
     commit = proc.stdout.strip() if proc.returncode == 0 else "unknown"
     (dest / "VERSION").write_text(f"codebase-atlas {VERSION} {commit}\n", encoding="utf-8", newline="\n")
     lines = [f"{sha256_file(f)}  {f.relative_to(dest).as_posix()}" for f in tool_files(dest)]
@@ -693,7 +705,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     if not src or not git_ok(repo, "rev-parse", "--verify", src):
         raise InputError(f"取り込む元のブランチがありません: {src or '（ATLAS_SOURCE_BRANCH が空）'}")
     proc = subprocess.run(
-        ["git", "-C", str(repo), "merge", "--no-ff", "-q", "-m", f"atlas: sync {src}", src],
+        [*GIT, "-C", str(repo), "merge", "--no-ff", "-q", "-m", f"atlas: sync {src}", src],
         capture_output=True,
         text=True,
     )
@@ -734,7 +746,7 @@ def merge_into_mainline(repo: Path, cfg: dict[str, str], branch: str, what: str)
     main = mainline(cfg)
     git(repo, "switch", "-q", main)
     proc = subprocess.run(
-        ["git", "-C", str(repo), "merge", "--no-ff", "-q", "-m", f"atlas: {what} {branch}", branch],
+        [*GIT, "-C", str(repo), "merge", "--no-ff", "-q", "-m", f"atlas: {what} {branch}", branch],
         capture_output=True,
         text=True,
     )
@@ -833,7 +845,11 @@ def cmd_shard_add(args: argparse.Namespace) -> int:
         if not SHARD_RE.match(shard):
             raise InputError(f"区画の名前は英小文字・数字・. _ - にしてください: {shard}")
         path = repo / SHARD_DIR / shard
-        git(repo, "worktree", "add", "-q", "-b", shard_branch(cfg, branch, shard), str(path), branch)
+        # 区画が書くのは codebase-atlas/ の中だけで、解析対象のコードは断面の写しから読む。作業ツリーに
+        # 解析対象の全体を写すと、800 万行級では区画の数だけ大きな複製になるので、codebase-atlas/ だけを出す（#65）。
+        git(repo, "worktree", "add", "-q", "--no-checkout", "-b", shard_branch(cfg, branch, shard), str(path), branch)
+        git(path, "sparse-checkout", "set", "--no-cone", f"/{ATLAS_DIR}/")
+        git(path, "checkout", "-q")
         print(f"shard {shard}: {path / ATLAS_DIR}（書いてよいのは shards/{shard}/ だけ）")
     return 0
 
@@ -1155,7 +1171,7 @@ def review_base_text(repo: Path, base: str) -> str | None:
     if not git_ok(repo, "rev-parse", "--verify", f"{base}^{{commit}}"):
         return None
     proc = subprocess.run(
-        ["git", "-C", str(repo), "show", f"{base}:./{atlas_review.STATUS_FILE}"], capture_output=True, text=True
+        [*GIT, "-C", str(repo), "show", f"{base}:./{atlas_review.STATUS_FILE}"], capture_output=True, text=True
     )
     return proc.stdout if proc.returncode == 0 else ""
 
@@ -2304,7 +2320,7 @@ def source_lines_at(source: Path, commit: str, rel: str, cache: dict) -> list[st
     key = (commit, rel)
     if key not in cache:
         proc = subprocess.run(
-            ["git", "-C", str(source), "show", f"{commit}:{rel}"],
+            [*GIT, "-C", str(source), "show", f"{commit}:{rel}"],
             capture_output=True,
             text=True,
             encoding="utf-8",

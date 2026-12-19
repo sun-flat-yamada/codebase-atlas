@@ -114,7 +114,8 @@ flowchart LR
 - **解析対象のコードは変えない**: 走行のブランチが `codebase-atlas/` の外を変えたら、ゲートが止める。本線に `codebase-atlas/` の外の変更が
   入ってよいのは `sync` のマージだけ（`check-mainline`）。
 - **読ませる範囲**: 生成役・検証役・数え方（Playbook）は、断面のコミットから `codebase-atlas/` を除いて書き出した写し
-  （git の共通ディレクトリの `atlas-work/source/<断面>/`。読み取り専用）を読む。作業ツリーそのものも、以前の走行の成果も渡さない。
+  （git の共通ディレクトリの `atlas-work/source/<断面>/`。読み取り専用）を読む。作業ツリーそのものも、以前の走行の成果も渡さない。解析対象の AI 用の設定（`.claude/`・`.mcp.json`）も写しに入れない。
+- **解析対象の git の設定を走らせない**: 調査ランナーは git を `core.hooksPath` を空のデバイスに、`core.fsmonitor=false` にして呼ぶ（解析対象のフックを調査のコミットで走らせない）。区画の作業ツリーは `codebase-atlas/` だけを出す（sparse checkout）。（#65）
 - **チームの既定のブランチへ**: 本線はチームの PR で既定のブランチへ入れる（承認はチーム）。入れれば、解析対象で働く AI と人が
   同じリポジトリの中で束を読める。
 - **codebase-atlas のリポジトリに残さない**: `.gitignore` の `/codebase-atlas/` と、調査の成果と同じ形のファイルが入っていないかを
