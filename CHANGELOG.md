@@ -150,6 +150,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Evidence hash (#24): comments are now told apart by file type. Python, shell, CMake, GN and similar files
+  drop `#` comments and keep `//` (floor division and other code, which was dropped before, so a change there
+  went unnoticed). C-family files keep preprocessor lines as code as before, and unknown formats such as JSON
+  drop nothing. Following a moved range compares only lines that match its first declaration line, so large
+  files no longer cost a full rescan per reference. Evidence hashes of files that are not C-family change once.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.

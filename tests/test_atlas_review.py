@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -161,6 +162,42 @@ class EvidenceTest(ReviewCase):
         self.assertEqual(atlas_review.locate(old, 1, new), ("moved", 3, 5))
         self.assertEqual(atlas_review.locate(old, 1, ["int f(void) {", "  return 2;", "}"])[0], "changed")
         self.assertEqual(atlas_review.token_hash(new, 1), atlas_review.token_hash(old, 1))
+
+
+class TokenStyleTest(unittest.TestCase):
+    """コメントの書き方を言語で分ける（#24）。"""
+
+    def h(self, lines: list[str], path: str) -> str:
+        return atlas_review.token_hash(lines, 2, path)
+
+    def test_preprocessor_lines_are_code_in_c(self):
+        self.assertNotEqual(self.h(["#define MAX_RETRY 3"], "a.c"), self.h(["#define MAX_RETRY 4"], "a.c"))
+        self.assertNotEqual(self.h(["#if defined(A)"], "a.h"), self.h(["#if defined(B)"], "a.h"))
+        self.assertEqual(self.h(["int x; // one"], "a.cc"), self.h(["int x; /* two */"], "a.cc"))
+
+    def test_double_slash_is_code_in_python(self):
+        self.assertEqual(atlas_review.comment_style("tools/x.py"), "hash")
+        self.assertNotEqual(self.h(["x = a // b"], "x.py"), self.h(["x = a // c"], "x.py"))
+        self.assertEqual(self.h(["x = 1  # one"], "x.py"), self.h(["x = 1  # two"], "x.py"))
+        self.assertNotEqual(self.h(["echo ${#a}"], "run.sh"), self.h(["echo ${#b}"], "run.sh"))
+        self.assertEqual(atlas_review.comment_style("src/CMakeLists.txt"), "hash")
+
+    def test_unknown_formats_drop_nothing(self):
+        self.assertEqual(atlas_review.comment_style("data/a.json"), "plain")
+        self.assertNotEqual(self.h(['{"u": "http://a"}'], "a.json"), self.h(['{"u": "http://b"}'], "a.json"))
+        self.assertNotEqual(self.h(["# a"], "notes.txt"), self.h(["# b"], "notes.txt"))
+
+    def test_license_header_in_hash_style(self):
+        old = ["#!/bin/sh", "# Copyright 2026 Example", "# SPDX-License-Identifier: MIT", "echo hi"]
+        self.assertEqual(atlas_review.token_hash(old, 1, "a.sh"), atlas_review.token_hash(["echo hi"], 1, "a.sh"))
+
+    def test_moved_block_in_a_large_file_is_found_quickly(self):
+        old = ["int target(void) {", "  return 42;", "}"]
+        filler = [f"int f{i}(void) {{ return {i}; }}" for i in range(20000)]
+        new = filler[:15000] + old + filler[15000:]
+        began = time.monotonic()
+        self.assertEqual(atlas_review.locate(old, 10, new, "big.c"), ("moved", 15001, 15003))
+        self.assertLess(time.monotonic() - began, 5.0)  # 宣言の行が同じ所だけを比べる
 
 
 class AuditRuleTest(ReviewCase):
