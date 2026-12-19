@@ -1478,6 +1478,53 @@ def unit_records(repo: Path, branch: str) -> list[dict]:
     return records
 
 
+# 1 回の呼び出しの利用量（#18）。claude -p の結果の usage と所要時間を、いつも同じ鍵で記録する。
+METRIC_TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+METRIC_COUNTS = ("duration_ms", "duration_api_ms", "num_turns")
+
+
+def usage_metrics(result: dict | None) -> dict:
+    """結果から利用量を決まった形で取り出す。返ってこなかった値は、トークンは 0、時間と回数は None にする。"""
+    r = result or {}
+    usage = r.get("usage") if isinstance(r.get("usage"), dict) else {}
+    m: dict = {k: int(usage.get(k) or 0) for k in METRIC_TOKENS}
+    for k in METRIC_COUNTS:
+        v = r.get(k)
+        m[k] = int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    m["usage_reported"] = bool(usage)
+    return m
+
+
+def record_metrics(record: dict) -> dict:
+    """記録の利用量。metrics の無い古い記録は、残っている usage と所要時間から作る。"""
+    if isinstance(record.get("metrics"), dict):
+        return record["metrics"]
+    return usage_metrics(
+        {"usage": record.get("usage"), "duration_ms": record.get("duration_ms"), "num_turns": record.get("num_turns")}
+    )
+
+
+def cache_hit_ratio(m: dict) -> float | None:
+    """入力のうちキャッシュから読んだ割合（入力・キャッシュ書き込み・キャッシュ読み込みの合計に対して）。"""
+    total = m["input_tokens"] + m["cache_creation_input_tokens"] + m["cache_read_input_tokens"]
+    return round(m["cache_read_input_tokens"] / total, 4) if total else None
+
+
+def summarize_metrics(records: list[dict]) -> dict:
+    s: dict = {
+        "calls": len(records),
+        "usage_missing": 0,
+        **{k: 0 for k in (*METRIC_TOKENS, "duration_ms", "duration_api_ms")},
+    }
+    for r in records:
+        m = record_metrics(r)
+        s["usage_missing"] += 0 if m.get("usage_reported") else 1
+        for k in (*METRIC_TOKENS, "duration_ms", "duration_api_ms"):
+            s[k] += int(m.get(k) or 0)
+    s["cache_hit_ratio"] = cache_hit_ratio(s)
+    return s
+
+
 def unit_status(records: list[dict]) -> dict[str, str]:
     """単位ごとの最後の状態（追記だけの記録を畳む）。"""
     status: dict[str, str] = {}
@@ -1693,6 +1740,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
         "model": model,
         "cost_usd": (result or {}).get("total_cost_usd"),  # 手元の見積もり（請求額と違いうる）
         "usage": (result or {}).get("usage"),
+        "metrics": usage_metrics(result),
         "num_turns": (result or {}).get("num_turns"),
         "duration_ms": (result or {}).get("duration_ms"),
         "session_id": (result or {}).get("session_id", ""),
@@ -1978,6 +2026,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "model": model,
         "cost_usd": (result or {}).get("total_cost_usd"),
         "usage": (result or {}).get("usage"),
+        "metrics": usage_metrics(result),
+        "num_turns": (result or {}).get("num_turns"),
+        "duration_ms": (result or {}).get("duration_ms"),
         "session_id": (result or {}).get("session_id", ""),
         "input_fingerprint": st.get("fp", ""),
         "redactions": red,
@@ -2498,12 +2549,28 @@ def cmd_units_report(args: argparse.Namespace) -> int:
         for k, v in (r.get("usage") or {}).items():
             if isinstance(v, int):
                 tokens[k] = tokens.get(k, 0) + v
+    by_phase = {
+        phase: summarize_metrics([r for r in records if r.get("phase", "generate") == phase])
+        for phase in ("generate", "verify")
+    }
+    every = summarize_metrics(records)
+    # 生成を終えた単位あたりの平均（生成と検証の両方を含む）。次の規模の走行の見積もりに使う（#18・#34）。
+    generated = sorted(
+        {r["unit"] for r in records if r.get("phase", "generate") == "generate" and r["status"] == "done"}
+    )
+    per_unit = (
+        {k: round(every[k] / len(generated), 1) for k in (*METRIC_TOKENS, "duration_ms", "duration_api_ms")}
+        if generated
+        else {}
+    )
     report = {
         "branch": branch,
         "units": counts,
         "calls": len(records),
         "cost_usd_estimate": round(cost, 6),
         "tokens": dict(sorted(tokens.items())),
+        "metrics": {**by_phase, "all": every},
+        "per_generated_unit": {"units": len(generated), **per_unit},
     }
     print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
     return 0
