@@ -240,12 +240,29 @@ class FingerprintTest(UnitPipelineCase):
         self.assertEqual(self.ask(net)[0], 0)
         self.assertIn("ネットワーク層 — 相手との接続を扱う。", self.calls()[-1]["stdin"])
         self.assertIn("skip", self.ask(net)[1])
-        # 下位の単位の出力（意味のある中身）が変わると、上位も作り直す
+        # 下位の単位の主張の言い回しが変わっただけでは、上位を作り直さない（#14）
         os.environ["FAKE_OUTPUT"] = json.dumps(output(text="接続と切断を扱う"))
+        self.assertEqual(self.ask(core, "--redo")[0], 0)
+        self.assertIn("skip", self.ask(net)[1])
+        # 上位が読む要約や、高影響の宣言が変わると、上位も作り直す
+        changed = output(text="接続と切断を扱う")
+        changed["summary"] = "相手との接続と切断を扱う。"
+        os.environ["FAKE_OUTPUT"] = json.dumps(changed)
         self.assertEqual(self.ask(core, "--redo")[0], 0)
         rc, out, _ = self.ask(net)
         self.assertEqual(rc, 0)
         self.assertNotIn("skip", out)
+
+    def test_dependency_view_keeps_what_the_parent_relies_on(self):
+        base = output()
+        reworded = output(text="別の言い方")
+        self.assertEqual(atlas_unit.dependency_view(base), atlas_unit.dependency_view(reworded))
+        high = output()
+        high["claims"][0].update(impact="unique", scope="src/ を grep した")
+        self.assertNotEqual(atlas_unit.dependency_view(base), atlas_unit.dependency_view(high))
+        moved = json.loads(json.dumps(high))
+        moved["claims"][0]["source_refs"][0]["start"] = 4
+        self.assertNotEqual(atlas_unit.dependency_view(high), atlas_unit.dependency_view(moved))
 
     def test_regenerated_unit_replaces_its_old_facts(self):
         spec = self.spec()
