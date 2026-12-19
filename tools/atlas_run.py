@@ -1029,7 +1029,41 @@ def rendered_human(repo: Path) -> dict[str, str]:
         except atlas_plan.PlanError:
             model = None
     _, part_edges = read_graph_summary(repo)
-    return atlas_human.render(read_ledger(repo), read_items(repo), model, lock_configs(repo), part_edges, make_id)
+    facts = with_verify_state(repo, read_ledger(repo))
+    return atlas_human.render(facts, read_items(repo), model, lock_configs(repo), part_edges, make_id)
+
+
+def with_verify_state(repo: Path, facts: list[dict]) -> list[dict]:
+    """高影響の宣言に、単位が独立検証に通ったかを添える（人間用に「未検証」と見せる。#16・#47）。"""
+    states: dict[str, bool] = {}
+    out = []
+    for f in facts:
+        if f.get("impact"):
+            unit = f.get("unit", "")
+            if unit not in states:
+                states[unit] = unit_state(all_unit_records(repo, unit)).get("verify") == "verified"
+            f = {**f, "verified": states[unit]}
+        out.append(f)
+    return out
+
+
+GP16_TRUE = "\n  gp16: true\n"
+GP16_FALSE = "\n  gp16: false\n"
+
+
+def item_version(path: Path) -> str:
+    """項目の版（本文のハッシュ）。検証役を通った印（gp16）だけの書き換えでは変えない（人の確認を外さない。#16）。"""
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    head, sep, rest = text.partition("\n---\n")
+    return "sha256:" + hashlib.sha256((head.replace(GP16_TRUE, GP16_FALSE) + sep + rest).encode("utf-8")).hexdigest()
+
+
+def mark_verified(item: Path) -> None:
+    """検証役に通った項目の front-matter の verified.gp16 を true にする（#16）。"""
+    text = item.read_text(encoding="utf-8")
+    head, sep, rest = text.partition("\n---\n")
+    if GP16_FALSE in head:
+        item.write_text(head.replace(GP16_FALSE, GP16_TRUE, 1) + sep + rest, encoding="utf-8", newline="\n")
 
 
 def human_on_disk(repo: Path) -> dict[str, str]:
@@ -1085,7 +1119,7 @@ def unit_facts(repo: Path, unit: str, facts: list[dict], items: list[dict]) -> t
     """単位に属する項目の事実（根拠のハッシュの入力）と、項目の版（本文のハッシュ）。"""
     mine = [i for i in items if unit in i["units"]]
     wanted = {x for i in mine for x in i["derived_from"]}
-    versions = {i["id"]: "sha256:" + sha256_file(repo / i["path"]) for i in mine}
+    versions = {i["id"]: item_version(repo / i["path"]) for i in mine}
     return [f for f in facts if f["id"] in wanted], versions
 
 
@@ -1995,6 +2029,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
             print(f"HELD 単位 {unit} を保留にしました: {error}", file=sys.stderr)
             return EXIT_INVALID
     path = append_unit(repo, branch, record)
+    if status == "verified":
+        mark_verified(item)
+        rebuild_human(repo)  # 人間用の「未検証」の印を外す（投影は台帳と単位の記録から決まる）
     if status in ("verified", "rejected"):
         print(json.dumps({"unit": unit, "verdict": status, "problems": error}, ensure_ascii=False))
         return 0 if status == "verified" else EXIT_INVALID

@@ -454,9 +454,13 @@ def build_facts(output: dict, spec: dict, source_root: Path, source_commit: str,
 
 
 def impact_note(fact: dict) -> str:
+    """高影響の宣言の注記。verified が添えてあれば（人間用の投影）、独立検証に通ったかも見せる（#16）。"""
     if not fact.get("impact"):
         return ""
-    return f"〔高影響: {IMPACT_LABEL.get(fact['impact'], fact['impact'])}・検証範囲: {fact.get('scope', '')}〕"
+    state = ""
+    if "verified" in fact:
+        state = "・独立検証済み" if fact["verified"] else "・未検証（独立検証の前）"
+    return f"〔高影響: {IMPACT_LABEL.get(fact['impact'], fact['impact'])}・検証範囲: {fact.get('scope', '')}{state}〕"
 
 
 def yaml_list(values: list[str]) -> str:

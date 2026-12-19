@@ -144,6 +144,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Verification state is visible (#16): when the verifier passes a unit, `verify` sets `verified.gp16: true` in
+  the AI item's front matter (it stayed `false` before) and rebuilds the human-facing chapters, where high-impact
+  claims now say whether they are still unverified or independently verified. The item version used by the review
+  ledger ignores the `gp16` flag, so the flip does not undo a human confirmation.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.
