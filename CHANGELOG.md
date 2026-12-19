@@ -244,6 +244,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 - `resume` lists the right units (#51): units that already passed the verifier are no longer listed as pending,
   planned units that were never started are listed, and each line says whether the unit needs `generate` or
   `verify` next (the same rule as `units pending`).
+- Queue fixes (#50): `queue list` escapes `|` and line breaks in table cells, so a subject like
+  `int | null` no longer breaks the table. `queue add` for an item that was already resolved appends a
+  `reopen` event and prints `reopened <id>` instead of `exists <id>`; resolve and reopen events are applied in
+  time order. On a run branch, `queue add` and `queue resolve` commit the queue file at once, so discarding a
+  half-written unit no longer drops queue entries.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.
