@@ -113,6 +113,20 @@ class RunnerCase(unittest.TestCase):
 
 
 class InitTest(RunnerCase):
+    def test_target_hooks_do_not_run(self):
+        # 解析対象のフック（husky などの core.hooksPath）は、調査ランナーのコミットで走らせない（#65）
+        hook = self.source / "hooks" / "pre-commit"
+        hook.parent.mkdir()
+        marker = self.tmp / "hook-ran"
+        hook.write_text(f"#!/bin/sh\ntouch '{marker}'\n", encoding="utf-8")
+        hook.chmod(0o755)
+        sh(self.source, "git", "add", "-A")
+        sh(self.source, "git", "-c", "core.hooksPath=/nonexistent", "commit", "-q", "-m", "hooks")
+        sh(self.source, "git", "config", "core.hooksPath", "hooks")
+        self.sha7 = sh(self.source, "git", "rev-parse", "--short=7", "HEAD")
+        self.init()
+        self.assertFalse(marker.exists())
+
     def test_init_creates_repository_and_setup_branch(self):
         self.init()
         self.assertEqual(self.branch(), f"run/legacy/setup-20261219-{self.sha7}")
@@ -333,6 +347,10 @@ class ShardTest(RunnerCase):
 
     def test_merge_assembles_deterministically(self):
         self.add("b-core", "a-net")
+        root = self.repo / atlas_run.SHARD_DIR / "a-net"
+        self.assertTrue((root / atlas_run.ATLAS_DIR).is_dir())
+        self.assertFalse((root / "src").exists())  # 区画の作業ツリーには解析対象のコードを出さない（#65）
+        self.assertTrue((self.source / "src" / "main.c").is_file())  # 元の作業ツリーはそのまま
         self.commit("shards/b-core/facts/f.jsonl", '{"id":"F-2","v":1}\n', self.wt("b-core"))
         self.commit("shards/b-core/ai-knowledge/core.md", "core\n", self.wt("b-core"))
         self.commit("shards/a-net/facts/f.jsonl", '{"id":"F-1","v":1}\n', self.wt("a-net"))
@@ -448,24 +466,26 @@ class AskTest(AskCase):
         self.assertIn("--bare", got["argv"])
         self.assertTrue(got["key"])
 
-    def with_committed(self, rel: str, text: str) -> None:
-        """解析対象のコミットに設定ファイルがある状態で、走行をやり直す（断面の写しに入る）。"""
+    def test_target_agent_config_is_left_out_of_the_snapshot(self):
+        # 解析対象の .claude/・.mcp.json は断面の写しに入れない。止まらずに読め、確認なしに走ることもない（#65）
         self.assertEqual(self.r("abandon", "--reason", "test")[0], 0)
-        self.team_commit(rel, text)
+        self.team_commit(".claude/settings.json", "{}")
+        self.team_commit("sub/.mcp.json", "{}")
         with mock.patch.dict(os.environ, {"ATLAS_TODAY": "20261220"}):
             self.assertEqual(self.r("start", "setup")[0], 0)
+        rc, got, err = self.ask()
+        self.assertEqual(rc, 0, err)
+        export = Path(got["argv"][got["argv"].index("--add-dir") + 1])
+        self.assertTrue((export / "src" / "main.c").is_file())
+        self.assertFalse((export / ".claude").exists())
+        self.assertFalse((export / "sub" / ".mcp.json").exists())
 
-    def test_refuses_target_with_claude_settings(self):
-        self.with_committed(".claude/settings.json", "{}")
-        rc, _, err = self.ask()
+    def test_refuses_an_extra_folder_with_agent_config(self):
+        extra = self.tmp / "extra"
+        (extra / ".claude").mkdir(parents=True)
+        rc, _, err = self.ask("--add-dir", str(extra))
         self.assertEqual(rc, 2)
         self.assertIn(".claude", err)
-
-    def test_refuses_target_with_mcp_config(self):
-        self.with_committed(".mcp.json", "{}")
-        rc, _, err = self.ask()
-        self.assertEqual(rc, 2)
-        self.assertIn(".mcp.json", err)
 
     def test_generator_reads_a_snapshot_without_the_atlas_folder(self):
         rc, got, err = self.ask()

@@ -166,6 +166,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   checks every mainline commit that changes `review/status.review.jsonl` against the previous mainline commit,
   so a statement rewritten or removed by a direct commit on the mainline is caught. Before, the review check on
   the mainline compared the ledger with `HEAD`, which already contained the rewrite.
+- Target repository safety and size (#65): the runner calls git with `core.hooksPath` set to the null device and
+  `core.fsmonitor=false`, so hooks or monitors configured in the target (for example husky) do not run on the
+  runner's commits and diffs. The source snapshot export leaves out `.claude/` and `.mcp.json` at any depth, so a
+  target that commits them is read instead of refused. Shard worktrees check out only `codebase-atlas/`
+  (sparse checkout), so each shard no longer copies the whole target.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.
