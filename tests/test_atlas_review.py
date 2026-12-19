@@ -29,7 +29,7 @@ class ReviewCase(UnitPipelineCase):
         rc, _, err = self.ask(self.spec())
         self.assertEqual(rc, 0, err)
         sh(self.repo, "git", "add", "-A")
-        sh(self.repo, "git", "commit", "-q", "-m", "unit")
+        sh(self.repo, "git", "commit", "-q", "--allow-empty", "-m", "unit")
 
     def rv(self, *argv: str) -> tuple[int, str, str]:
         return run("review", argv[0], "--repo", str(self.repo), *argv[1:])

@@ -1392,20 +1392,38 @@ def unsafe_reason(directory: Path) -> str:
     return ""
 
 
-def claude_argv(cfg: dict[str, str], add_dirs: list[Path], model: str) -> list[str]:
+def claude_argv(cfg: dict[str, str], add_dirs: list[Path], model: str, tools: str | None = None) -> list[str]:
+    """claude -p の引数。tools="" なら道具を 1 つも持たせない（組み立てた文脈だけで答える生成役。#15・#27）。"""
     exe = shlex.split(os.environ.get("ATLAS_CLAUDE_CMD", "claude"))
     # stream-json は API の再試行イベント（system/api_retry。error の種類と利用枠の戻る時刻）を受け取るため。
     argv = [*exe, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk"]
+    # 人や機械ごとに変わる前置きの部分を最初のメッセージへ移し、プロンプトキャッシュを効かせる（#17）。
+    argv.append("--exclude-dynamic-system-prompt-sections")
     if cfg.get("ATLAS_AUTH", "subscription") == "api":
         argv.append("--bare")  # 商用 API のときだけ。購読プランは --bare では認証できない（#15）
     model = model or cfg.get("ATLAS_MODEL", "")
     if model:
         argv += ["--model", model]
+    if tools is not None:
+        return [*argv, "--tools", tools]  # 道具が無いので、読ませる場所（--add-dir）も渡さない
     for d in add_dirs:
         argv += ["--add-dir", str(d)]
     # 公式文書の書き方（"Read,Grep,Glob"）で 1 つの引数にまとめる。
     argv += ["--allowedTools", ",".join(cfg.get("ATLAS_ALLOWED_TOOLS", DEFAULT_ALLOWED_TOOLS).split())]
     return argv
+
+
+def session_dir(repo: Path) -> Path:
+    """claude -p を呼ぶ作業ディレクトリ。毎回同じ空のディレクトリ（git の共通ディレクトリの中）。
+
+    作業ディレクトリのパスは前置きに入るので、毎回変わる一時ディレクトリではプロンプトキャッシュが効かない（#17）。
+    空でなければ作り直す（CLAUDE.md や .claude/ が置かれていても読ませない）。
+    """
+    d = state_path(repo).parent / "atlas-work" / "cwd"
+    if d.is_dir() and any(d.iterdir()):
+        shutil.rmtree(d)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def claude_env(cfg: dict[str, str]) -> dict[str, str]:
@@ -1414,6 +1432,15 @@ def claude_env(cfg: dict[str, str]) -> dict[str, str]:
         env.pop("ANTHROPIC_API_KEY", None)  # プランで動かすときに、API キーへ黙って切り替わらないように
     # 待てば戻る混雑・利用枠は Claude Code 自身に待たせ、上限を越える待ちは一時停止にする（#19・#51）。
     env.setdefault("CLAUDE_CODE_RETRY_WATCHDOG", "1")
+    # 前置きを呼ぶ場所や時で変えない（キャッシュと再現性。#17）。
+    # CLAUDE.md・自動メモリ・git の状態・同梱スキルを読ませない。
+    for key in (
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+        "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+        "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS",
+    ):
+        env.setdefault(key, "1")
     env.setdefault("CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS", cfg.get("ATLAS_USAGE_LIMIT_WAIT_MS", "900000"))
     env.setdefault("CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS", cfg.get("ATLAS_CAPACITY_WAIT_MS", "1800000"))
     return env
@@ -1539,6 +1566,16 @@ def append_unit(repo: Path, branch: str, record: dict) -> Path:
     with path.open("a", encoding="utf-8", newline="\n") as f:
         f.write(dumps_line(record) + "\n")
     return path
+
+
+def commit_unit(repo: Path, branch: str, message: str) -> None:
+    """単位の成果と記録をコミットする（調査の置き場 codebase-atlas/ の中だけ）。変わっていなければ何もしない。"""
+    base = own_dir(repo)
+    rel = "." if base == repo else str(base.relative_to(repo))
+    if not git(repo, "status", "--porcelain", "--", rel):
+        return
+    git(repo, "add", "-A", "--", rel)
+    git(repo, "commit", "-q", "-m", message, "--", rel)
 
 
 def discard_partial(repo: Path) -> None:
@@ -1682,7 +1719,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
     source = source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
     view_root = Path(native_path(spec["view_root"])).resolve() if spec and spec.get("view_root") else source
     add_dirs = list(dict.fromkeys([source, view_root, repo, *(Path(d).resolve() for d in args.add_dir)]))
-    for d in add_dirs:
+    for d in [] if spec else add_dirs:  # 単位の定義で動かすときは、どこも読ませない
         reason = unsafe_reason(d)
         if reason:
             raise InputError(f"{reason}。確認なしに走りうるので、ここを読ませて呼びません")
@@ -1710,16 +1747,18 @@ def cmd_ask(args: argparse.Namespace) -> int:
     else:
         prompt, red = atlas_unit.redact(prompt, scan_text(cfg, prompt))  # 秘密は伏せてから送る（#27）
         ctx = {"meta": {"redactions": red}} if red else {}
-    with tempfile.TemporaryDirectory(prefix="atlas-session-") as workdir:
-        proc = subprocess.run(
-            [*claude_argv(cfg, add_dirs, model), *extra],
-            cwd=workdir,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=claude_env(cfg),
-        )
+    # 単位の定義で動かす生成役は、組み立てて秘密を伏せた文脈だけで答える。
+    # 道具も読ませる場所も渡さない（#15・#27・#37）。
+    argv = claude_argv(cfg, [], model, tools="") if spec else claude_argv(cfg, add_dirs, model)
+    proc = subprocess.run(
+        [*argv, *extra],
+        cwd=session_dir(repo),
+        input=prompt,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=claude_env(cfg),
+    )
     result, retries = parse_stream(proc.stdout)
     status, error, resets_at = classify(result, retries, proc.returncode)
     output = (result or {}).get("structured_output")
@@ -1761,14 +1800,28 @@ def cmd_ask(args: argparse.Namespace) -> int:
             record["item_id"] = write_unit_outputs(repo, branch, spec, output, view_root, model)
             record["output_sha256"] = atlas_unit.sha256_text(atlas_unit.canonical(output))
         if unit:
-            append_unit(repo, branch, record)  # 単位の成果と一緒にコミットする
+            path = append_unit(repo, branch, record)  # 単位の成果と一緒にコミットする
+        if spec:
+            # スクリプトが書いた成果はそろっているので、すぐコミットする。次の単位が止まって書きかけを捨てても、
+            # 終わった単位は消えない（#16・#19・#50・#51）。
+            commit_unit(repo, branch, f"atlas: unit {unit} done")
         print(json.dumps(result, ensure_ascii=False))
         return 0
     # 止まった・合わなかった: 書きかけを捨て、その記録だけをコミットする。
+    # 単位の定義（--unit-file）で動かすときは、終わった単位はもうコミットしてあるので、捨てるのはこの単位の分だけ。
+    # 呼ぶ側が成果を書く形（--prompt-file）では、呼ぶ側が単位ごとにコミットする。
     discard_partial(repo)
     path = append_unit(repo, branch, record)
-    git(repo, "add", str(path.relative_to(repo)))
-    git(repo, "commit", "-q", "-m", f"atlas: {status} at unit {unit or '-'} ({error[:60]})")
+    git(repo, "add", "--", str(path.relative_to(repo)))
+    git(
+        repo,
+        "commit",
+        "-q",
+        "-m",
+        f"atlas: {status} at unit {unit or '-'} ({error[:60]})",
+        "--",
+        str(path.relative_to(repo)),
+    )
     if record["status"] == "held":
         hold_unit(repo, branch, unit, record["error"])
         print(f"HELD 単位 {unit} を保留にしました（キューに積みました）: {record['error']}", file=sys.stderr)
@@ -1993,16 +2046,15 @@ def cmd_verify(args: argparse.Namespace) -> int:
     prompt = f"{instructions}\n\n# 確かめる項目\n\n{text}"
     prompt, red = atlas_unit.redact(prompt, scan_text(cfg, prompt))
     model = args.model or cfg.get("ATLAS_VERIFIER_MODEL", "") or cfg.get("ATLAS_MODEL", "")
-    with tempfile.TemporaryDirectory(prefix="atlas-verify-") as workdir:
-        proc = subprocess.run(
-            [*claude_argv(cfg, add_dirs, model), "--json-schema", atlas_unit.canonical(atlas_unit.VERDICT_SCHEMA)],
-            cwd=workdir,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=claude_env(cfg),
-        )
+    proc = subprocess.run(
+        [*claude_argv(cfg, add_dirs, model), "--json-schema", atlas_unit.canonical(atlas_unit.VERDICT_SCHEMA)],
+        cwd=session_dir(repo),
+        input=prompt,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=claude_env(cfg),
+    )
     result, retries = parse_stream(proc.stdout)
     status, error, resets_at = classify(result, retries, proc.returncode)
     verdict = (result or {}).get("structured_output")
