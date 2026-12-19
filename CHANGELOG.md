@@ -8,6 +8,18 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Review status ledger (#38, #25, #24, #26): `atlas_run.py review` keeps the human review states in
+  `review/status.review.jsonl` (the only source of truth; items keep only `units:` and their state is
+  composed when shown, in `review/states.json` and `review/states.md`, with disputed items withheld from AI
+  use). `review record` appends a human statement with the evidence hash and item versions measured by the
+  script; `review check` (also run by the investigation gate) validates the shape, the content-derived
+  `statement_id`, that every statement of the base commit is still there (an unreadable base fails), the
+  allowed transitions and that bots and generators only write unreviewed or stale. The evidence hash compares
+  the cited range as tokens without the licence header, comments and whitespace, follows lines that moved,
+  falls back to the declaration line and reports evidence that is gone; presence is part of it. `review audit`
+  marks regenerated units unreviewed (pointing to the previous review), changed evidence stale, expires only
+  interface and operation units, and cascades disputes to units built on them. `review map` maps a diff's
+  lines to the units to review, one hop of referrers with `--graph`, and lists new files separately.
 - Human knowledge, ADR and Playbook for the investigation workflow (#42, #44, #45): `human-knowledge/` is
   projected from the fact ledger by `tools/atlas_human.py` (entry, overview, one chapter per partition,
   domain, behaviour, boundaries, configuration differences) every time items are written or shards are merged,

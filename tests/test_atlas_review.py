@@ -1,0 +1,236 @@
+"""人の確認状態の台帳と検証器（#25）・根拠のハッシュ（#24）・監査の規則（#38）・変更からの対応付け（#26）の単体テスト。
+
+合成の題材で、行がずれただけ・コメントだけの変更では確認が無効にならず、中身が変わったときだけ要再確認に戻ること、
+台帳の書き換え・削除・ありえない遷移・生成器の越権を検証器が見つけること、変更の行から単位が決定的に出ることを確かめる。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+
+import atlas_review  # noqa: E402
+import atlas_run  # noqa: E402
+from test_atlas_run import run, sh  # noqa: E402
+from test_atlas_unit import NET_C, UnitPipelineCase  # noqa: E402
+
+UNIT = "UNIT-net-review"
+
+
+class ReviewCase(UnitPipelineCase):
+    def setUp(self) -> None:
+        super().setUp()
+        rc, _, err = self.ask(self.spec())
+        self.assertEqual(rc, 0, err)
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "unit")
+
+    def rv(self, *argv: str) -> tuple[int, str, str]:
+        return run("review", argv[0], "--repo", str(self.repo), *argv[1:])
+
+    def record(self, status: str = "confirmed", *extra: str) -> None:
+        rc, _, err = self.rv("record", "--unit", UNIT, "--status", status, "--reviewer", "github:reviewer", *extra)
+        self.assertEqual(rc, 0, err)
+
+    def source_commit(self, text: str) -> str:
+        (self.source / "src" / "net.c").write_text(text, encoding="utf-8")
+        sh(self.source, "git", "add", "-A")
+        sh(self.source, "git", "commit", "-q", "-m", "change")
+        return sh(self.source, "git", "rev-parse", "HEAD")
+
+    def audit(self, commit: str, *extra: str) -> str:
+        rc, out, err = self.rv("audit", "--commit", commit, "--today", "2026-12-19", *extra)
+        self.assertEqual(rc, 0, err)
+        return out
+
+    def states(self) -> dict:
+        return json.loads((self.repo / atlas_run.REVIEW_STATES_JSON).read_text("utf-8"))
+
+    def ledger(self) -> list[dict]:
+        return atlas_run.review_statements(self.repo)
+
+
+class LedgerTest(ReviewCase):
+    def test_record_composes_item_state_and_passes_the_gate(self):
+        self.record()
+        item = atlas_run.make_id("aik", "net", "module:mod/net")
+        self.assertEqual(self.states()["units"], {UNIT: "confirmed"})
+        self.assertEqual(self.states()["items"], {item: "confirmed"})
+        md = (self.repo / "ai-knowledge" / "items" / "net" / f"{item}.md").read_text("utf-8")
+        self.assertNotIn("human:", md)  # 状態は項目に書かない（正本は台帳だけ）
+        self.assertEqual(self.rv("check")[0], 0)
+        self.assertEqual(atlas_run.gate_problems(self.repo, atlas_run.load_config(self.repo), "milestone"), [])
+
+    def test_disputed_item_is_withheld(self):
+        self.record("disputed", "--notes", "締め日が違う", "--action", "regenerate")
+        self.assertEqual(self.states()["withheld"], [atlas_run.make_id("aik", "net", "module:mod/net")])
+
+    def test_rewritten_or_removed_statement_fails(self):
+        self.record()
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "reviewed")
+        path = self.repo / atlas_review.STATUS_FILE
+        line = json.loads(path.read_text("utf-8"))
+        line["notes"] = "あとから書き足した"
+        path.write_text(json.dumps(line, ensure_ascii=False) + "\n", encoding="utf-8")
+        rc, out, _ = self.rv("check", "--base", "HEAD")
+        self.assertEqual(rc, 1)
+        self.assertIn("statement_id が中身のハッシュと合いません", out)
+        self.assertIn("基準のコミットにあった記録が消えたか書き換わりました", out)
+        path.write_text("", encoding="utf-8")
+        rc, out, _ = self.rv("check", "--base", "HEAD")
+        self.assertIn("消えたか書き換わりました", out)
+
+    def test_unreadable_base_fails_closed(self):
+        self.record()
+        rc, out, _ = self.rv("check", "--base", "0" * 40)
+        self.assertEqual(rc, 1)
+        self.assertIn("基準のコミットが読めない", out)
+
+    def test_statement_rules(self):
+        base = {
+            "unit": UNIT,
+            "reviewer": "github:a",
+            "reviewed_at": "2026-12-19T10:00:00+09:00",
+            "evidence_hash": "sha256:" + "0" * 64,
+            "basis_commit": "a" * 40,
+        }
+
+        def problems(*statements: dict) -> list[str]:
+            text = "".join(json.dumps(atlas_review.make_statement(**s), ensure_ascii=False) + "\n" for s in statements)
+            return atlas_review.ledger_problems(text, "", {UNIT})
+
+        self.assertEqual(problems({**base, "status": "confirmed"}), [])
+        self.assertTrue(any("対象外には理由" in p for p in problems({**base, "status": "not_applicable"})))
+        self.assertTrue(any("否認には対処" in p for p in problems({**base, "status": "disputed", "notes": "x"})))
+        machine = {**base, "reviewer": "bot:audit"}
+        self.assertTrue(
+            any("生成器は 確認済み を書けません" in p for p in problems({**machine, "status": "confirmed"}))
+        )
+        self.assertTrue(any("要再確認は確認済み" in p for p in problems({**machine, "status": "stale"})))
+        self.assertTrue(any("要再確認は監査が付けます" in p for p in problems({**base, "status": "stale"})))
+        self.assertTrue(
+            any("時差つき" in p for p in problems({**base, "status": "confirmed", "reviewed_at": "2026-12-19"}))
+        )
+        ok = [{**base, "status": "confirmed"}, {**machine, "status": "stale", "reviewed_at": "2026-12-20T00:00:00Z"}]
+        self.assertEqual(problems(*ok), [])
+
+
+class EvidenceTest(ReviewCase):
+    def test_shift_and_comment_changes_keep_the_review(self):
+        self.record()
+        shifted = "/* 説明を足した */\n\n" + NET_C.replace("    return fd > 0;", "    return fd > 0; // 正なら接続済み")
+        out = self.audit(self.source_commit(shifted + "\n"))
+        self.assertIn("changed 0", out)
+        self.assertEqual(self.states()["units"][UNIT], "confirmed")
+
+    def test_body_change_makes_it_stale(self):
+        self.record()
+        self.audit(self.source_commit(NET_C.replace("fd > 0", "fd >= 0") + "\n"))
+        last = self.ledger()[-1]
+        self.assertEqual((last["status"], last["reviewer"]), ("stale", atlas_review.GENERATOR_REVIEWER))
+        self.assertEqual(last["previous"], self.ledger()[0]["statement_id"])
+        self.assertEqual(self.rv("check", "--base", "HEAD")[0], 0)  # 生成器の要再確認は許される遷移
+
+    def test_removed_evidence_is_gone(self):
+        self.record()
+        commit = self.source_commit("int other(void) { return 1; }\n")
+        facts = atlas_run.read_ledger(self.repo)
+        _, trace = atlas_review.evidence_hash(facts, atlas_run.source_reader(atlas_run.load_config(self.repo)), commit)
+        self.assertEqual(trace[0]["state"], atlas_review.GONE)
+        self.audit(commit)
+        self.assertEqual(self.states()["units"][UNIT], "stale")
+
+    def test_regenerated_item_is_unreviewed_with_previous(self):
+        self.record()
+        item = next((self.repo / "ai-knowledge" / "items" / "net").glob("*.md"))
+        item.write_text(item.read_text("utf-8").replace("接続を張る", "接続を張って保つ"), encoding="utf-8")
+        self.audit(sh(self.source, "git", "rev-parse", "HEAD"))
+        last = self.ledger()[-1]
+        self.assertEqual(last["status"], "unreviewed")
+        self.assertEqual(last["previous"], self.ledger()[0]["statement_id"])
+
+    def test_locate_and_license_header(self):
+        old = ["int f(void) {", "  return 1;", "}"]
+        new = ["/* Copyright 2026 Example */", "", "int f(void) {", "  return 1; /* ok */", "}"]
+        self.assertEqual(atlas_review.locate(old, 1, new), ("moved", 3, 5))
+        self.assertEqual(atlas_review.locate(old, 1, ["int f(void) {", "  return 2;", "}"])[0], "changed")
+        self.assertEqual(atlas_review.token_hash(new, 1), atlas_review.token_hash(old, 1))
+
+
+class AuditRuleTest(ReviewCase):
+    def write_units(self, *units: dict) -> None:
+        (self.repo / atlas_run.UNITS_FILE).write_text(
+            "".join(json.dumps(u, ensure_ascii=False) + "\n" for u in units), encoding="utf-8"
+        )
+
+    def test_expiry_only_for_interface_and_operation_units(self):
+        self.write_units({"id": UNIT, "kind": "interface", "important": True}, {"id": "UNIT-code", "kind": "module"})
+        old = "2026-08-01T00:00:00+09:00"
+        self.record("confirmed", "--at", old)
+        rc, _, err = self.rv(
+            "record", "--unit", "UNIT-code", "--status", "confirmed", "--reviewer", "github:r", "--at", old
+        )
+        self.assertEqual(rc, 0, err)
+        self.audit(sh(self.source, "git", "rev-parse", "HEAD"))
+        self.assertEqual(self.states()["units"], {UNIT: "stale", "UNIT-code": "confirmed"})
+
+    def test_dispute_cascades_to_units_built_on_it(self):
+        self.write_units({"id": UNIT}, {"id": "UNIT-mid", "inputs": [UNIT]}, {"id": "UNIT-top", "inputs": ["UNIT-mid"]})
+        for unit in ("UNIT-mid", "UNIT-top"):
+            rc, _, err = self.rv("record", "--unit", unit, "--status", "confirmed", "--reviewer", "github:r")
+            self.assertEqual(rc, 0, err)
+        self.record("disputed", "--notes", "前提が違う", "--action", "fix")
+        out = self.audit(sh(self.source, "git", "rev-parse", "HEAD"))
+        self.assertIn(f"入力の単位 {UNIT} が否認された", out)
+        self.assertEqual(self.states()["units"], {UNIT: "disputed", "UNIT-mid": "stale", "UNIT-top": "stale"})
+
+
+DIFF = """diff --git a/src/net.c b/src/net.c
+--- a/src/net.c
++++ b/src/net.c
+@@ -4 +4 @@ int connect_peer(int fd) {
+-    return fd > 0;
++    return fd >= 0;
+diff --git a/src/new.c b/src/new.c
+new file mode 100644
+--- /dev/null
++++ b/src/new.c
+@@ -0,0 +1 @@
++int fresh(void) { return 0; }
+"""
+
+
+class MapTest(ReviewCase):
+    def test_diff_lines_map_to_units(self):
+        diff = self.tmp / "change.diff"
+        diff.write_text(DIFF, encoding="utf-8")
+        rc, out, err = self.rv("map", "--diff", str(diff), "--json")
+        self.assertEqual(rc, 0, err)
+        result = json.loads(out)
+        [entry] = result["units"]
+        self.assertEqual((entry["unit"], entry["via"], entry["where"]), (UNIT, ["直接"], ["src/net.c:3-5"]))
+        self.assertEqual(entry["presence"], ["cfg-a || cfg-b"])
+        self.assertEqual(result["not_in_bundle"], ["src/new.c"])
+        rc, text, _ = self.rv("map", "--diff", str(diff))
+        self.assertIn(f"- [ ] {UNIT}（未確認・直接）〔cfg-a || cfg-b〕: src/net.c:3-5", text)
+
+    def test_untouched_range_and_referrers(self):
+        changed, added = atlas_review.parse_diff("--- a/src/net.c\n+++ b/src/net.c\n@@ -8 +8 @@\n-x\n+y\n")
+        facts, items = atlas_run.read_ledger(self.repo), atlas_run.read_items(self.repo)
+        self.assertEqual(atlas_review.map_changes(changed, added, facts, items, {})["units"], [])
+        changed, _ = atlas_review.parse_diff("--- a/include/net.h\n+++ b/include/net.h\n@@ -1 +1 @@\n-a\n+b\n")
+        result = atlas_review.map_changes(changed, [], facts, items, {}, {"include/net.h": {"src/net.c"}})
+        self.assertEqual(result["units"][0]["via"], ["被参照"])
+        self.assertEqual(
+            result, atlas_review.map_changes(changed, [], facts, items, {}, {"include/net.h": {"src/net.c"}})
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

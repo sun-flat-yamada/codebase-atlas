@@ -33,6 +33,7 @@ Python 標準ライブラリだけで動く。解析対象は読むだけで、�
   gate          調査用のゲート（milestone・finish・resume の 2 層。milestone・finish・resume も先に走らせる。#37）
   plan          調査計画（init・sync-units・sample・render・measure。正本は 01-plan/plan/model.json。#41 ほか）
   human         人間用ナレッジ（render: 台帳から章を作り直す。項目を書くたびにも作る。#42）
+  review        人の確認状態（record・audit・check・states・map。正本は review/status.review.jsonl。#38・#25・#24・#26）
 
 終了コード: 0 = 成功 / 1 = 検出あり（check-mainline） / 2 = 入力の不備・前提を満たさない
            3 = 解析の提供元が断った（認証・請求など。待っても直らない） / 4 = 出力が検査に合わない（その単位をやり直す）
@@ -61,6 +62,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import atlas_graph  # noqa: E402
 import atlas_human  # noqa: E402
 import atlas_plan  # noqa: E402
+import atlas_review  # noqa: E402
 import atlas_unit  # noqa: E402
 from atlas_graph import native_path, read_gate_config  # noqa: E402
 
@@ -794,6 +796,7 @@ def read_items(repo: Path) -> list[dict]:
                 "type": str(meta.get("type", "")),
                 "presence": str(meta.get("presence", "") or ""),
                 "derived_from": as_list(meta.get("derived-from")),
+                "units": as_list(meta.get("units")),
                 "path": path.relative_to(repo).as_posix(),
             }
         )
@@ -846,6 +849,239 @@ def human_problems(repo: Path) -> list[str]:
     if not facts and not items:
         return []
     return atlas_human.human_problems(human_on_disk(repo), rendered_human(repo), facts, items)
+
+
+# ---- 人の確認状態（#38・#25・#24・#26） ---------------------------------------------------------
+
+REVIEW_STATES_JSON = "review/states.json"
+REVIEW_STATES_MD = "review/states.md"
+
+
+def review_units(repo: Path) -> list[dict]:
+    path = repo / UNITS_FILE
+    if not path.is_file():
+        return []
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+
+def review_statements(repo: Path) -> list[dict]:
+    path = repo / atlas_review.STATUS_FILE
+    if not path.is_file():
+        return []
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+
+def unit_facts(repo: Path, unit: str, facts: list[dict], items: list[dict]) -> tuple[list[dict], dict[str, str]]:
+    """単位に属する項目の事実（根拠のハッシュの入力）と、項目の版（本文のハッシュ）。"""
+    mine = [i for i in items if unit in i["units"]]
+    wanted = {x for i in mine for x in i["derived_from"]}
+    versions = {i["id"]: "sha256:" + sha256_file(repo / i["path"]) for i in mine}
+    return [f for f in facts if f["id"] in wanted], versions
+
+
+def source_reader(cfg: dict[str, str]):
+    source = Path(native_path(cfg["SOURCE_PATH"]))
+    cache: dict = {}
+    return lambda commit, rel: source_lines_at(source, commit, rel, cache) if commit else None
+
+
+def latest_basis(repo: Path) -> str:
+    """いちばん新しい走行の断面（確認の根拠を測る断面の既定）。"""
+    found = []
+    for run_json in repo.glob("runs/*/run.json"):
+        data = json.loads(run_json.read_text(encoding="utf-8"))
+        found.append((data.get("started_at", ""), data.get("source_commit", "")))
+    if not found:
+        raise InputError("走行の記録がありません（断面が決まらない）。--basis で指定してください")
+    return max(found)[1]
+
+
+def unit_current(repo: Path, cfg: dict[str, str], commit: str) -> dict[str, dict]:
+    facts, items = read_ledger(repo), read_items(repo)
+    read = source_reader(cfg)
+    out = {}
+    for u in review_units(repo):
+        fs, versions = unit_facts(repo, u["id"], facts, items)
+        out[u["id"]] = {"evidence_hash": atlas_review.evidence_hash(fs, read, commit)[0], "item_versions": versions}
+    return out
+
+
+def rendered_review_states(repo: Path) -> dict[str, str]:
+    """台帳から合成した状態（使うときに見せる。AI 用は states.json、人間用は states.md）。"""
+    latest = atlas_review.fold(review_statements(repo))
+    units = review_units(repo)
+    items = read_items(repo)
+    by_item = {i["id"]: atlas_review.item_state(i["units"], latest) for i in items}
+    data = {
+        "units": {u["id"]: latest[u["id"]]["status"] if u["id"] in latest else "unreviewed" for u in units},
+        "items": by_item,
+        "withheld": sorted(k for k, v in by_item.items() if v == "disputed"),  # 否認は既定で AI に渡さない
+    }
+    lines = [
+        "# 確認状態",
+        "",
+        "review/status.review.jsonl（正本。追記だけ）から作る。手で直さない（atlas_run.py review states）。",
+        "否認の項目は AI 用には渡さない（withheld）。未確認・要再確認は、使うときにそうと明示する。",
+        "",
+        "| 単位 | 状態 |",
+        "|---|---|",
+    ]
+    lines += [f"| {u} | {atlas_review.LABEL[s]} |" for u, s in sorted(data["units"].items())]
+    lines += ["", "| 項目 | 状態 |", "|---|---|"]
+    lines += [f"| {i} | {atlas_review.LABEL[s]} |" for i, s in sorted(by_item.items())]
+    return {
+        REVIEW_STATES_JSON: json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        REVIEW_STATES_MD: "\n".join(lines) + "\n",
+    }
+
+
+def write_review_states(repo: Path) -> None:
+    for rel, text in rendered_review_states(repo).items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text, encoding="utf-8", newline="\n")
+
+
+def review_base_text(repo: Path, base: str) -> str | None:
+    if not git_ok(repo, "rev-parse", "--verify", f"{base}^{{commit}}"):
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "show", f"{base}:{atlas_review.STATUS_FILE}"], capture_output=True, text=True
+    )
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def default_review_base(repo: Path, cfg: dict[str, str]) -> str:
+    return "HEAD" if current_branch(repo) == mainline(cfg) else mainline(cfg)
+
+
+def review_problems(repo: Path, cfg: dict[str, str], base: str | None = None) -> list[str]:
+    path = repo / atlas_review.STATUS_FILE
+    units = {u["id"] for u in review_units(repo)}
+    problems: list[str] = []
+    if path.is_file():
+        text = path.read_text(encoding="utf-8")
+        problems += atlas_review.ledger_problems(
+            text, review_base_text(repo, base or default_review_base(repo, cfg)), units
+        )
+    if path.is_file() or (repo / REVIEW_STATES_JSON).is_file():
+        for rel, want in rendered_review_states(repo).items():
+            have = (repo / rel).read_text(encoding="utf-8") if (repo / rel).is_file() else None
+            if have != want:
+                problems.append(f"確認状態の表示が台帳と合いません: {rel}（review states で作り直す）")
+    return problems
+
+
+def append_statements(repo: Path, statements: list[dict]) -> None:
+    path = repo / atlas_review.STATUS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as f:
+        for s in statements:
+            f.write(dumps_line(s) + "\n")
+
+
+def cmd_review_record(args: argparse.Namespace) -> int:
+    """人の確認を 1 件、台帳に追記する（根拠のハッシュと項目の版はスクリプトが測る）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    if atlas_review.is_machine(args.reviewer):
+        raise InputError("record は人の確認を書きます（生成器の記録は audit が書く）")
+    basis = args.basis or latest_basis(repo)
+    if not atlas_review.COMMIT_RE.match(basis):
+        basis = git(Path(native_path(cfg["SOURCE_PATH"])), "rev-parse", basis)
+    current = unit_current(repo, cfg, basis)
+    if args.unit not in current:
+        raise InputError(f"単位が {UNITS_FILE} にありません: {args.unit}")
+    via = None
+    if args.via:
+        kind, _, ref = args.via.partition(":")
+        via = {"kind": kind, "ref": ref}
+    statement = atlas_review.make_statement(
+        unit=args.unit,
+        status=args.status,
+        justification=args.justification,
+        notes=args.notes,
+        action=args.action,
+        reviewer=args.reviewer,
+        reviewed_at=args.at or _dt.datetime.now().astimezone().replace(microsecond=0).isoformat(),
+        evidence_hash=current[args.unit]["evidence_hash"],
+        basis_commit=basis,
+        item_versions=current[args.unit]["item_versions"],
+        via=via,
+        campaign=args.campaign,
+    )
+    problems = atlas_review.statement_problems(statement, "record", set(current))
+    ordered = [("台帳", s) for s in review_statements(repo)] + [("record", statement)]
+    problems += [p for p in atlas_review.transition_problems(ordered) if p.startswith("record")]
+    if problems:
+        raise InputError("記録できません:\n  " + "\n  ".join(problems))
+    append_statements(repo, [statement])
+    write_review_states(repo)
+    print(f"recorded {statement['statement_id']} {args.unit} {args.status}")
+    return 0
+
+
+def cmd_review_audit(args: argparse.Namespace) -> int:
+    """定期監査: 作り直し・根拠の変化・期限・否認の連鎖を、生成器の名前で台帳に追記する（#38）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    commit = args.commit or source_snapshot(Path(native_path(cfg["SOURCE_PATH"])))
+    today_ = _dt.date.fromisoformat(args.today) if args.today else _dt.date.today()
+    units = review_units(repo)
+    latest = atlas_review.fold(review_statements(repo))
+    added = atlas_review.audit(units, latest, unit_current(repo, cfg, commit), today_, now_iso(), commit)
+    append_statements(repo, added)
+    report = repo / "review" / "audit" / f"{today_.isoformat()}.md"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(atlas_review.audit_report(today_.isoformat(), added, latest, units), encoding="utf-8")
+    write_review_states(repo)
+    for s in added:
+        print(f"{s['unit']}\t{s['status']}\t{s['reason']}")
+    print(f"audited {len(units)} units, changed {len(added)}")
+    return 0
+
+
+def cmd_review_check(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    problems = review_problems(repo, load_config(repo), args.base)
+    for p in problems:
+        print(p)
+    if not problems:
+        print("ok 確認の台帳")
+    return 1 if problems else 0
+
+
+def cmd_review_states(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    write_review_states(repo)
+    print(f"wrote {REVIEW_STATES_JSON} {REVIEW_STATES_MD}")
+    return 0
+
+
+def cmd_review_map(args: argparse.Namespace) -> int:
+    """変更の差分から、確認をお願いしたい単位を決定的に出す（#26）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    if args.diff:
+        text = sys.stdin.read() if args.diff == "-" else Path(args.diff).read_text(encoding="utf-8")
+    elif args.head:
+        source = Path(native_path(cfg["SOURCE_PATH"]))
+        base = args.base or latest_basis(repo)
+        text = git(source, "diff", "--unified=0", "--no-color", "--no-renames", f"{base}...{args.head}")
+    else:
+        raise InputError("--diff か --head を指定してください")
+    changed, added = atlas_review.parse_diff(text)
+    referrers: dict[str, set[str]] = {}
+    if args.graph:
+        _, edges = graph_inputs(args.graph, cfg)
+        for a, b in edges:
+            referrers.setdefault(b, set()).add(a)
+    latest = atlas_review.fold(review_statements(repo))
+    result = atlas_review.map_changes(changed, added, read_ledger(repo), read_items(repo), latest, referrers)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print(atlas_review.render_map(result), end="")
+    return 0
 
 
 def cmd_human_render(args: argparse.Namespace) -> int:
@@ -1829,6 +2065,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
     problems = list(check_ids(repo))  # ID の形・重複・参照の解決（G-AIK-DERIVED を広げたもの。#43）
     problems += atlas_plan.plan_problems(repo, rendered_plan(repo))  # 計画の正本は 1 つ（#41）
     problems += human_problems(repo)  # 人間用は台帳からの投影で、AI 用と一致する（#42・G-AIK-COVER）
+    problems += review_problems(repo, cfg)  # 確認の台帳は追記だけで、表示と合う（#25・#38）
     run_json = repo / "runs" / run_id(branch) / "run.json"
     snapshot = json.loads(run_json.read_text(encoding="utf-8")).get("source_commit", "") if run_json.is_file() else ""
     source = Path(native_path(cfg["SOURCE_PATH"]))
@@ -2387,6 +2624,36 @@ def build_parser() -> argparse.ArgumentParser:
     with_repo(hus.add_parser("render", help="章を台帳から作り直す（notes/ は残す）")).set_defaults(
         func=cmd_human_render
     )
+
+    rv = sub.add_parser("review", help="人の確認状態（正本は review/status.review.jsonl）")
+    rvs = rv.add_subparsers(dest="review_command", required=True)
+    rr = with_repo(rvs.add_parser("record", help="人の確認を 1 件追記する"))
+    rr.add_argument("--unit", required=True)
+    rr.add_argument("--status", required=True, choices=[s for s in atlas_review.STATUSES if s != "stale"])
+    rr.add_argument("--reviewer", required=True, help="github:<名前> など")
+    rr.add_argument("--justification", choices=atlas_review.JUSTIFICATIONS, help="対象外の理由")
+    rr.add_argument("--notes", help="一言。否認では理由")
+    rr.add_argument("--action", choices=atlas_review.ACTIONS, help="否認の対処")
+    rr.add_argument("--via", help="どこで確認したか（例: pr:#123）")
+    rr.add_argument("--campaign")
+    rr.add_argument("--basis", help="根拠を測る解析対象のコミット（既定: いちばん新しい走行の断面）")
+    rr.add_argument("--at", help="確認した時刻（RFC 3339。既定: いま）")
+    rr.set_defaults(func=cmd_review_record)
+    ra = with_repo(rvs.add_parser("audit", help="定期監査（作り直し・根拠の変化・期限・否認の連鎖）"))
+    ra.add_argument("--commit", help="いまの断面（既定: 解析対象の HEAD）")
+    ra.add_argument("--today", help="今日（YYYY-MM-DD。期限の計算に使う）")
+    ra.set_defaults(func=cmd_review_audit)
+    rc_ = with_repo(rvs.add_parser("check", help="台帳の検証（形・追記だけ・遷移・表示との一致）"))
+    rc_.add_argument("--base", help="基準のコミット（既定: 解析用ブランチなら本線、本線なら HEAD）")
+    rc_.set_defaults(func=cmd_review_check)
+    with_repo(rvs.add_parser("states", help="台帳から状態の表示を作り直す")).set_defaults(func=cmd_review_states)
+    rm = with_repo(rvs.add_parser("map", help="変更の差分から確認をお願いする単位を出す"))
+    rm.add_argument("--diff", help="統合形式の差分のファイル（- で標準入力）")
+    rm.add_argument("--head", help="解析対象の変更後のコミット（--base...--head の差分を取る）")
+    rm.add_argument("--base", help="前の断面（既定: いちばん新しい走行の断面）")
+    rm.add_argument("--graph", help="graphify の graph.json（1 段だけ被参照をたどる）")
+    rm.add_argument("--json", action="store_true")
+    rm.set_defaults(func=cmd_review_map)
 
     gt = with_repo(sub.add_parser("gate", help="調査用のゲート（2 層）"))
     gt.add_argument("layer", choices=["milestone", "finish", "resume"])

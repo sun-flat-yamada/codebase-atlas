@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""atlas_review.py — 人の確認状態の台帳・その検証器・根拠のハッシュ・変更からの対応付け（調査ランナーが使う）。
+
+確定論で決められる所をスクリプトにする（docs/designs/review-status-and-audit.md）。
+
+- 台帳（#38）: 確認状態の正本は ``review/status.review.jsonl`` だけ
+  （VEX にならった独自の形式。OpenVEX 互換とは言わない）。
+  項目の front-matter には ``units:`` だけを残し、項目の状態は表示のときに合成規則
+  （否認 > 要再確認 > 未確認 > 対象外 > 確認済み・修正して確認）で出す。
+- 検証器（#25）: 1 行ごとの形、``statement_id`` が中身のハッシュと合うこと、基準のコミットにあった記録が
+  集合として変わらず残っていること（読めなければ不合格）、許される状態の遷移、生成器（``bot:``・``generator:``）が
+  書ける状態の制限、対象外の理由・否認の理由と対処。JSON Schema の検証は標準ライブラリで要る範囲だけ実装する。
+- 根拠のハッシュ（#24）: 引用範囲のコードを、先頭のライセンスヘッダとコメントと空白を除いたトークンの並びで比べる。
+  行がずれたら同じトークンの並びを探して追い、見つからなければ宣言の行で探し（中身が変わった）、
+  それも無ければ「根拠が消えた」とする。presence の条件もハッシュに入れる。コードのハッシュ（``evidence_hash``）と
+  項目の版（``item_versions``）は分ける。
+- 監査（#38）: 作り直した単位は「未確認」（前回の確認への参照を残す）、根拠が変わった単位は「要再確認」、
+  期限は外部境界と運用前提の単位だけ、否認された単位を入力に持つ上位の単位は依存をたどって「要再確認」。
+- 対応付け（#26）: 変更の差分の行 → 台帳の事実の根拠 → 項目 → 単位を決定的に引く。1 段だけ被参照をたどり、
+  新しいファイルは「まだ束にない」として分けて出す。
+
+Python 標準ライブラリだけで動く。
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import json
+import re
+from collections import defaultdict
+from collections.abc import Callable
+
+STATUS_FILE = "review/status.review.jsonl"
+STATUSES = ("unreviewed", "confirmed", "corrected", "disputed", "stale", "not_applicable")
+JUSTIFICATIONS = ("outside_scope", "config_excluded", "dead_code", "generated_code", "superseded")
+ACTIONS = ("fix", "remove", "regenerate")
+MACHINE_PREFIXES = ("bot:", "generator:")
+MACHINE_MAY = ("stale", "unreviewed")  # 生成器が書ける状態（#25）
+REVIEWER_RE = re.compile(r"^(github|gitlab|user|bot|generator):[A-Za-z0-9][A-Za-z0-9._@/-]*$")
+RFC3339_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
+HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+STATEMENT_ID_RE = re.compile(r"^ST-[0-9a-f]{16}$")
+# 表示のときの合成（小さいほど強い。#38）
+RANK = {"disputed": 0, "stale": 1, "unreviewed": 2, "not_applicable": 3, "corrected": 4, "confirmed": 4}
+LABEL = {
+    "unreviewed": "未確認",
+    "confirmed": "確認済み",
+    "corrected": "修正して確認",
+    "disputed": "否認",
+    "stale": "要再確認",
+    "not_applicable": "対象外",
+}
+REVIEWED = ("confirmed", "corrected", "not_applicable")
+TIME_KINDS = ("interface", "operation")  # 時間で期限を付ける単位（外部境界と運用前提）
+EXPIRY_DAYS = 180
+IMPORTANT_EXPIRY_DAYS = 90
+GONE = "gone"
+GENERATOR_REVIEWER = "generator:atlas_review"
+
+STATEMENT_SCHEMA = {
+    "required": ("statement_id", "unit", "status", "reviewer", "reviewed_at", "evidence_hash", "basis_commit"),
+    "types": {
+        "statement_id": str,
+        "unit": str,
+        "status": str,
+        "reviewer": str,
+        "reviewed_at": str,
+        "evidence_hash": str,
+        "basis_commit": str,
+        "justification": (str, type(None)),
+        "notes": str,
+        "action": str,
+        "item_versions": dict,
+        "configurations": list,
+        "via": dict,
+        "campaign": (str, type(None)),
+        "generator": str,
+        "previous": (str, type(None)),
+        "reason": str,
+    },
+}
+
+
+def canonical(obj: object) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def statement_id(statement: dict) -> str:
+    body = {k: v for k, v in statement.items() if k != "statement_id"}
+    return "ST-" + hashlib.sha256(canonical(body).encode("utf-8")).hexdigest()[:16]
+
+
+def make_statement(**fields: object) -> dict:
+    statement = {k: v for k, v in fields.items() if v is not None}
+    statement["statement_id"] = statement_id(statement)
+    return statement
+
+
+def is_machine(reviewer: str) -> bool:
+    return reviewer.startswith(MACHINE_PREFIXES)
+
+
+# ---- 検証器（#25） --------------------------------------------------------------------------------
+
+
+def statement_problems(s: object, where: str, units: set[str] | None) -> list[str]:
+    if not isinstance(s, dict):
+        return [f"{where}: 記録が JSON のオブジェクトではありません"]
+    problems = []
+    for key in STATEMENT_SCHEMA["required"]:
+        if key not in s:
+            problems.append(f"{where}: {key} がありません")
+    for key, value in s.items():
+        expected = STATEMENT_SCHEMA["types"].get(key)
+        if expected is None:
+            problems.append(f"{where}: 知らない欄です: {key}")
+        elif not isinstance(value, expected):
+            problems.append(f"{where}: {key} の型が違います")
+    if problems:
+        return problems
+    if not STATEMENT_ID_RE.match(s["statement_id"]) or s["statement_id"] != statement_id(s):
+        problems.append(f"{where}: statement_id が中身のハッシュと合いません（書き換えた？）")
+    if s["status"] not in STATUSES:
+        problems.append(f"{where}: 状態が違います: {s['status']}")
+    if not REVIEWER_RE.match(s["reviewer"]):
+        problems.append(f"{where}: reviewer の形が違います（github:<名前> など）: {s['reviewer']}")
+    if not RFC3339_RE.match(s["reviewed_at"]):
+        problems.append(f"{where}: reviewed_at は時差つきの RFC 3339 で書きます: {s['reviewed_at']}")
+    if not HASH_RE.match(s["evidence_hash"]):
+        problems.append(f"{where}: evidence_hash は sha256:<64 桁> で書きます")
+    if not COMMIT_RE.match(s["basis_commit"]):
+        problems.append(f"{where}: basis_commit は 40 桁のコミットで書きます")
+    for k, v in (s.get("item_versions") or {}).items():
+        if not isinstance(v, str) or not HASH_RE.match(v):
+            problems.append(f"{where}: item_versions の {k} は sha256:<64 桁> で書きます")
+    if s["status"] == "not_applicable" and s.get("justification") not in JUSTIFICATIONS:
+        problems.append(f"{where}: 対象外には理由（{'・'.join(JUSTIFICATIONS)}）が要ります")
+    if s["status"] == "disputed":
+        if not str(s.get("notes", "")).strip():
+            problems.append(f"{where}: 否認には理由（notes）が要ります")
+        if s.get("action") not in ACTIONS:
+            problems.append(f"{where}: 否認には対処（{'・'.join(ACTIONS)}）が要ります")
+    if units is not None and s["unit"] not in units:
+        problems.append(f"{where}: 単位が review/units.jsonl にありません: {s['unit']}")
+    return problems
+
+
+def transition_problems(statements: list[tuple[str, dict]]) -> list[str]:
+    """許される状態の遷移と、生成器が書ける状態の制限（ファイルの順に、単位ごとにたどる）。"""
+    problems = []
+    current: dict[str, str] = {}
+    for where, s in statements:
+        prev = current.get(s["unit"])
+        status = s["status"]
+        if is_machine(s["reviewer"]):
+            if status not in MACHINE_MAY:
+                problems.append(f"{where}: 生成器は {LABEL[status]} を書けません（人の操作で付けます）")
+            elif status == "stale" and prev not in REVIEWED:
+                problems.append(f"{where}: 要再確認は確認済み・修正して確認・対象外からだけ付きます（いまは {prev}）")
+        elif status == "stale":
+            problems.append(f"{where}: 要再確認は監査が付けます（人は確認済み・否認などを書きます）")
+        current[s["unit"]] = status
+    return problems
+
+
+def parse_lines(text: str, label: str) -> tuple[list[tuple[str, dict]], list[str]]:
+    out, problems = [], []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        where = f"{label}:{n}"
+        try:
+            out.append((where, json.loads(line)))
+        except json.JSONDecodeError as e:
+            problems.append(f"{where}: JSON として読めません: {e}")
+    return out, problems
+
+
+def ledger_problems(text: str, base_text: str | None, units: set[str] | None) -> list[str]:
+    """台帳の検証。base_text は基準のコミットの台帳（None = 基準のコミットが読めない。空文字 = まだ無かった）。"""
+    statements, problems = parse_lines(text, STATUS_FILE)
+    valid = []
+    for where, s in statements:
+        p = statement_problems(s, where, units)
+        problems += p
+        if not p:
+            valid.append((where, s))
+    ids = [s["statement_id"] for _, s in valid]
+    for dup in sorted({i for i in ids if ids.count(i) > 1}):
+        problems.append(f"{STATUS_FILE}: 同じ記録が 2 回あります: {dup}")
+    problems += transition_problems(valid)
+    if base_text is None:
+        problems.append(f"{STATUS_FILE}: 基準のコミットが読めないので、追記だけかを確かめられません（不合格に倒す）")
+    else:
+        now = {canonical(s) for _, s in statements if isinstance(s, dict)}
+        base, _ = parse_lines(base_text, f"{STATUS_FILE}（基準）")
+        for _, s in base:
+            if canonical(s) not in now:
+                sid = s.get("statement_id", "?") if isinstance(s, dict) else "?"
+                problems.append(f"{STATUS_FILE}: 基準のコミットにあった記録が消えたか書き換わりました: {sid}")
+    return problems
+
+
+def fold(statements: list[dict]) -> dict[str, dict]:
+    """単位ごとの最新の記録（追記だけの台帳を畳む）。"""
+    latest: dict[str, dict] = {}
+    for s in statements:
+        latest[s["unit"]] = s
+    return latest
+
+
+def item_state(units: list[str], latest: dict[str, dict]) -> str:
+    """項目の状態: 属する単位の状態のうち、いちばん強いもの（単位が無ければ未確認）。"""
+    states = [latest[u]["status"] if u in latest else "unreviewed" for u in units] or ["unreviewed"]
+    return min(states, key=lambda x: (RANK[x], x))
+
+
+# ---- 根拠のハッシュ（#24） --------------------------------------------------------------------------
+
+TOKEN_RE = re.compile(
+    r"//[^\n]*|/\*.*?\*/|#[^\n]*|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|[A-Za-z_][A-Za-z0-9_]*|\d[\w.]*|\S",
+    re.S,
+)
+LICENSE_RE = re.compile(r"copyright|license|spdx-license-identifier", re.I)
+
+
+def tokens(text: str) -> list[str]:
+    """コメントと空白を除いたトークン。プリプロセッサの行は 1 つのトークンにまとめ、空白を詰める。"""
+    out = []
+    for tok in TOKEN_RE.findall(text.replace("\r\n", "\n")):
+        if tok.startswith(("//", "/*")):
+            continue
+        out.append(" ".join(tok.split()) if tok.startswith("#") else tok)
+    return out
+
+
+def strip_license(lines: list[str], start: int) -> list[str]:
+    """範囲がファイルの先頭から始まるとき、先頭のライセンスヘッダ（コメントの塊）を除く。"""
+    if start != 1:
+        return lines
+    text = "\n".join(lines)
+    m = re.match(r"\s*(/\*.*?\*/|(?:\s*//[^\n]*\n)+)", text, re.S)
+    if m and LICENSE_RE.search(m.group(1)):
+        return text[m.end() :].splitlines()
+    return lines
+
+
+def token_hash(lines: list[str], start: int = 0) -> str:
+    return hashlib.sha256("\x1f".join(tokens("\n".join(strip_license(lines, start)))).encode("utf-8")).hexdigest()
+
+
+def anchor(lines: list[str]) -> str:
+    """宣言の行（範囲の最初の、コメントでも空でもない行）を、空白を詰めた形で。"""
+    for line in lines:
+        t = tokens(line)
+        if t:
+            return " ".join(t)
+    return ""
+
+
+def locate(old: list[str], start: int, new: list[str] | None) -> tuple[str, int, int]:
+    """前の断面の範囲（old、開始行 start）を、いまのファイル（new）で探す。
+
+    返す状態: same（同じ場所で同じ中身）・moved（行がずれただけ）・changed（宣言の行は見つかるが中身が違う）・gone。
+    """
+    if new is None or not old:
+        return GONE, 0, 0
+    n = len(old)
+    want = token_hash(old, start)
+    here = new[start - 1 : start - 1 + n]
+    if len(here) == n and token_hash(here, start) == want:
+        return "same", start, start + n - 1
+    candidates = [i for i in range(len(new) - n + 1) if token_hash(new[i : i + n], i + 1) == want]
+    if candidates:
+        i = min(candidates, key=lambda c: (abs(c + 1 - start), c))
+        return "moved", i + 1, i + n
+    key = anchor(old)
+    hits = [i for i, line in enumerate(new) if key and " ".join(tokens(line)) == key]
+    if len(hits) == 1:
+        i = hits[0]
+        return "changed", i + 1, min(len(new), i + n)
+    return GONE, 0, 0
+
+
+def evidence_hash(
+    facts: list[dict], read: Callable[[str, str], list[str] | None], commit: str
+) -> tuple[str, list[dict]]:
+    """単位の根拠のハッシュ（コード側）。read(commit, path) は解析対象のある断面のファイルの行（無ければ None）。
+
+    事実ごとに、事実を作った断面（source_commit）の範囲を、commit の断面で探してトークンのハッシュを取る。
+    行がずれただけならハッシュは変わらない。presence の条件も入れる。
+    """
+    rows, trace = [], []
+    for f in sorted(facts, key=lambda f: f["id"]):
+        for ref in sorted(f.get("refs", []), key=lambda r: (r["path"], r["start"], r["end"])):
+            old_file = read(f.get("source_commit", ""), ref["path"]) or []
+            old = old_file[ref["start"] - 1 : ref["end"]]
+            state, s, e = locate(old, ref["start"], read(commit, ref["path"]))
+            if state == GONE:
+                digest = GONE
+            else:
+                digest = token_hash(read(commit, ref["path"])[s - 1 : e], s)  # type: ignore[index]
+            rows.append(f"{f['id']}\t{ref['path']}\t{digest}\t{f.get('presence', '')}")
+            trace.append({"fact": f["id"], "path": ref["path"], "state": state, "start": s, "end": e})
+    return "sha256:" + hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest(), trace
+
+
+# ---- 監査（#38） ----------------------------------------------------------------------------------
+
+
+def tainted_by_disputes(units: list[dict], states: dict[str, str]) -> dict[str, str]:
+    """否認された単位を入力に持つ上位の単位（依存をたどる）。値は元の否認の単位。"""
+    users: dict[str, list[str]] = defaultdict(list)
+    for u in units:
+        for src in u.get("inputs", []):
+            users[src].append(u["id"])
+    tainted: dict[str, str] = {}
+    for root in sorted(k for k, v in states.items() if v == "disputed"):
+        stack = list(users.get(root, []))
+        while stack:
+            u = stack.pop()
+            if u in tainted or u == root:
+                continue
+            tainted[u] = root
+            stack.extend(users.get(u, []))
+    return tainted
+
+
+def audit(
+    units: list[dict],
+    latest: dict[str, dict],
+    current: dict[str, dict],
+    today: _dt.date,
+    now_iso: str,
+    commit: str,
+) -> list[dict]:
+    """監査で追記する記録（生成器の名前で、未確認か要再確認だけ）。
+
+    current: 単位ごとのいまの {"evidence_hash", "item_versions"}。
+    """
+    out: list[dict] = []
+    states = {u["id"]: latest[u["id"]]["status"] for u in units if u["id"] in latest}
+
+    def add(unit: str, status: str, reason: str, prev: dict) -> None:
+        out.append(
+            make_statement(
+                unit=unit,
+                status=status,
+                reviewer=GENERATOR_REVIEWER,
+                reviewed_at=now_iso,
+                evidence_hash=current[unit]["evidence_hash"],
+                basis_commit=commit,
+                item_versions=current[unit]["item_versions"],
+                previous=prev["statement_id"],
+                reason=reason,
+            )
+        )
+        states[unit] = status
+
+    for u in sorted(units, key=lambda x: x["id"]):
+        s = latest.get(u["id"])
+        if s is None or s["status"] not in REVIEWED:
+            continue
+        if s.get("item_versions", {}) != current[u["id"]]["item_versions"]:
+            add(u["id"], "unreviewed", "本文を作り直した（前回の確認は previous の記録）", s)
+        elif s["evidence_hash"] != current[u["id"]]["evidence_hash"]:
+            add(u["id"], "stale", "根拠のコードが変わった", s)
+        elif u.get("kind") in TIME_KINDS:
+            days = IMPORTANT_EXPIRY_DAYS if u.get("important") else EXPIRY_DAYS
+            reviewed = _dt.datetime.fromisoformat(s["reviewed_at"].replace("Z", "+00:00")).date()
+            if (today - reviewed).days > days:
+                add(u["id"], "stale", f"確認から {days} 日を過ぎた（外部境界・運用前提の単位）", s)
+    for unit, root in sorted(tainted_by_disputes(units, states).items()):
+        if states.get(unit) in REVIEWED:
+            add(unit, "stale", f"入力の単位 {root} が否認された", latest[unit])
+    return out
+
+
+def audit_report(date: str, added: list[dict], latest: dict[str, dict], units: list[dict]) -> str:
+    counts: dict[str, int] = defaultdict(int)
+    final = dict(latest)
+    for s in added:
+        final[s["unit"]] = s
+    for u in units:
+        counts[final[u["id"]]["status"] if u["id"] in final else "unreviewed"] += 1
+    lines = [f"# 定期監査 {date}", "", "| 状態 | 単位 |", "|---|---|"]
+    lines += [f"| {LABEL[k]} | {counts.get(k, 0)} |" for k in STATUSES]
+    lines += ["", "## この監査で変えた単位", ""]
+    lines += [f"- {s['unit']}: {LABEL[s['status']]}（{s['reason']}）" for s in added] or ["- なし"]
+    return "\n".join(lines) + "\n"
+
+
+# ---- 変更からの対応付け（#26） ------------------------------------------------------------------------
+
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def parse_diff(text: str) -> tuple[dict[str, set[int]], list[str]]:
+    """統合形式の差分から、前の断面で変わった行（パス → 行の集合）と、新しいファイルを取り出す。"""
+    changed: dict[str, set[int]] = defaultdict(set)
+    added: list[str] = []
+    old_path = new_path = ""
+    for line in text.splitlines():
+        if line.startswith("--- "):
+            old_path = line[4:].strip()
+            old_path = "" if old_path == "/dev/null" else old_path.removeprefix("a/")
+        elif line.startswith("+++ "):
+            new_path = line[4:].strip()
+            new_path = "" if new_path == "/dev/null" else new_path.removeprefix("b/")
+            if not old_path and new_path:
+                added.append(new_path)
+        else:
+            m = HUNK_RE.match(line)
+            if m and old_path:
+                start, count = int(m.group(1)), int(m.group(2) or "1")
+                if count == 0:  # 挿入: 前後の行に触れたとみなす
+                    changed[old_path] |= {start, start + 1}
+                else:
+                    changed[old_path] |= set(range(start, start + count))
+    return dict(changed), sorted(set(added))
+
+
+def map_changes(
+    changed: dict[str, set[int]],
+    added: list[str],
+    facts: list[dict],
+    items: list[dict],
+    latest: dict[str, dict],
+    referrers: dict[str, set[str]] | None = None,
+) -> dict:
+    """変わった行に根拠を持つ事実 → それを使う項目 → 項目の単位。被参照（1 段）と新しいファイルは分けて出す。"""
+    item_of_fact: dict[str, list[dict]] = defaultdict(list)
+    for item in items:
+        for fid in item.get("derived_from", []):
+            item_of_fact[fid].append(item)
+    hits: dict[str, dict] = {}
+
+    def hit(fact: dict, via: str, where: str) -> None:
+        for item in item_of_fact.get(fact["id"], []):
+            for unit in item.get("units", []) or ["（単位なし）"]:
+                entry = hits.setdefault(
+                    unit,
+                    {
+                        "unit": unit,
+                        "status": latest[unit]["status"] if unit in latest else "unreviewed",
+                        "via": set(),
+                        "where": set(),
+                        "presence": set(),
+                        "items": set(),
+                    },
+                )
+                entry["via"].add(via)
+                entry["where"].add(where)
+                entry["items"].add(item["id"])
+                if fact.get("presence"):
+                    entry["presence"].add(fact["presence"])
+
+    near: set[str] = set()
+    for path in changed:
+        near |= (referrers or {}).get(path, set())
+    for f in sorted(facts, key=lambda x: x["id"]):
+        for ref in f.get("refs", []):
+            lines = changed.get(ref["path"], set())
+            if any(ref["start"] <= n <= ref["end"] for n in lines):
+                hit(f, "直接", f"{ref['path']}:{ref['start']}-{ref['end']}")
+            elif ref["path"] in near:
+                hit(f, "被参照", f"{ref['path']}:{ref['start']}-{ref['end']}")
+    known = {r["path"] for f in facts for r in f.get("refs", [])}
+    units = [
+        {**e, **{k: sorted(e[k]) for k in ("via", "where", "presence", "items")}}
+        for e in sorted(hits.values(), key=lambda e: e["unit"])
+    ]
+    return {"units": units, "not_in_bundle": [p for p in added if p not in known]}
+
+
+def render_map(result: dict) -> str:
+    lines = ["確認をお願いしたい単位（変更の行に根拠を持つもの）:", ""]
+    if not result["units"]:
+        lines.append("- なし")
+    for e in result["units"]:
+        cond = f"〔{' / '.join(e['presence'])}〕" if e["presence"] else ""
+        lines.append(f"- [ ] {e['unit']}（{LABEL[e['status']]}・{'・'.join(e['via'])}）{cond}: {', '.join(e['where'])}")
+    if result["not_in_bundle"]:
+        lines += ["", "まだ束にないファイル（新しいファイル）:", ""]
+        lines += [f"- {p}" for p in result["not_in_bundle"]]
+    return "\n".join(lines) + "\n"
