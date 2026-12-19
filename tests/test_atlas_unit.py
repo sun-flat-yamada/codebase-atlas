@@ -260,7 +260,7 @@ class ShardUnitTest(UnitPipelineCase):
         self.assertEqual(self.r("start", "explore")[0], 0)
         branch = self.branch()
         self.assertEqual(run("shard", "add", "--repo", str(self.repo), "net")[0], 0)
-        wt = self.repo / atlas_run.SHARD_DIR / "net"
+        wt = self.repo / atlas_run.SHARD_DIR / "net" / atlas_run.ATLAS_DIR
         rc, _, err = run("ask", "--repo", str(wt), "--unit-file", str(self.spec()))
         self.assertEqual(rc, 0, err)
         sh(wt, "git", "add", "-A")

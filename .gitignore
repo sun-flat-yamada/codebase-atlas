@@ -19,6 +19,9 @@ __pycache__/
 .ruff_cache/
 .venv/
 
+# --- 解析対象に入れる調査の置き場。このリポジトリには解析対象の情報を置かない（#65）---
+/codebase-atlas/
+
 # --- 解析用コンテナ（.devcontainer/）の既定の置き場。README だけを管理する ---
 .atlas-target/*
 !.atlas-target/README.md

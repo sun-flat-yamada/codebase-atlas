@@ -36,7 +36,9 @@ class PointerTest(RunnerCase):
         self.assertNotIn(self.sha7, out)  # 断面は入れない（走行のたびに対象を直さなくてよい）
 
     def test_default_location_is_config_then_repository(self):
-        self.assertIn(str(self.repo), self.pointer()[1])
+        out = self.pointer()[1]
+        self.assertIn(f"正本は {atlas_run.ATLAS_DIR} にある", out)  # 既定は同じリポジトリの置き場
+        self.assertNotIn(str(self.tmp), out)  # 手元のパスは入れない
         config = self.repo / atlas_run.CONFIG_FILE
         config.write_text(
             config.read_text("utf-8").replace("ATLAS_BUNDLE_LOCATION=", f"ATLAS_BUNDLE_LOCATION={LOCATION}"), "utf-8"

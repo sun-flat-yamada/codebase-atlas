@@ -32,10 +32,12 @@ services:
       # 作業フォルダ（書き込み可）。init.sh が作る仕様リポジトリ・ビルド・構成ビュー・索引をここに置く。
       # 環境変数 ATLAS_WORK に置き場のパスを入れる。未設定ならこのリポジトリの .atlas-work（git 管理外）。
       - ${ATLAS_WORK:-../.atlas-work}:/workspaces/work
-      # 解析対象は読み取り専用で作業フォルダの中に入れる（SB-5: 解析対象を変更しない）。
+      # 解析対象は作業フォルダの中に入れる。既定は読み取り専用（SB-5: 仕様生成ワークフローは解析対象を変更しない）。
       # init.sh は解析対象の隣に <名前>-spec を作るので、仕様リポジトリは /workspaces/work/target-spec になり、ホストに残る。
+      # 調査ワークフロー（tools/atlas_run.py）は解析対象の中の codebase-atlas/ と .git に書くので、
+      # ATLAS_TARGET_MODE=rw にして開く。解析対象のコードを変えていないかは、調査用のゲートが確かめる。
       # 環境変数 ATLAS_TARGET に解析対象のパスを入れてから開く。未設定なら空の .atlas-target が入る。
-      - ${ATLAS_TARGET:-../.atlas-target}:/workspaces/work/target:ro
+      - ${ATLAS_TARGET:-../.atlas-target}:/workspaces/work/target:${ATLAS_TARGET_MODE:-ro}
 
   # compile_commands.json を作るビルド（cmake の構成・make -n など）を走らせる別のコンテナ（#39）。
   # 解析対象のビルドスクリプトが外へ通信したり認証情報を読んだりできないよう、ネットワークを切り、
