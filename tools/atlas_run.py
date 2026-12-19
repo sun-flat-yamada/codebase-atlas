@@ -28,6 +28,9 @@ Python 標準ライブラリだけで動く。解析対象は読むだけで、�
   queue         判断待ち・未検証のキュー（add・resolve・list。#50）
   id            項目の ID を決定的に作る（同じ入力から同じ ID。#43）
   check-ids     ID の重複と、参照（derived-from・units・[[ID]]）の解決を調べる（あれば exit 1。#43）
+  check-unit    単位の出力に 1 段目の検査（機械で分かる誤り）をかける（ファイルを書かない。#16）
+  verify        検証役: 1 段目に合格した単位だけを、生成役とは別に確かめる（解析対象と構成ビューだけを読む。#37）
+  gate          調査用のゲート（milestone・finish・resume の 2 層。milestone・finish・resume も先に走らせる。#37）
 
 終了コード: 0 = 成功 / 1 = 検出あり（check-mainline） / 2 = 入力の不備・前提を満たさない
            3 = 解析の提供元が断った（認証・請求など。待っても直らない） / 4 = 出力が検査に合わない（その単位をやり直す）
@@ -273,10 +276,14 @@ def check_completion(repo: Path, kind: str) -> None:
 
 
 def run_gate(repo: Path, cfg: dict[str, str], layer: str) -> None:
-    """調査用のゲート（#37）。atlas.config.env の ATLAS_GATE_CMD があれば走らせ、失敗なら取り込まない。"""
+    """調査用のゲート（#37）。組み込みの検査のあと、ATLAS_GATE_CMD があれば走らせる。失敗なら取り込まない。"""
+    problems = gate_problems(repo, cfg, layer)
+    if problems:
+        shown = "\n  ".join(problems[:20])
+        more = f"\n  ほか {len(problems) - 20} 件" if len(problems) > 20 else ""
+        raise InputError(f"{layer} のゲートに合格しませんでした（{len(problems)} 件）:\n  {shown}{more}")
     cmd = cfg.get("ATLAS_GATE_CMD", "")
     if not cmd:
-        print(f"note: ATLAS_GATE_CMD が未設定のため、{layer} のゲートは走らせていません", file=sys.stderr)
         return
     env = dict(os.environ, ATLAS_GATE_LAYER=layer, ATLAS_REPO=str(repo))
     rc = subprocess.run(shlex.split(cmd), cwd=str(repo), env=env).returncode
@@ -362,6 +369,14 @@ ATLAS_USAGE_LIMIT_WAIT_MS=900000
 ATLAS_CAPACITY_WAIT_MS=1800000
 # 利用枠の戻る時刻が分からないときに、resume が次に試すまでの間隔（秒）。
 ATLAS_RESUME_INTERVAL_S=1800
+# 秘密情報の検査器（#27）。gitleaks（解析用コンテナに版固定で入れる）。見つからないときは送らずに止まる。
+ATLAS_SECRET_SCANNER=gitleaks
+# 1 つの単位の検査（1 段目・検証役）に合わない回数の上限。超えたら保留にしてキューに積む（#16）。
+ATLAS_MAX_TRIES=3
+# 完了のゲートで検証役の合格を求めるか（required か optional）。
+ATLAS_VERIFY=required
+# AI 用の入口（ai-knowledge/AGENTS.md）の行数の上限（G-AIK-SIZE）。
+ATLAS_ENTRY_MAX_LINES=150
 """
 
 
@@ -871,8 +886,8 @@ def find_output(repo: Path, branch: str, unit: str) -> dict | None:
     return None
 
 
-def prepare_unit(repo: Path, branch: str, spec: dict, view_root: Path, model: str) -> dict:
-    """単位の文脈（前置きと本文）と入力指紋を決定的に作り、.atlas-work/ に置く（#17・#14）。"""
+def prepare_unit(repo: Path, branch: str, spec: dict, view_root: Path, model: str, cfg: dict[str, str]) -> dict:
+    """単位の文脈（前置きと本文）と入力指紋を決定的に作り、.atlas-work/ に置く（#17・#14）。秘密は伏せる（#27）。"""
     prefix = atlas_unit.build_prefix(repo, spec)
     summaries: dict[str, dict] = {}
     dep_hashes: dict[str, str] = {}
@@ -883,6 +898,11 @@ def prepare_unit(repo: Path, branch: str, spec: dict, view_root: Path, model: st
         summaries[dep] = {"title": out.get("title", ""), "summary": out.get("summary", "")}
         dep_hashes[dep] = atlas_unit.sha256_text(atlas_unit.canonical(out))
     body, meta = atlas_unit.build_body(spec, view_root, summaries)
+    prefix, prefix_red = atlas_unit.redact(prefix, scan_text(cfg, prefix))
+    body, body_red = atlas_unit.redact(body, scan_text(cfg, body))
+    meta["redactions"] = [{**r, "where": "prefix"} for r in prefix_red] + [
+        {**r, "where": "body", "source": body_source(body, r["line"])} for r in body_red
+    ]
     lock_path = repo / LOCK_FILE
     lock = json.loads(lock_path.read_text(encoding="utf-8")) if lock_path.is_file() else None
     fp, parts = atlas_unit.fingerprint(prefix, body, spec, lock, dep_hashes, model)
@@ -941,6 +961,18 @@ def write_unit_outputs(repo: Path, branch: str, spec: dict, output: dict, view_r
     return item_id
 
 
+def require_snapshot(repo: Path, branch: str, source: Path) -> None:
+    """解析対象が走行の断面のままか（同じ断面から同じ結果を作るため。動いていたら新しい走行で扱う）。"""
+    run_json = repo / "runs" / run_id(branch) / "run.json"
+    if not run_json.is_file():
+        return
+    expected = json.loads(run_json.read_text(encoding="utf-8")).get("source_commit", "")
+    if expected and source_snapshot(source) != expected:
+        raise InputError(
+            f"解析対象の HEAD が走行の断面（{expected[:7]}）と違います。新しい走行（update）で扱ってください"
+        )
+
+
 def cmd_ask(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
@@ -959,8 +991,11 @@ def cmd_ask(args: argparse.Namespace) -> int:
         raise InputError("--prompt-file か --unit-file のどちらかを渡してください")
     if unit and not spec and unit_status(unit_records(repo, branch)).get(unit) == "done" and not args.redo:
         raise InputError(f"単位 {unit} はもう終わっています（作り直すときは --redo）")
+    if unit and not args.redo and unit_state(all_unit_records(repo, unit)).get("gen") == "held":
+        raise InputError(f"単位 {unit} は保留です（キューで決めてから --redo で作り直す）")
     source = Path(native_path(cfg["SOURCE_PATH"])).resolve()
     view_root = Path(native_path(spec["view_root"])).resolve() if spec and spec.get("view_root") else source
+    require_snapshot(repo, branch, source)
     add_dirs = list(dict.fromkeys([source, view_root, repo, *(Path(d).resolve() for d in args.add_dir)]))
     for d in add_dirs:
         reason = unsafe_reason(d)
@@ -972,16 +1007,24 @@ def cmd_ask(args: argparse.Namespace) -> int:
     ctx: dict = {}
     if spec:
         try:
-            ctx = prepare_unit(repo, branch, spec, view_root, model)
+            ctx = prepare_unit(repo, branch, spec, view_root, model, cfg)
         except atlas_unit.UnitError as e:
             raise InputError(str(e)) from e
-        same = [r for r in all_unit_records(repo, unit) if r.get("status") == "done"]
-        if not args.redo and same and same[-1].get("input_fingerprint") == ctx["fingerprint"]:
+        st = unit_state(all_unit_records(repo, unit))
+        if (
+            not args.redo
+            and st.get("gen") == "done"
+            and st.get("verify") != "rejected"
+            and st.get("fp") == ctx["fingerprint"]
+        ):
             print(f"skip {unit}（入力指紋が前回と同じ: {ctx['fingerprint'][:12]}）")
             return 0
         extra = ["--append-system-prompt-file", str(ctx["prefix_path"])]
         extra += ["--json-schema", atlas_unit.canonical(atlas_unit.ITEM_SCHEMA)]
         prompt = (prompt + "\n\n" if prompt else "") + ctx["body"]
+    else:
+        prompt, red = atlas_unit.redact(prompt, scan_text(cfg, prompt))  # 秘密は伏せてから送る（#27）
+        ctx = {"meta": {"redactions": red}} if red else {}
     with tempfile.TemporaryDirectory(prefix="atlas-session-") as workdir:
         proc = subprocess.run(
             [*claude_argv(cfg, add_dirs, model), *extra],
@@ -995,14 +1038,13 @@ def cmd_ask(args: argparse.Namespace) -> int:
     result, retries = parse_stream(proc.stdout)
     status, error, resets_at = classify(result, retries, proc.returncode)
     output = (result or {}).get("structured_output")
+    stage1 = ""
     if spec and status == "done":
-        problems = (
-            ["structured_output がありません"]
-            if output is None
-            else atlas_unit.validate(output, atlas_unit.ITEM_SCHEMA)
-        )
-        if not problems:
-            problems = atlas_unit.check_refs(output, ctx["meta"]["sources"], view_root)
+        try:
+            problems = atlas_unit.stage1_problems(output, spec, ctx["meta"]["sources"], view_root)
+        except atlas_unit.UnitError as e:
+            raise InputError(str(e)) from e
+        stage1 = "fail" if problems else "pass"
         if problems:
             status, error = "invalid", "; ".join(problems[:5])
     record = {
@@ -1019,8 +1061,15 @@ def cmd_ask(args: argparse.Namespace) -> int:
         "context_sha256": ctx.get("context_sha256") or args.context_sha256 or "",
         "input_fingerprint": ctx.get("fingerprint") or args.input_fingerprint or "",
         "truncated": bool(ctx.get("meta", {}).get("truncated")),
+        "redactions": ctx.get("meta", {}).get("redactions", []),
+        "stage1": stage1,
+        "phase": "generate",
         "at": now_iso(),
     }
+    if status == "invalid" and unit:
+        held = hold_reason(all_unit_records(repo, unit), record, cfg)
+        if held:
+            record.update(status="held", error=f"{held}: {error}")
     if status == "done":
         if spec:
             record["item_id"] = write_unit_outputs(repo, branch, spec, output, view_root, model)
@@ -1034,6 +1083,10 @@ def cmd_ask(args: argparse.Namespace) -> int:
     path = append_unit(repo, branch, record)
     git(repo, "add", str(path.relative_to(repo)))
     git(repo, "commit", "-q", "-m", f"atlas: {status} at unit {unit or '-'} ({error[:60]})")
+    if record["status"] == "held":
+        hold_unit(repo, branch, unit, record["error"])
+        print(f"HELD 単位 {unit} を保留にしました（キューに積みました）: {record['error']}", file=sys.stderr)
+        return EXIT_INVALID
     if status == "invalid":
         print(f"INVALID 単位 {unit} の出力が検査に合いません（やり直す）: {error}", file=sys.stderr)
         return EXIT_INVALID
@@ -1066,6 +1119,353 @@ def cmd_units_order(args: argparse.Namespace) -> int:
     for prefix_sha, unit, path in sorted(rows):
         print(f"{prefix_sha[:12]}\t{unit}\t{path}")
     return 0
+
+
+def body_source(body: str, line: int) -> str:
+    """本文の行番号から、解析対象の path:行 を引く（伏せ字の位置を検証役と記録に渡すため）。"""
+    lines = body.splitlines()
+    path = ""
+    for i, text in enumerate(lines[:line], 1):
+        m = re.match(r"^### (.+):\d+-\d+$", text)
+        if m:
+            path = m.group(1)
+        m2 = re.match(r"^\s*(\d+)\| ", text)
+        if i == line and m2 and path:
+            return f"{path}:{m2.group(1)}"
+    return ""
+
+
+def scan_text(cfg: dict[str, str], text: str) -> list[dict]:
+    """秘密情報の検査（#27）。検査器が無ければ送らない（fail-closed）。"""
+    if not text:
+        return []
+    scanner = os.environ.get("ATLAS_SECRET_SCANNER") or cfg.get("ATLAS_SECRET_SCANNER", "gitleaks")
+    if scanner == "builtin":
+        return atlas_unit.builtin_scan(text)
+    cmd = shlex.split(scanner)
+    if not cmd or not shutil.which(cmd[0]):
+        raise InputError(f"秘密情報の検査器が見つかりません: {scanner}（送らずに止めます。#27）")
+    with tempfile.TemporaryDirectory(prefix="atlas-scan-") as tmp:
+        report = Path(tmp) / "report.json"
+        proc = subprocess.run(
+            [*cmd, "stdin", "--no-banner", "--report-format", "json", "--report-path", str(report), "--exit-code", "7"],
+            input=text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        if proc.returncode == 0:
+            return []
+        if proc.returncode != 7 or not report.is_file():
+            raise InputError(f"秘密情報の検査が失敗しました（exit {proc.returncode}）: {proc.stderr.strip()[:200]}")
+        found = json.loads(report.read_text(encoding="utf-8") or "[]")
+    return [
+        {"rule": f.get("RuleID", "secret"), "secret": f.get("Secret", ""), "line": int(f.get("StartLine", 1))}
+        for f in found
+    ]
+
+
+def unit_state(records: list[dict]) -> dict:
+    """単位の記録を畳む: 生成（gen）と、その後の検証（verify）の最後の状態、入力指紋（fp）。"""
+    state: dict = {}
+    for r in records:
+        if r.get("phase", "generate") == "verify":
+            state["verify"] = r["status"]
+        else:
+            state["gen"] = r["status"]
+            if r["status"] == "done":
+                state["fp"] = r.get("input_fingerprint", "")
+                state.pop("verify", None)
+    return state
+
+
+def unit_finished(st: dict, cfg: dict[str, str]) -> bool:
+    if st.get("gen") == "held":
+        return True
+    if st.get("gen") != "done":
+        return False
+    return cfg.get("ATLAS_VERIFY", "required") != "required" or st.get("verify") == "verified"
+
+
+def hold_reason(records: list[dict], current: dict, cfg: dict[str, str]) -> str:
+    """やり直しの上限（#16）: 合格の後の失敗（1 段目・検証役）が上限に達したか、同じ誤りが続いたら保留にする。"""
+    failures: list[dict] = []
+    for r in records:
+        if r["status"] in ("verified", "held"):
+            failures = []
+        elif r["status"] in ("invalid", "rejected"):
+            failures.append(r)
+    failures.append(current)
+    limit = int(cfg.get("ATLAS_MAX_TRIES", "3"))
+    if len(failures) >= limit:
+        return f"{len(failures)} 回合わなかった"
+    if len(failures) >= 2 and failures[-1].get("error") == failures[-2].get("error"):
+        return "同じ誤りが続いた"
+    return ""
+
+
+def hold_unit(repo: Path, branch: str, unit: str, reason: str) -> None:
+    """保留にした単位を、未検証のキューに積む（走行は止めない）。"""
+    base = own_dir(repo)
+    subject = f"単位 {unit} が検査に合わず保留になった"
+    qid = queue_id("verification", subject, unit)
+    if qid in queue_items(queue_events(repo, "verification", base)):
+        return
+    event = {
+        "op": "add",
+        "id": qid,
+        "kind": "verification",
+        "subject": subject,
+        "candidates": ["作り直す（--redo）", "範囲から外す"],
+        "recommendation": "",
+        "evidence": [reason[:300]],
+        "unit": unit,
+        "run": branch,
+        "at": now_iso(),
+    }
+    append_event(base, "verification", event)
+    path = base / QUEUE_FILES["verification"]
+    git(repo, "add", str(path.relative_to(repo)))
+    git(repo, "commit", "-q", "-m", f"atlas: hold unit {unit}")
+
+
+def cmd_check_unit(args: argparse.Namespace) -> int:
+    """1 段目の検査だけを走らせる（#16）。ファイルは書かず、標準出力と終了コードで返す。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    branch = working_run(repo, load_state(repo))
+    try:
+        spec = atlas_unit.load_spec(Path(args.unit_file))
+    except (atlas_unit.UnitError, json.JSONDecodeError) as e:
+        raise InputError(str(e)) from e
+    source = Path(native_path(cfg["SOURCE_PATH"])).resolve()
+    view_root = Path(native_path(spec["view_root"])).resolve() if spec.get("view_root") else source
+    output = (
+        json.loads(Path(args.output).read_text(encoding="utf-8"))
+        if args.output
+        else find_output(repo, branch, spec["unit"])
+    )
+    body, meta = atlas_unit.build_body(spec, view_root, {})
+    try:
+        problems = atlas_unit.stage1_problems(output, spec, meta["sources"], view_root)
+    except atlas_unit.UnitError as e:
+        raise InputError(str(e)) from e
+    for problem in problems:
+        print(problem)
+    if not problems:
+        print(f"ok {spec['unit']} は 1 段目の検査に合格")
+    return 1 if problems else 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    """検証役（#37）。1 段目に合格した単位だけを、生成役の文脈を見せずに確かめる。
+
+    読めるのは解析対象と構成ビューだけ（調査リポジトリは渡さない）。
+    """
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    state = load_state(repo)
+    branch = working_run(repo, state)
+    try:
+        spec = atlas_unit.load_spec(Path(args.unit_file))
+    except (atlas_unit.UnitError, json.JSONDecodeError) as e:
+        raise InputError(str(e)) from e
+    unit = spec["unit"]
+    records = all_unit_records(repo, unit)
+    st = unit_state(records)
+    if st.get("gen") != "done":
+        raise InputError(
+            f"単位 {unit} は 1 段目に合格していないので、検証役に回しません（いまは {st.get('gen') or '未生成'}）"
+        )
+    if st.get("verify") == "verified" and not args.redo:
+        print(f"skip {unit}（検証済み）")
+        return 0
+    base = own_dir(repo)
+    item_id = make_id("aik", spec["part"], spec["key"])
+    item = next(
+        (
+            p
+            for p in (
+                base / "ai-knowledge" / "items" / spec["part"] / f"{item_id}.md",
+                repo / "ai-knowledge" / "items" / spec["part"] / f"{item_id}.md",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    if item is None:
+        raise InputError(f"単位 {unit} の項目がありません: {item_id}")
+    source = Path(native_path(cfg["SOURCE_PATH"])).resolve()
+    view_root = Path(native_path(spec["view_root"])).resolve() if spec.get("view_root") else source
+    add_dirs = list(dict.fromkeys([source, view_root]))  # 調査リポジトリ（生成役の文脈と記録）は読ませない
+    for d in add_dirs:
+        reason = unsafe_reason(d)
+        if reason:
+            raise InputError(f"{reason}。確認なしに走りうるので、ここを読ませて呼びません")
+    prompt_path = repo / spec["verifier_prompt"] if spec.get("verifier_prompt") else None
+    instructions = prompt_path.read_text(encoding="utf-8") if prompt_path else atlas_unit.DEFAULT_VERIFIER_PROMPT
+    text = item.read_text(encoding="utf-8")
+    prompt = f"{instructions}\n\n# 確かめる項目\n\n{text}"
+    prompt, red = atlas_unit.redact(prompt, scan_text(cfg, prompt))
+    model = args.model or cfg.get("ATLAS_VERIFIER_MODEL", "") or cfg.get("ATLAS_MODEL", "")
+    with tempfile.TemporaryDirectory(prefix="atlas-verify-") as workdir:
+        proc = subprocess.run(
+            [*claude_argv(cfg, add_dirs, model), "--json-schema", atlas_unit.canonical(atlas_unit.VERDICT_SCHEMA)],
+            cwd=workdir,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=claude_env(cfg),
+        )
+    result, retries = parse_stream(proc.stdout)
+    status, error, resets_at = classify(result, retries, proc.returncode)
+    verdict = (result or {}).get("structured_output")
+    if status == "done":
+        problems = (
+            ["structured_output がありません"]
+            if verdict is None
+            else atlas_unit.validate(verdict, atlas_unit.VERDICT_SCHEMA)
+        )
+        if problems:
+            status, error = "paused", "verifier-output: " + "; ".join(problems[:3])  # 検証役の不調は単位の失敗にしない
+        else:
+            status = "verified" if verdict["verdict"] == "pass" else "rejected"
+            error = "; ".join(f"{x['fact']}: {x['reason']}" for x in verdict["problems"])[:500]
+    record = {
+        "unit": unit,
+        "phase": "verify",
+        "status": status,
+        "error": error,
+        "resets_at": resets_at,
+        "model": model,
+        "cost_usd": (result or {}).get("total_cost_usd"),
+        "usage": (result or {}).get("usage"),
+        "session_id": (result or {}).get("session_id", ""),
+        "input_fingerprint": st.get("fp", ""),
+        "redactions": red,
+        "at": now_iso(),
+    }
+    if status == "rejected":
+        held = hold_reason(records, record, cfg)
+        if held:
+            append_unit(repo, branch, record)
+            gen_hold = {**record, "phase": "generate", "status": "held", "error": f"{held}: {error}"}
+            path = append_unit(repo, branch, gen_hold)
+            git(repo, "add", str(path.relative_to(repo)))
+            git(repo, "commit", "-q", "-m", f"atlas: verify {unit} rejected, held")
+            hold_unit(repo, branch, unit, gen_hold["error"])
+            print(f"HELD 単位 {unit} を保留にしました: {error}", file=sys.stderr)
+            return EXIT_INVALID
+    path = append_unit(repo, branch, record)
+    if status in ("verified", "rejected"):
+        print(json.dumps({"unit": unit, "verdict": status, "problems": error}, ensure_ascii=False))
+        return 0 if status == "verified" else EXIT_INVALID
+    git(repo, "add", str(path.relative_to(repo)))
+    git(repo, "commit", "-q", "-m", f"atlas: verify {status} at unit {unit} ({error[:60]})")
+    if status == "paused":
+        run = state["runs"][branch]
+        run.update(status="paused", paused_at=now_iso(), resets_at=resets_at, reason=error, unit=unit)
+        save_state(repo, state)
+        print(f"PAUSED {error}: 検証役は {unit} を確かめられなかった。resume で続ける", file=sys.stderr)
+        return EXIT_PAUSED
+    print(f"FAILED {error}: 解析の提供元が断りました", file=sys.stderr)
+    return EXIT_REFUSED
+
+
+# ---- 調査用のゲート（#37） -------------------------------------------------------------------
+
+
+def source_lines_at(source: Path, commit: str, rel: str, cache: dict) -> list[str] | None:
+    key = (commit, rel)
+    if key not in cache:
+        proc = subprocess.run(
+            ["git", "-C", str(source), "show", f"{commit}:{rel}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        cache[key] = proc.stdout.splitlines() if proc.returncode == 0 else None
+    return cache[key]
+
+
+def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
+    """2 層のゲート（#37）。milestone・resume: 取り込む中身の検査。finish: それに加えて分母と判断待ち。"""
+    state = load_state(repo)
+    branch = current_branch(repo)
+    run = state["runs"].get(branch, {})
+    problems = list(check_ids(repo))  # ID の形・重複・参照の解決（G-AIK-DERIVED を広げたもの。#43）
+    run_json = repo / "runs" / run_id(branch) / "run.json"
+    snapshot = json.loads(run_json.read_text(encoding="utf-8")).get("source_commit", "") if run_json.is_file() else ""
+    source = Path(native_path(cfg["SOURCE_PATH"]))
+    cache: dict = {}
+    # 根拠の捏造 0・差分更新: 台帳の事実の根拠が、いまの断面で同じ中身のまま実在するか（ハッシュだけを書き換えない）。
+    ledger = repo / "facts" / "ledger.jsonl"
+    facts = (
+        [json.loads(x) for x in ledger.read_text(encoding="utf-8").splitlines() if x.strip()]
+        if ledger.is_file()
+        else []
+    )
+    presence_by_fact = {f["id"]: f.get("presence", "") for f in facts}
+    for f in facts:
+        for ref in f.get("refs", []):
+            if f.get("view"):
+                path = Path(f["view"]) / ref["path"]
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else None
+            else:
+                lines = source_lines_at(source, snapshot, ref["path"], cache) if snapshot else None
+            where = f"{f['id']} {ref['path']}:{ref['start']}-{ref['end']}"
+            if lines is None or int(ref["end"]) > len(lines) or int(ref["start"]) < 1:
+                problems.append(f"根拠が実在しません: {where}")
+            elif (
+                ref.get("sha256")
+                and atlas_unit.sha256_text("\n".join(lines[ref["start"] - 1 : ref["end"]])) != ref["sha256"]
+            ):
+                problems.append(f"根拠の中身が変わりました（作り直す）: {where}")
+    # 項目: 構成で変わる根拠を持つ項目に presence があるか（G-AIK-PRESENCE）。
+    for item in sorted((repo / "ai-knowledge").rglob("*.md")):
+        meta, _ = front_matter(item.read_text(encoding="utf-8"))
+        if any(presence_by_fact.get(x) for x in as_list(meta.get("derived-from"))) and not meta.get("presence"):
+            problems.append(f"presence がありません: {item.relative_to(repo).as_posix()}")
+    entry = repo / "ai-knowledge" / "AGENTS.md"
+    limit = int(cfg.get("ATLAS_ENTRY_MAX_LINES", "150"))
+    if entry.is_file() and len(entry.read_text(encoding="utf-8").splitlines()) > limit:
+        problems.append(f"入口が {limit} 行を超えています: ai-knowledge/AGENTS.md（G-AIK-SIZE）")
+    # 秘密情報: 束に入れる前に、成果物を検査する（#27）。
+    for folder in ("facts", "ai-knowledge", "human-knowledge"):
+        for path in sorted(p for p in (repo / folder).rglob("*") if p.is_file() and p.name != ".gitkeep"):
+            for finding in scan_text(cfg, path.read_text(encoding="utf-8", errors="replace")):
+                problems.append(
+                    f"秘密情報の疑い: {path.relative_to(repo).as_posix()}:{finding['line']}（{finding['rule']}）"
+                )
+    # この走行で終えた単位は、項目と出力がそろっている（閉じている）。
+    for r in unit_records(repo, branch):
+        if r.get("status") == "done" and r.get("item_id"):
+            if not list((repo / "ai-knowledge" / "items").glob(f"*/{r['item_id']}.md")):
+                problems.append(f"単位 {r['unit']} の項目がありません: {r['item_id']}")
+    if layer == "finish" and run.get("kind") in ("explore", "update", "audit"):
+        records = unit_records(repo, branch)
+        for spec_path in sorted((repo / "01-plan" / "units").glob("*.json")):
+            unit = json.loads(spec_path.read_text(encoding="utf-8")).get("unit", spec_path.stem)
+            st = unit_state(all_unit_records(repo, unit) or [r for r in records if r["unit"] == unit])
+            if not unit_finished(st, cfg):
+                where = (st.get("gen") or "未生成") + (f"・{st['verify']}" if st.get("verify") else "")
+                problems.append(f"未消化の単位: {unit}（{where}）")
+        open_ = [i for i in queue_items(queue_events(repo, "decision")).values() if i["resolution"] is None]
+        if open_:
+            problems.append(f"判断待ちが {len(open_)} 件残っています（queue list で確かめる）")
+    return problems
+
+
+def cmd_gate(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    problems = gate_problems(repo, load_config(repo), args.layer)
+    for problem in problems:
+        print(problem)
+    if not problems:
+        print(f"ok {args.layer} のゲートに合格")
+    return 1 if problems else 0
 
 
 # ---- 再開（#51） -----------------------------------------------------------------------------
@@ -1123,15 +1523,20 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
 
 def cmd_units_pending(args: argparse.Namespace) -> int:
+    """計画した単位のうち終わっていないものと、次にすること（generate か verify）を、計画の順に出す。"""
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
-    branch = working_run(repo, load_state(repo))
-    done = {u for u, st in unit_status(unit_records(repo, branch)).items() if st == "done"}
+    cfg = load_config(repo)
+    working_run(repo, load_state(repo))
     planned = [x.strip() for x in Path(args.plan).read_text(encoding="utf-8").splitlines()]
     seen: set[str] = set()
     for u in planned:
-        if u and not u.startswith("#") and u not in done and u not in seen:
-            seen.add(u)
-            print(u)
+        if not u or u.startswith("#") or u in seen:
+            continue
+        seen.add(u)
+        st = unit_state(all_unit_records(repo, u))
+        if unit_finished(st, cfg):
+            continue
+        print(f"{u}\t{'verify' if st.get('gen') == 'done' else 'generate'}")
     return 0
 
 
@@ -1504,6 +1909,21 @@ def build_parser() -> argparse.ArgumentParser:
     ident.add_argument("--key", required=True, help="鍵（例: module:src/pay、fact:src/pay/charge.c:charge）")
     ident.set_defaults(func=cmd_id)
     with_repo(sub.add_parser("check-ids", help="ID の重複と参照の解決")).set_defaults(func=cmd_check_ids)
+
+    cu = with_repo(sub.add_parser("check-unit", help="単位の出力に 1 段目の検査をかける（書かない）"))
+    cu.add_argument("--unit-file", required=True)
+    cu.add_argument("--output", help="検査する構造化出力（JSON）。既定は記録にある最新の出力")
+    cu.set_defaults(func=cmd_check_unit)
+
+    vf = with_repo(sub.add_parser("verify", help="検証役: 1 段目に合格した単位を確かめる"))
+    vf.add_argument("--unit-file", required=True)
+    vf.add_argument("--model")
+    vf.add_argument("--redo", action="store_true", help="検証済みでも確かめ直す")
+    vf.set_defaults(func=cmd_verify)
+
+    gt = with_repo(sub.add_parser("gate", help="調査用のゲート（2 層）"))
+    gt.add_argument("layer", choices=["milestone", "finish", "resume"])
+    gt.set_defaults(func=cmd_gate)
     return p
 
 

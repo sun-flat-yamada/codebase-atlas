@@ -44,7 +44,14 @@ class DevcontainerTest(unittest.TestCase):
         self.assertEqual(_arg("GRAPHIFY_REF"), atlas_graph.GRAPHIFY_TESTED_REF)
 
     def test_versions_are_pinned(self) -> None:
-        for name in ("LLVM_VERSION", "NODE_VERSION", "TYPESCRIPT_VERSION", "TS_LANGUAGE_SERVER_VERSION", "UV_VERSION"):
+        for name in (
+            "LLVM_VERSION",
+            "NODE_VERSION",
+            "TYPESCRIPT_VERSION",
+            "TS_LANGUAGE_SERVER_VERSION",
+            "UV_VERSION",
+            "GITLEAKS_VERSION",
+        ):
             with self.subTest(name=name):
                 value = _arg(name)
                 self.assertRegex(value, r"^\d+(\.\d+)*$", f"{name} は版番号で固定する（latest などにしない）")

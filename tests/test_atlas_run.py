@@ -30,6 +30,8 @@ GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_CONFIG_NOSYSTEM": "1",
     "ATLAS_TODAY": "20261219",
+    # 秘密情報の検査は、テストでは組み込みの型を使う（本番の既定は gitleaks。無ければ止まる）
+    "ATLAS_SECRET_SCANNER": "builtin",
 }
 
 
@@ -161,11 +163,11 @@ class MainlineTest(RunnerCase):
         self.finish_setup_and_plan()
         self.assertEqual(self.r("start", "explore")[0], 0)
         explore = self.branch()
-        self.commit("facts/ledger.jsonl", '{"id":"F-1"}\n')
+        self.commit("human-knowledge/overview.md", "# 全体像\n")
         rc, _, err = self.r("milestone", "--note", "first unit")
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.branch(), explore)  # 走行は続く
-        self.assertTrue(sh(self.repo, "git", "show", "atlas/legacy:facts/ledger.jsonl"))
+        self.assertTrue(sh(self.repo, "git", "show", "atlas/legacy:human-knowledge/overview.md"))
         subject = sh(self.repo, "git", "log", "-1", "--format=%s", "atlas/legacy")
         self.assertEqual(subject, f"atlas: milestone {explore}")
         self.assertEqual(self.r("check-mainline")[0], 0)
@@ -379,7 +381,7 @@ class UsageTest(AskCase):
         plan = self.tmp / "units.txt"
         plan.write_text("# 単位\na\nb\nc\nb\n", encoding="utf-8")
         rc, out, _ = run("units", "pending", "--repo", str(self.repo), "--plan", str(plan))
-        self.assertEqual((rc, out.split()), (0, ["b", "c"]))
+        self.assertEqual((rc, out.splitlines()), (0, ["a\tverify", "b\tgenerate", "c\tgenerate"]))
 
 
 class ResumeTest(AskCase):
