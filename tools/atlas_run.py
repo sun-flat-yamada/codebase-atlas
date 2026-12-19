@@ -657,7 +657,8 @@ def claude_argv(cfg: dict[str, str], add_dirs: list[Path], model: str) -> list[s
         argv += ["--model", model]
     for d in add_dirs:
         argv += ["--add-dir", str(d)]
-    argv += ["--allowedTools", *cfg.get("ATLAS_ALLOWED_TOOLS", DEFAULT_ALLOWED_TOOLS).split()]
+    # 公式文書の書き方（"Read,Grep,Glob"）で 1 つの引数にまとめる。
+    argv += ["--allowedTools", ",".join(cfg.get("ATLAS_ALLOWED_TOOLS", DEFAULT_ALLOWED_TOOLS).split())]
     return argv
 
 

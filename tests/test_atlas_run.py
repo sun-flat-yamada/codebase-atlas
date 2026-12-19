@@ -287,7 +287,7 @@ class AskTest(RunnerCase):
         self.assertFalse(got["key"])
         self.assertEqual(got["stdin"], "要約して")
         self.assertIn("--permission-mode", got["argv"])
-        self.assertEqual(got["argv"][-3:], ["Read", "Grep", "Glob"])
+        self.assertEqual(got["argv"][-2:], ["--allowedTools", "Read,Grep,Glob"])
         # 作業ディレクトリは解析対象でも調査リポジトリでもない
         cwd = Path(got["cwd"]).resolve()
         self.assertNotEqual(cwd, self.source.resolve())
