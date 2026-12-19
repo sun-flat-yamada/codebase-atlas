@@ -1687,15 +1687,24 @@ def discard_partial(repo: Path) -> None:
 
 
 def all_unit_records(repo: Path, unit: str) -> list[dict]:
-    """これまでの走行すべてと、いまの区画の記録から、ある単位の記録を集める。"""
+    """これまでの走行すべてと、いまの区画の記録から、ある単位の記録を集める（記録した時刻の順）。"""
+    return [r for r in all_records(repo) if r.get("unit") == unit]
+
+
+def all_records(repo: Path) -> list[dict]:
+    """これまでの走行すべてと、いまの区画の単位の記録を、記録した時刻の順に（#20）。
+
+    走行のフォルダ名（種類-日付-断面）の順は時刻の順ではない（update-… が後の explore-… より後に並ぶ）。
+    同じ時刻の記録は、ファイルに書いた順を保つ。
+    """
     paths = sorted(repo.glob("runs/*/units.jsonl"))
     own = own_dir(repo) / "units.jsonl"
     if own.is_file() and own not in paths:
         paths.append(own)
     out: list[dict] = []
     for path in paths:
-        out += [r for r in (json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip())]
-    return [r for r in out if r.get("unit") == unit]
+        out += [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return sorted(out, key=lambda r: str(r.get("at", "")))
 
 
 def find_output(repo: Path, branch: str, unit: str) -> dict | None:
@@ -2457,7 +2466,9 @@ def cmd_plan_measure(args: argparse.Namespace) -> int:
     previous = (
         [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()] if path.is_file() else []
     )
-    result = atlas_plan.measure(model, part_edges, unit_records(repo, branch), unit_parts, previous, args.milestone)
+    result = atlas_plan.measure(
+        model, part_edges, unit_records(repo, branch), unit_parts, previous, args.milestone, all_records(repo)
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8", newline="\n") as f:
         f.write(dumps_line({**result, "run": branch, "at": now_iso()}) + "\n")
