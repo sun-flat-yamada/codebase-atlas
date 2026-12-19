@@ -87,6 +87,20 @@ class RuleNumberingTest(unittest.TestCase):
         self.assertEqual(int(out.stdout.strip()), max(numbers) + 1)
         self.assertIn("<!-- ENTRIES END -->", rules)
 
+    def test_investigation_rule_numbers_are_unique_and_every_reference_resolves(self):
+        rules = (ROOT / "docs" / "investigation" / "rules.md").read_text("utf-8")
+        numbers = re.findall(r"^## IV-(\d+):", rules, re.M)
+        self.assertEqual(len(numbers), len(set(numbers)), "IV の番号が重複しています")
+        defined = {f"IV-{n}" for n in numbers}
+        tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files"], capture_output=True, text=True, check=True)
+        missing = set()
+        for rel in tracked.stdout.splitlines():
+            if not rel.endswith((".md", ".py", ".sh")):
+                continue
+            text = (ROOT / rel).read_text("utf-8", errors="replace")
+            missing |= {(rel, ref) for ref in re.findall(r"\bIV-\d+\b", text) if ref not in defined}
+        self.assertEqual(sorted(missing), [])  # 参照の閉包（規約の台帳に無い番号を指さない）
+
     def test_next_id_fails_closed_without_the_ledger(self):
         with tempfile.TemporaryDirectory() as tmp:
             for name in ("next-id.sh", "pipeline.md", "playbook.md"):
