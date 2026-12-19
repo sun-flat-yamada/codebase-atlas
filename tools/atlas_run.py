@@ -499,6 +499,8 @@ ATLAS_BUNDLE_LOCATION=
 # 使う Playbook（playbooks/<名前>/ か、そのディレクトリのパス。空なら使わない。#45）。
 # gate-snippets.sh を仕様生成ワークフローと同じ呼び方（bash gate-snippets.sh <ep|bnd|mod|list-ep|…> <解析対象>）で呼ぶ。
 ATLAS_PLAYBOOK={playbook}
+# Playbook に渡す値は PLAYBOOK_<名前> で書く（例: PLAYBOOK_SCAN_EXCLUDE='/generated/'）。
+# 仕様生成ワークフローの gate-config.env に当たる設定で、Playbook の gate-snippets.sh の冒頭に名前がある（#21）。
 """
 
 LESSONS_TEMPLATE = """# この解析対象の教訓（LL-N）
@@ -2298,15 +2300,53 @@ def cmd_plan_measure(args: argparse.Namespace) -> int:
     return 1 if result["triggers"] else 0
 
 
+PLAYBOOK_ENV_PREFIX = "PLAYBOOK_"
+LINE_SUFFIX_RE = re.compile(r":\d+(?:-\d+)?$")
+
+
+def playbook_env(cfg: dict[str, str]) -> dict[str, str]:
+    """Playbook に渡す環境変数。atlas.config.env の PLAYBOOK_<名前> を <名前> で渡す（例: PLAYBOOK_SCAN_EXCLUDE）。
+
+    Playbook は値が環境に無いと、仕様生成ワークフローの置き場（../00-ingestion/gate-config.env）を読みにいく。
+    調査の置き場にはそれが無いので、除外の設定などはここから渡す（#21）。
+    """
+    env = dict(os.environ)
+    for key, value in cfg.items():
+        if key.startswith(PLAYBOOK_ENV_PREFIX) and len(key) > len(PLAYBOOK_ENV_PREFIX):
+            env[key[len(PLAYBOOK_ENV_PREFIX) :]] = value
+    return env
+
+
 def playbook_list(cfg: dict[str, str], sub: str) -> list[str]:
-    """Playbook の gate-snippets.sh を、仕様生成ワークフローと同じ呼び方で呼ぶ（#45）。"""
+    """Playbook の gate-snippets.sh の一覧（list-ep など）から、解析対象のファイルのパスを取り出す（#45・#21）。
+
+    Playbook の一覧は、パスだけの行のものと、種類・名前・場所（path:行）などのタブ区切りのものがある。
+    行ごとに、列のうち解析対象に実在するファイルを指す最初のもの（:行 や先頭の ./ は外す）を取る。無い行は使わない。
+    """
     script = playbook_dir(cfg) / "gate-snippets.sh"
     if not script.is_file():
         return []
-    source = str(source_dir(cfg))
-    out = subprocess.run(["bash", str(script), sub, source], capture_output=True, text=True, encoding="utf-8").stdout
-    prefix = str(Path(source).resolve()) + "/"
-    return [line.strip().replace(prefix, "") for line in out.splitlines() if line.strip()]
+    source = source_dir(cfg)
+    out = subprocess.run(
+        ["bash", str(script), sub, str(source)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=playbook_env(cfg),
+    ).stdout
+    prefixes = (str(source.resolve()) + "/", str(source) + "/", "./")
+    paths: list[str] = []
+    for line in out.splitlines():
+        for field in line.split("\t"):
+            rel = LINE_SUFFIX_RE.sub("", field.strip())
+            for prefix in prefixes:
+                if rel.startswith(prefix):
+                    rel = rel[len(prefix) :]
+            if rel and not rel.startswith(("/", "..")) and (source / rel).is_file():
+                if rel not in paths:
+                    paths.append(rel)
+                break
+    return paths
 
 
 def playbook_dir(cfg: dict[str, str]) -> Path:
@@ -2323,7 +2363,11 @@ def playbook_count(cfg: dict[str, str], sub: str) -> str:
     if not script.is_file():
         return "unknown"
     out = subprocess.run(
-        ["bash", str(script), sub, str(source_dir(cfg))], capture_output=True, text=True, encoding="utf-8"
+        ["bash", str(script), sub, str(source_dir(cfg))],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=playbook_env(cfg),
     ).stdout.split()
     return out[0] if out else "unknown"
 
