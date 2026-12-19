@@ -173,7 +173,11 @@ class VerifierTest(GateCase):
         self.assertEqual(rc, 0, err)
         call = self.calls()[-1]
         dirs = [call["argv"][i + 1] for i, a in enumerate(call["argv"]) if a == "--add-dir"]
-        self.assertEqual([Path(d).resolve() for d in dirs], [self.source.resolve()])  # 調査リポジトリは読ませない
+        self.assertEqual(len(dirs), 1)
+        export = Path(dirs[0])
+        self.assertNotEqual(export.resolve(), self.source.resolve())  # 作業ツリーそのものは渡さない
+        self.assertTrue((export / "src" / "net.c").is_file())
+        self.assertFalse((export / atlas_run.ATLAS_DIR).exists())  # 調査の置き場（以前の成果）は読ませない
         self.assertIn("確かめる項目", call["stdin"])
         self.assertEqual(atlas_run.unit_state(self.unit_records()).get("verify"), "verified")
         self.assertIn("skip", self.r("verify", "--unit-file", str(spec))[1])
@@ -232,8 +236,7 @@ class GateTest(GateCase):
         self.commit_all("unit")
         self.assertEqual(self.r("finish")[0], 0)
         # 根拠に関係の無いファイルだけが変わった断面: 作り直さずに取り込める
-        (self.source / "src" / "main.c").write_text("int main(void) { return 2; }\n", encoding="utf-8")
-        sh(self.source, "git", "commit", "-q", "-am", "main")
+        self.team_commit("src/main.c", "int main(void) { return 2; }\n")
         os.environ["ATLAS_TODAY"] = "20261220"
         self.assertEqual(self.r("start", "update")[0], 0)
         calls = len(self.calls())
@@ -243,8 +246,7 @@ class GateTest(GateCase):
         self.assertEqual(self.r("abandon", "--reason", "next")[0], 0)
         # 根拠の行が変わった断面: 作り直すまで取り込めない
         text = (self.source / "src" / "net.c").read_text("utf-8").replace("return fd > 0;", "return fd >= 0;")
-        (self.source / "src" / "net.c").write_text(text, encoding="utf-8")
-        sh(self.source, "git", "commit", "-q", "-am", "net")
+        self.team_commit("src/net.c", text)
         os.environ["ATLAS_TODAY"] = "20261221"
         self.assertEqual(self.r("start", "update")[0], 0)
         rc, out, _ = self.r("gate", "milestone")

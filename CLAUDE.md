@@ -42,22 +42,26 @@ reverse-spec-flow v2.2.1 を基に、**コードベースの解析手段とし�
 解析対象ソースは**コピーも変更もしない**（参照専用）。
 
 ```bash
-python3 tools/atlas_run.py init <解析対象ソースのパス> <名前>   # 調査リポジトリ <source>-atlas/ と初期化 1 段目のブランチ
-python3 tools/atlas_run.py start plan|explore|update|audit    # 調査リポジトリの中で（または --repo）。本線 atlas/<名前> から解析用ブランチを切る
-python3 tools/atlas_run.py milestone | finish | check-mainline
+python3 tools/atlas_run.py init <解析対象ソースのパス> <名前>   # 解析対象に codebase-atlas/ を導入し、初期化 1 段目のブランチ
+python3 tools/atlas_run.py upgrade-tool <解析対象ソースのパス>  # 導入したツールの写しを入れ替える
+# ここから先は解析対象の中の写し（codebase-atlas/tool/tools/atlas_run.py）で
+python3 codebase-atlas/tool/tools/atlas_run.py start plan|explore|update|audit   # 本線 atlas/<名前> から解析用ブランチを切る
+python3 codebase-atlas/tool/tools/atlas_run.py milestone | finish | sync | check-mainline
 ```
 
-`atlas_run.py init` は解析対象の隣に `<source>-atlas/`（本線 `atlas/<名前>`）を作る。解析は `run/<名前>/<種類>-<日付>-<断面>` の
-ブランチで行い、本線へはマージコミットでだけ取り込む。解析対象はやはり**コピーも変更もしない**。
+`atlas_run.py init` は解析対象のリポジトリに本線 `atlas/<名前>` を切り、`codebase-atlas/`（ツールの写し・設定・成果）を置く。
+**調査の正本は解析対象のリポジトリに残し、このリポジトリには解析対象に固有の情報（成果・設定・状態）を一切置かない**
+（`.gitignore` の `/codebase-atlas/` と `tests/test_no_target_data.py` が守る。#65）。解析は `run/<名前>/<種類>-<日付>-<断面>` の
+ブランチで行い、本線へはマージコミットでだけ取り込む。解析対象のコードは**変更しない**（`codebase-atlas/` の外を変えた走行はゲートが止める）。
 
 ## 決定的に重要な役割分担（セッション境界）
 
-**このリポジトリで行うのは init.sh・`atlas_run.py init` の実行（STEP 1）まで。** 実際の仕様書生成作業（Phase 0〜4）は
+**このリポジトリで行うのは init.sh・`atlas_run.py init`／`upgrade-tool` の実行（STEP 1）まで。** 実際の仕様書生成作業（Phase 0〜4）は
 生成された `<source>-spec/`（ルート。`spec-extraction/` で開かない）を開いて**別セッション**で行う。ここで解析作業を始めてはいけない。
 
 生成される構造:
 ```
-<source>/                    解析対象（参照専用・変更しない・コピーしない）
+<source>/                    解析対象（参照専用・変更しない・コピーしない。調査ワークフローは codebase-atlas/ だけを足す）
 <source>-spec/               ★init.sh が作る独立 git リポジトリ (branch: spec/<spec-name>)
   ├── specs/                 成果物: overview / modules / api / data / behavior
   └── spec-extraction/       作業アセット (AGENTS.md, pipeline-procedure.md, 00-ingestion 〜 03-audit, worklog, docs/)
