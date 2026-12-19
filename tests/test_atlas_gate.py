@@ -180,6 +180,9 @@ class VerifierTest(GateCase):
         self.assertFalse((export / atlas_run.ATLAS_DIR).exists())  # 調査の置き場（以前の成果）は読ませない
         self.assertIn("確かめる項目", call["stdin"])
         self.assertEqual(atlas_run.unit_state(self.unit_records()).get("verify"), "verified")
+        verify = [r for r in self.unit_records() if r.get("phase") == "verify"][-1]
+        self.assertEqual(verify["metrics"]["input_tokens"], 5)  # 検証役の利用量も同じ形で残る（#18）
+        self.assertTrue(verify["metrics"]["usage_reported"])
         self.assertIn("skip", self.r("verify", "--unit-file", str(spec))[1])
 
     def test_rejection_sends_the_unit_back(self):
