@@ -8,6 +8,16 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Investigation runner `tools/atlas_run.py` (#49), the entry point of the codebase investigation workflow:
+  `init` creates `<source>-atlas/` next to the target (mainline `atlas/<name>`) and opens the first setup
+  branch; `start` cuts `run/<name>/<kind>-<date>-<sha7>` from the mainline and records the snapshot, the
+  configuration lock, the plan, tool versions and the model; `approve-plan` records the reviewer's approval
+  of `01-plan/plan.md`; `milestone`/`finish` merge into the mainline with merge commits after the
+  investigation gate; `check-mainline` finds direct commits outside `review/`; `shard add`/`shard merge` give
+  each shard a git worktree and assemble the fact ledger and `ai-knowledge/index.json` deterministically;
+  `ask` calls Claude Code non-interactively from an empty working directory with read-only tools and refuses
+  folders that contain `.claude/` or `.mcp.json`. `tests/test_stdlib_only.py` checks that `tools/` and
+  `scripts/` import only the standard library.
 - Published analysis image (#12 D20): `.github/workflows/publish-image.yml` builds `.devcontainer/Dockerfile` on
   `main`, runs `atlas-verify-tools` and pushes `ghcr.io/sun-flat-yamada/codebase-atlas-analysis` (`latest` and
   `sha-<7>`), only while the repository is public so it stays free. `compose.yaml` reuses its layers with
