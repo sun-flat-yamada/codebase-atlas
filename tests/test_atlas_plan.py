@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -65,6 +66,25 @@ class SamplingTest(unittest.TestCase):
     def test_no_git_reassigns_to_other_methods(self):
         rows = atlas_plan.sample(FILES, EDGES, parts(), 1, seed=1, churn={})
         self.assertNotIn("change", {r["method"] for r in rows})
+
+
+class PartitionIdTest(unittest.TestCase):
+    def test_directories_that_slug_alike_get_distinct_stable_ids(self):
+        files = ["foo_bar/a.c", "foo-bar/b.c", "Net/c.c", "net/d.c", "core/e.c"]
+        ids = [p["id"] for p in atlas_plan.partitions_from_files(files)]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertIn("core", ids)  # ぶつからない名前はそのまま
+        self.assertTrue(all(re.fullmatch(r"[a-z0-9][a-z0-9-]*", i) for i in ids))
+        self.assertEqual(ids, [p["id"] for p in atlas_plan.partitions_from_files(list(reversed(files)))])
+
+    def test_duplicate_partition_ids_in_the_model_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            model = json.loads(json.dumps(atlas_plan.DEFAULT_MODEL))
+            model["partitions"] = [{"id": "net", "paths": ["a/"]}, {"id": "net", "paths": ["b/"]}]
+            atlas_plan.write_model(repo, model)
+            problems = atlas_plan.plan_problems(repo, None)
+            self.assertIn("区画の名前が重複しています: ['net']", problems)
 
 
 class DiagramTest(unittest.TestCase):

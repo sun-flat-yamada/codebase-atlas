@@ -144,6 +144,9 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Partition IDs (#23): default partitions whose directory names normalize to the same ID (`foo_bar/` and
+  `foo-bar/`, `Net/` and `net/`) get a short hash of the directory appended, so item IDs and shard names no
+  longer collide; `plan check` also reports duplicate partition IDs in a hand-edited model.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.
