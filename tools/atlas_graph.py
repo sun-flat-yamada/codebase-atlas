@@ -700,8 +700,16 @@ def build_parser() -> argparse.ArgumentParser:
     i.set_defaults(func=cmd_inventory)
 
     for name, func, help_text in (
-        ("crosscheck", cmd_crosscheck, "ノードの数え漏れ（どのノードにも属さないソースファイル）を報告する"),
-        ("edge-gap", cmd_edge_gap, "エッジレジストリに無いモジュール間依存を報告する"),
+        (
+            "crosscheck",
+            cmd_crosscheck,
+            "どのノードにも属さないソースファイルを報告する（仕様抽出の code-graph.md 用。調査では使わない）",
+        ),
+        (
+            "edge-gap",
+            cmd_edge_gap,
+            "エッジレジストリに無いモジュール間依存を報告する（仕様抽出の code-graph.md 用。調査では使わない）",
+        ),
     ):
         c = sub.add_parser(name, help=help_text)
         c.add_argument("--graph", required=True)
