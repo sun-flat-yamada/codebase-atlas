@@ -231,6 +231,33 @@ class MapTest(ReviewCase):
             result, atlas_review.map_changes(changed, [], facts, items, {}, {"include/net.h": {"src/net.c"}})
         )
 
+    def test_context_lines_do_not_count(self):
+        # 既定の -U3 の差分: 根拠（3-5 行目）は文脈に出るだけで、変わったのは 8 行目
+        text = (
+            "diff --git a/src/net.c b/src/net.c\n--- a/src/net.c\n+++ b/src/net.c\n"
+            "@@ -5,6 +5,6 @@\n c5\n c6\n c7\n-x\n+y\n c9\n c10\n c11\n"
+        )
+        changed, _ = atlas_review.parse_diff(text)
+        self.assertEqual(changed, {"src/net.c": {8}})
+        facts, items = atlas_run.read_ledger(self.repo), atlas_run.read_items(self.repo)
+        self.assertEqual(atlas_review.map_changes(changed, [], facts, items, {})["units"], [])
+        # 足しただけの行は前後の行に、消した "-- " の行は見出しと取り違えない
+        text = "--- a/q.sql\n+++ b/q.sql\n@@ -2,2 +2,3 @@\n a\n+new\n b\n@@ -9 +10,0 @@\n--- old comment\n"
+        changed, added = atlas_review.parse_diff(text)
+        self.assertEqual((changed, added), ({"q.sql": {2, 3, 9}}, []))
+
+    def test_renamed_file_is_reported_as_moved(self):
+        text = (
+            "diff --git a/src/net.c b/src/conn.c\nsimilarity index 100%\nrename from src/net.c\nrename to src/conn.c\n"
+        )
+        changed, added, renames = atlas_review.parse_diff_full(text)
+        self.assertEqual((changed, added, renames), ({}, [], [("src/net.c", "src/conn.c")]))
+        facts, items = atlas_run.read_ledger(self.repo), atlas_run.read_items(self.repo)
+        result = atlas_review.map_changes(changed, ["src/conn.c"], facts, items, {}, None, renames)
+        [entry] = result["units"]
+        self.assertEqual((entry["via"], entry["where"]), (["移動"], ["src/net.c:3-5 → src/conn.c"]))
+        self.assertEqual(result["not_in_bundle"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1276,17 +1276,17 @@ def cmd_review_map(args: argparse.Namespace) -> int:
     elif args.head:
         source = Path(native_path(cfg["SOURCE_PATH"]))
         base = args.base or latest_basis(repo)
-        text = git(source, "diff", "--unified=0", "--no-color", "--no-renames", f"{base}...{args.head}")
+        text = git(source, "diff", "--unified=0", "--no-color", "--find-renames", f"{base}...{args.head}")
     else:
         raise InputError("--diff か --head を指定してください")
-    changed, added = atlas_review.parse_diff(text)
+    changed, added, renames = atlas_review.parse_diff_full(text)
     referrers: dict[str, set[str]] = {}
     if args.graph:
         _, edges = graph_inputs(args.graph, cfg)
         for a, b in edges:
             referrers.setdefault(b, set()).add(a)
     latest = atlas_review.fold(review_statements(repo))
-    result = atlas_review.map_changes(changed, added, read_ledger(repo), read_items(repo), latest, referrers)
+    result = atlas_review.map_changes(changed, added, read_ledger(repo), read_items(repo), latest, referrers, renames)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     else:

@@ -399,11 +399,53 @@ HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 def parse_diff(text: str) -> tuple[dict[str, set[int]], list[str]]:
     """統合形式の差分から、前の断面で変わった行（パス → 行の集合）と、新しいファイルを取り出す。"""
+    changed, added, _ = parse_diff_full(text)
+    return changed, added
+
+
+def parse_diff_full(text: str) -> tuple[dict[str, set[int]], list[str], list[tuple[str, str]]]:
+    """parse_diff に、名前を変えただけのファイル（rename from / rename to）を足したもの（#26）。
+
+    ハンクの本文を行ごとに読み、消した行と、足した行の前後の行だけを変わった行とする
+    （前後の文脈の行は数えない。git diff の既定の -U3 を渡しても、無関係の根拠に当たらない）。
+    ハンクの行数だけ本文として読むので、"-- " で始まる行を消した差分もファイルの見出しと取り違えない。
+    """
     changed: dict[str, set[int]] = defaultdict(set)
     added: list[str] = []
-    old_path = new_path = ""
+    renames: list[tuple[str, str]] = []
+    old_path = new_path = rename_from = ""
+    rem_old = rem_new = 0
+    cursor = 0
+    removed = False
     for line in text.splitlines():
-        if line.startswith("--- "):
+        if rem_old > 0 or rem_new > 0:  # ハンクの本文
+            if line.startswith("\\"):
+                continue  # \ No newline at end of file
+            tag = line[:1]
+            if tag == "-":
+                if old_path:
+                    changed[old_path].add(cursor)
+                cursor += 1
+                rem_old -= 1
+                removed = True
+            elif tag == "+":
+                if old_path and not removed:  # 挿入だけ: 前後の行に触れたとみなす（置き換えは消した行で数える）
+                    changed[old_path] |= {max(cursor - 1, 1), cursor}
+                rem_new -= 1
+            else:  # 文脈の行（先頭が空白。空の行も文脈として扱う）
+                cursor += 1
+                rem_old -= 1
+                rem_new -= 1
+                removed = False
+            continue
+        if line.startswith("diff --git "):
+            old_path = new_path = rename_from = ""
+        elif line.startswith("rename from "):
+            rename_from = line[len("rename from ") :].strip()
+        elif line.startswith("rename to ") and rename_from:
+            renames.append((rename_from, line[len("rename to ") :].strip()))
+            rename_from = ""
+        elif line.startswith("--- "):
             old_path = line[4:].strip()
             old_path = "" if old_path == "/dev/null" else old_path.removeprefix("a/")
         elif line.startswith("+++ "):
@@ -413,13 +455,13 @@ def parse_diff(text: str) -> tuple[dict[str, set[int]], list[str]]:
                 added.append(new_path)
         else:
             m = HUNK_RE.match(line)
-            if m and old_path:
+            if m:
                 start, count = int(m.group(1)), int(m.group(2) or "1")
-                if count == 0:  # 挿入: 前後の行に触れたとみなす
-                    changed[old_path] |= {start, start + 1}
-                else:
-                    changed[old_path] |= set(range(start, start + count))
-    return dict(changed), sorted(set(added))
+                new_count = int(m.group(4) if m.group(4) is not None else "1")
+                rem_old, rem_new = count, new_count
+                cursor = start if count else start + 1
+                removed = False
+    return dict(changed), sorted(set(added)), sorted(set(renames))
 
 
 def map_changes(
@@ -429,8 +471,13 @@ def map_changes(
     items: list[dict],
     latest: dict[str, dict],
     referrers: dict[str, set[str]] | None = None,
+    renames: list[tuple[str, str]] | None = None,
 ) -> dict:
-    """変わった行に根拠を持つ事実 → それを使う項目 → 項目の単位。被参照（1 段）と新しいファイルは分けて出す。"""
+    """変わった行に根拠を持つ事実 → それを使う項目 → 項目の単位。被参照（1 段）と新しいファイルは分けて出す。
+
+    名前を変えたファイル（renames）に根拠を持つ事実は「移動」として出す（#26。根拠のパスを直す確認が要る）。
+    """
+    moved = dict(renames or [])
     item_of_fact: dict[str, list[dict]] = defaultdict(list)
     for item in items:
         for fid in item.get("derived_from", []):
@@ -465,6 +512,8 @@ def map_changes(
             lines = changed.get(ref["path"], set())
             if any(ref["start"] <= n <= ref["end"] for n in lines):
                 hit(f, "直接", f"{ref['path']}:{ref['start']}-{ref['end']}")
+            elif ref["path"] in moved:
+                hit(f, "移動", f"{ref['path']}:{ref['start']}-{ref['end']} → {moved[ref['path']]}")
             elif ref["path"] in near:
                 hit(f, "被参照", f"{ref['path']}:{ref['start']}-{ref['end']}")
     known = {r["path"] for f in facts for r in f.get("refs", [])}
@@ -472,7 +521,8 @@ def map_changes(
         {**e, **{k: sorted(e[k]) for k in ("via", "where", "presence", "items")}}
         for e in sorted(hits.values(), key=lambda e: e["unit"])
     ]
-    return {"units": units, "not_in_bundle": [p for p in added if p not in known]}
+    moved_to = set(moved.values())
+    return {"units": units, "not_in_bundle": [p for p in added if p not in known and p not in moved_to]}
 
 
 def render_map(result: dict) -> str:
