@@ -87,6 +87,13 @@ def approx_tokens(text: str) -> int:
     return math.ceil(len(text.encode("utf-8")) / 4)
 
 
+def norm_path(path: str) -> str:
+    p = str(path).replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
 def slug(unit: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "__", unit)
 
@@ -257,7 +264,7 @@ def check_refs(output: dict, included: list[dict], source_root: Path) -> list[st
         if not claim.get("source_refs"):
             errors.append(f"claims[{i}]: 根拠がありません")
         for ref in claim.get("source_refs", []):
-            path = str(ref["path"]).replace("\\", "/").lstrip("./")
+            path = norm_path(ref["path"])
             start, end = int(ref["start"]), int(ref["end"])
             if not any(path == p and s <= start <= end <= e for p, s, e in allowed):
                 errors.append(f"claims[{i}]: 渡していない範囲を根拠にしています: {path}:{start}-{end}")
@@ -267,12 +274,113 @@ def check_refs(output: dict, included: list[dict], source_root: Path) -> list[st
     return errors
 
 
+def load_skipped(spec: dict, view_root: Path) -> list[dict]:
+    """構成ビューの「通らなかった範囲」（configuration-views.md の skipped.json）。無ければ空。"""
+    rel = spec.get("skipped")
+    if not rel:
+        return []
+    path = Path(rel) if Path(rel).is_absolute() else view_root / rel
+    if not path.is_file():
+        raise UnitError(f"通らなかった範囲のファイルがありません: {path}")
+    return [
+        {"path": norm_path(x["path"]), "start": int(x["start"]), "end": int(x["end"])}
+        for x in json.loads(path.read_text(encoding="utf-8"))
+    ]
+
+
+def stage1_problems(output: object, spec: dict, included: list[dict], view_root: Path) -> list[str]:
+    """1 段目の検査（#16）: 機械で分かる誤り。ここで落ちたものは検証役に回さない。"""
+    if output is None:
+        return ["structured_output がありません"]
+    problems = validate(output, ITEM_SCHEMA)
+    if problems:
+        return problems
+    assert isinstance(output, dict)
+    problems = check_refs(output, included, view_root)
+    skipped = load_skipped(spec, view_root)
+    for i, claim in enumerate(output.get("claims", [])):
+        for ref in claim.get("source_refs", []):
+            path, start, end = norm_path(ref["path"]), int(ref["start"]), int(ref["end"])
+            for sk in skipped:
+                if sk["path"] == path and start <= sk["end"] and sk["start"] <= end:
+                    problems.append(
+                        f"claims[{i}]: この構成では通らない範囲を根拠にしています: {path}:{sk['start']}-{sk['end']}"
+                    )
+    return problems
+
+
+# 検証役（GP-16 の考え方。#37）が返すもの。
+VERDICT_SCHEMA: dict = {
+    "type": "object",
+    "required": ["verdict", "problems"],
+    "properties": {
+        "verdict": {"type": "string", "enum": ["pass", "fail"]},
+        "problems": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["fact", "reason"],
+                "properties": {"fact": {"type": "string"}, "reason": {"type": "string"}},
+            },
+        },
+    },
+}
+
+DEFAULT_VERIFIER_PROMPT = """あなたは検証役です。生成役とは別に、次の AI 用の項目の各主張が、
+示した根拠の行で本当に言えるかを確かめます。根拠のファイルは読み取り専用で読めます（Read・Grep・Glob）。
+根拠に書かれていないことを主張していたら fail にし、problems にその事実の ID（[[F-...]] の中身）と理由を書きます。
+すべて言えるなら pass にし、problems は空にします。
+"""
+
+
+# ---- 秘密情報（#27） -------------------------------------------------------------------------------
+
+# 検査器が無いときは送らない。この組み込みの型は、明示して選んだとき（ATLAS_SECRET_SCANNER=builtin）だけ使う。
+BUILTIN_SECRET_RULES = [
+    (
+        "private-key",
+        re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z]+ )?PRIVATE KEY-----"),
+    ),
+    ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("github-token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
+    ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}")),
+    ("slack-token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
+    (
+        "generic-secret",
+        re.compile(r"(?i)(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*[\"']([^\"'\s]{8,})[\"']"),
+    ),
+]
+
+
+def builtin_scan(text: str) -> list[dict]:
+    findings = []
+    for rule, rx in BUILTIN_SECRET_RULES:
+        for m in rx.finditer(text):
+            group = 1 if m.groups() else 0
+            findings.append({"rule": rule, "secret": m.group(group), "line": text.count("\n", 0, m.start(group)) + 1})
+    return findings
+
+
+def redact(text: str, findings: list[dict]) -> tuple[str, list[dict]]:
+    """見つけた秘密を、同じ行の中で伏せ字にする（行がずれないように。複数行の秘密は行ごとに置き換える）。"""
+    redactions = []
+    for f in sorted(findings, key=lambda x: (x["line"], x["rule"])):
+        secret = str(f.get("secret") or "")
+        if not secret:
+            continue
+        for part in secret.split("\n"):
+            if part.strip():
+                text = text.replace(part, f"[REDACTED:{f['rule']}]")
+        redactions.append({"line": int(f["line"]), "rule": f["rule"], "lines": secret.count("\n") + 1})
+    return text, redactions
+
+
 # ---- 組み立て（#15） --------------------------------------------------------------------------------
 
 
 def norm_ref(ref: dict) -> dict:
     return {
-        "path": str(ref["path"]).replace("\\", "/").lstrip("./"),
+        "path": norm_path(ref["path"]),
         "start": int(ref["start"]),
         "end": int(ref["end"]),
     }
@@ -301,6 +409,7 @@ def build_facts(output: dict, spec: dict, source_root: Path, source_commit: str,
                 "refs": refs,
                 "presence": spec.get("presence", ""),
                 "source_commit": source_commit,
+                "view": spec.get("view_root", ""),  # 空なら解析対象そのもの。ゲートが根拠を読み直す場所
             }
         )
     return facts

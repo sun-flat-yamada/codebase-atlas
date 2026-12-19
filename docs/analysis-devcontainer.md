@@ -24,6 +24,7 @@ Windows・macOS・Linux のどれでも、コンテナを開けば同じ版の�
 | TypeScript の解析 | Node.js・TypeScript（tsserver）・typescript-language-server | Node 26.15.1・TypeScript 6.0.3・6.1.0 |
 | 決定的なコードグラフ（`GP-108`） | graphify（`GRAPHIFY_TESTED_REF` のコミット） | `tools/atlas_graph.py` と同じ |
 | 探索 | ripgrep・universal-ctags・jq・git | Ubuntu 24.04 の版 |
+| 秘密情報の検査（#27） | gitleaks（調査ランナーが送る文脈と、束に入れる成果物を検査する） | `GITLEAKS_VERSION` |
 | 実行 | Python 3.12・uv | 3.12・0.14.0 |
 
 `atlas-verify-tools` が、すべての道具がそろっていることと、構成ビューの前提（pp-trace が構成ごとに

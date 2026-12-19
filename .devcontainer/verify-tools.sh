@@ -39,6 +39,7 @@ check_tool unifdef                unifdef -V
 check_tool ctags                  ctags --version
 check_tool rg                     rg --version
 check_tool jq                     jq --version
+check_tool gitleaks               gitleaks version
 check_tool git                    git --version
 check_tool python3                python3 --version
 check_tool node                   node --version
@@ -74,6 +75,20 @@ if command -v clang >/dev/null 2>&1; then
     say "ok  clang が両方の構成で probe.c を解析できる"
   else
     ng "clang が probe.c を解析できない"
+  fi
+fi
+
+# 動作確認: 調査ランナーが使う呼び方（gitleaks stdin）で、偽の鍵を見つけられるか（#27）。
+# 偽の鍵はこのファイルに 1 つの文字列として書かない（リポジトリの秘密情報の検査に掛からないように）。
+if command -v gitleaks >/dev/null 2>&1; then
+  k="AKIA"; k="${k}QWERTYUIOPASDFGH"
+  gl_rc=0
+  printf 'aws_key = "%s"\n' "$k" | gitleaks stdin --no-banner --report-format json \
+    --report-path "$tmp/gitleaks.json" --exit-code 7 >/dev/null 2>&1 || gl_rc=$?
+  if [ "$gl_rc" -eq 7 ] && grep -q '"RuleID"' "$tmp/gitleaks.json" 2>/dev/null; then
+    say "ok  gitleaks が標準入力の偽の鍵を見つける（調査ランナーの呼び方）"
+  else
+    ng "gitleaks stdin が偽の鍵を見つけない（exit ${gl_rc}）"
   fi
 fi
 
