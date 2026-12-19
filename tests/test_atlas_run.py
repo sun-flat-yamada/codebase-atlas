@@ -582,6 +582,53 @@ class ResumeTest(AskCase):
         self.assertEqual(self.branch(), branch)
 
 
+class ExportTest(unittest.TestCase):
+    """断面の写しは、解析対象の属性・フィルタ・設定に左右されない（#84）。"""
+
+    def test_blobs_are_written_as_committed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / "src", Path(tmp) / "out"
+            marker = Path(tmp) / "smudge-ran"
+            sh(Path(tmp), "git", "init", "-q", "-b", "main", str(src))
+            sh(src, "git", "config", "user.email", "t@example.invalid")
+            sh(src, "git", "config", "user.name", "t")
+            sh(src, "git", "config", "filter.mark.smudge", f"touch {marker}; cat")
+            sh(src, "git", "config", "filter.mark.clean", "cat")
+            files = {
+                "tests/a_test.c": "x\n",
+                "src/v.c": "int v = 1; /* $Format:%H$ */\n",
+                "src/f.c": "int f;\n",
+                ".gitattributes": "tests/ export-ignore\nsrc/v.c export-subst\nsrc/f.c filter=mark\n",
+                "run.sh": "#!/bin/sh\n",
+                "codebase-atlas/x.md": "atlas\n",
+                ".claude/settings.json": "{}\n",
+                "sub/.mcp.json": "{}\n",
+            }
+            for rel, text in files.items():
+                (src / rel).parent.mkdir(parents=True, exist_ok=True)
+                (src / rel).write_text(text, encoding="utf-8")
+            (src / "run.sh").chmod(0o755)
+            os.symlink("/etc/hostname", src / "abs")
+            os.symlink("../../outside", src / "src" / "up")
+            os.symlink("v.c", src / "src" / "alias.c")
+            sh(src, "git", "add", "-A")
+            sh(src, "git", "commit", "-q", "-m", "init")
+            marker.unlink(missing_ok=True)  # 作業ツリーに取り出したときのぶんは数えない
+            out.mkdir()
+            skipped = atlas_run.write_tree(src, "HEAD", out)
+            self.assertEqual((out / "tests" / "a_test.c").read_text("utf-8"), "x\n")  # export-ignore に従わない
+            self.assertEqual((out / "src" / "v.c").read_text("utf-8"), files["src/v.c"])  # export-subst も
+            self.assertEqual((out / "src" / "f.c").read_text("utf-8"), "int f;\n")
+            self.assertFalse(marker.exists())  # 解析対象の .git/config の smudge は走らない
+            self.assertTrue(os.access(out / "run.sh", os.X_OK))
+            self.assertEqual(os.readlink(out / "src" / "alias.c"), "v.c")
+            self.assertFalse((out / "abs").exists() or (out / "abs").is_symlink())
+            self.assertFalse((out / "src" / "up").is_symlink())
+            self.assertEqual(sorted(s["path"] for s in skipped), ["abs", "src/up"])
+            for gone in ("codebase-atlas", ".claude", "sub/.mcp.json"):
+                self.assertFalse((out / gone).exists(), gone)
+
+
 class QueueTest(AskCase):
     def add(self, *argv: str) -> str:
         rc, out, err = run("queue", "add", "--repo", str(self.repo), *argv)

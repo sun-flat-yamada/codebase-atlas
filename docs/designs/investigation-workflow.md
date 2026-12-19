@@ -114,7 +114,7 @@ flowchart LR
 - **解析対象のコードは変えない**: 走行のブランチが `codebase-atlas/` の外を変えたら、ゲートが止める。本線に `codebase-atlas/` の外の変更が
   入ってよいのは `sync` のマージだけ（`check-mainline`）。
 - **読ませる範囲**: 生成役・検証役・数え方（Playbook）は、断面のコミットから `codebase-atlas/` を除いて書き出した写し
-  （git の共通ディレクトリの `atlas-work/source/<断面>/`。読み取り専用）を読む。作業ツリーそのものも、以前の走行の成果も渡さない。解析対象の AI 用の設定（`.claude/`・`.mcp.json`）も写しに入れない。
+  （git の共通ディレクトリの `atlas-work/source/<断面>/`。読み取り専用）を読む。作業ツリーそのものも、以前の走行の成果も渡さない。解析対象の AI 用の設定（`.claude/`・`.mcp.json`）も写しに入れない。写しは `git archive` ではなく、木（`ls-tree`）の blob をコミットのままのバイト列で書き出して作る（#84）。解析対象の `.gitattributes`（`export-ignore`・`export-subst`・`filter`）にも `.git/config` のフィルタのコマンドにも従わないので、ファイルが消えず、書き換わらず、コマンドも走らない。シンボリックリンクは写しの中を指す相対のものだけ作り、外を指すものは作らずに`atlas-work/source/<断面>.json` に記録する。サブモジュールは空のフォルダ。
 - **解析対象の git の設定を走らせない**: 調査ランナーは git を `core.hooksPath` を空のデバイスに、`core.fsmonitor=false` にして呼ぶ（解析対象のフックを調査のコミットで走らせない）。区画の作業ツリーは `codebase-atlas/` だけを出す（sparse checkout）。（#65）
 - **チームの既定のブランチへ**: 本線はチームの PR で既定のブランチへ入れる（承認はチーム）。入れれば、解析対象で働く AI と人が
   同じリポジトリの中で束を読める。
@@ -158,7 +158,7 @@ Python 標準ライブラリだけで動く。解析対象のコードは読む�
 | `milestone` / `finish` | 調査用のゲート（`ATLAS_GATE_CMD`。#37）に合格したら、本線へマージコミットで取り込む。`finish` は種類ごとの成果（lock・計画の承認）もそろっていることを確かめる |
 | `check-mainline` | 本線に、解析用ブランチからのマージ・`sync` のマージ・`codebase-atlas/` の `review/`・`queue/`・`tool/` だけの変更のほかのコミットが無いかを調べる（`atlas: init` より前は解析対象の履歴なので見ない）。`start`・`milestone`・`finish` も先にこれを確かめる |
 | `shard add` / `shard merge` | 区画ごとに `git worktree` を割り当てる。区画は `shards/<区画>/` だけに書き、統合のときに事実の台帳（`facts/ledger.jsonl`）と `ai-knowledge/index.json` を 1 か所で決定的に組み立てる |
-| `ask --prompt-file <ファイル> [--unit <単位>]` | Claude Code を非対話で呼ぶ。作業ディレクトリは毎回作る空のディレクトリで、断面の写し（`codebase-atlas/` を除く）と調査の置き場は `--add-dir` で読ませる。断面に `.claude/` か `.mcp.json` があれば呼ばない。道具は読み取りだけ（`ATLAS_ALLOWED_TOOLS`）。購読プランでは `--bare` を使わず `ANTHROPIC_API_KEY` も渡さない。`--unit` をつけると、利用量（費用の見積もり・トークン）・文脈のハッシュ・入力指紋を `runs/<走行>/units.jsonl` に追記し、終わった単位は二重に作らない（#19・#50） |
+| `ask --prompt-file <ファイル> [--unit <単位>]` | Claude Code を非対話で呼ぶ。作業ディレクトリは毎回作る空のディレクトリで、断面の写し（`codebase-atlas/` を除く）と調査の置き場は `--add-dir` で読ませる。断面の `.claude/`・`.mcp.json` は写しに入れない（足したフォルダにあれば呼ばない）。道具は読み取りだけ（`ATLAS_ALLOWED_TOOLS`）。購読プランでは `--bare` を使わず `ANTHROPIC_API_KEY` も渡さない。`--unit` をつけると、利用量（費用の見積もり・トークン）・文脈のハッシュ・入力指紋を `runs/<走行>/units.jsonl` に追記し、終わった単位は二重に作らない（#19・#50） |
 | `resume` | 利用枠や中断で止まった走行を続ける。取り込み済み・取りやめた走行は選ばない。利用枠の戻る時刻（API の再試行イベントの `usage_limit.resets_at`）か、分からなければ決まった間隔の後に、ゲートを走らせてから再開し、終わっていない単位を示す（#51） |
 | `units pending --plan <ファイル>` / `units report` | 計画した単位のうち終わっていないもの / 単位の数と利用量の集計（判断条件の測定 #20 の入力） |
 | `id fact\|aik\|human\|unit --part <区画> --key <鍵>` | 項目の ID を決定的に作る（`<種類>-<区画>-<ハッシュ 10 桁>`。例: `F-net-1a2b3c4d5e`）。同じ種類・区画・鍵からは同じ ID になり、区画が違えばぶつからない（#43） |

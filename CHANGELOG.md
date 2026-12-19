@@ -144,6 +144,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Snapshot copy without `git archive` (#84): the source snapshot is written from the commit's tree, blob by blob,
+  instead of with `git archive`. The target's `.gitattributes` no longer drops files (`export-ignore`, often set on
+  `tests/`) or rewrites them (`export-subst`), and filter commands from the target's `.git/config` no longer run.
+  Symbolic links are kept only when they point inside the snapshot; others are skipped and listed in
+  `atlas-work/source/<commit>.json` instead of stopping the run with an exception. Submodules become empty folders.
 - Target repository safety and size (#65): the runner calls git with `core.hooksPath` set to the null device and
   `core.fsmonitor=false`, so hooks or monitors configured in the target (for example husky) do not run on the
   runner's commits and diffs. The source snapshot export leaves out `.claude/` and `.mcp.json` at any depth, so a

@@ -50,7 +50,6 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import hashlib
-import io
 import json
 import os
 import platform
@@ -59,8 +58,8 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
+import threading
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
@@ -159,13 +158,6 @@ def require_clean(repo: Path) -> None:
 
 
 SOURCE_PATHSPEC = (".", f":(exclude){ATLAS_DIR}")  # 解析対象のファイル（調査の置き場を除く）
-# 断面の写しには、解析対象の AI 用の設定（hook・MCP・設定）を入れない。生成役・検証役のための設定ではないので、
-# 入れると確認なしに走りうる（#65）。.claude/ や .mcp.json を持つ解析対象でも、これで止まらずに読める。
-EXPORT_PATHSPEC = (
-    *SOURCE_PATHSPEC,
-    ":(exclude,glob)**/.claude/**",
-    ":(exclude,glob)**/.mcp.json",
-)
 
 
 def source_snapshot(source: Path) -> str:
@@ -186,6 +178,11 @@ def source_export(repo: Path, commit: str) -> Path:
 
     解析対象の作業ツリーそのものを渡すと、以前の走行の成果（codebase-atlas/）まで読めてしまうので渡さない。
     置き場は .git の中（git-common-dir）なので、作業ツリーにも区画の作業ツリーにも出ず、区画どうしで共有する。
+
+    git archive は使わない（#84）。解析対象の .gitattributes（export-ignore・export-subst・filter）と
+    .git/config（filter の smudge のコマンド）に従ってファイルを落とし、書き換え、コマンドを走らせるため。
+    木（ls-tree）の blob をそのままのバイト列で書き出す（根拠の検査が git show で読む中身と同じ）。
+    シンボリックリンクは写しの中を指す相対のものだけ作り、外を指すものは作らずに記録する。サブモジュールは空のフォルダ。
     """
     dest = state_path(repo).parent / "atlas-work" / "source" / commit[:12]
     if dest.is_dir():
@@ -194,25 +191,91 @@ def source_export(repo: Path, commit: str) -> Path:
     if tmp.exists():
         shutil.rmtree(tmp)
     tmp.mkdir(parents=True)
-    proc = subprocess.run(
-        [*GIT, "-C", str(repo.parent), "archive", "--format=tar", commit, "--", *EXPORT_PATHSPEC],
-        capture_output=True,
-    )
-    if proc.returncode != 0:
-        raise InputError(f"断面を書き出せません: {commit[:12]}: {proc.stderr.decode(errors='replace').strip()}")
-    with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tar:
-        if hasattr(tarfile, "data_filter"):
-            tar.extractall(tmp, filter="data")
-        else:  # 古い Python: git archive の出力は自分のリポジトリのものだが、外へ出るパスは念のため断る
-            for m in tar.getmembers():
-                if m.name.startswith(("/", "..")) or "/../" in m.name:
-                    raise InputError(f"断面の書き出しに不正なパスがあります: {m.name}")
-            tar.extractall(tmp)
+    try:
+        skipped = write_tree(repo.parent, commit, tmp)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     for f in tmp.rglob("*"):
-        if f.is_file():
-            f.chmod(0o444)
+        if f.is_file() and not f.is_symlink():
+            f.chmod(0o555 if os.access(f, os.X_OK) else 0o444)
+    write_json(dest.with_name(dest.name + ".json"), {"commit": commit, "skipped_links": skipped})
     tmp.rename(dest)
     return dest
+
+
+# 断面の写しには、解析対象の AI 用の設定（hook・MCP・設定）を入れない。生成役・検証役のための設定ではないので、
+# 入れると確認なしに走りうる（#65）。.claude/ や .mcp.json を持つ解析対象でも、これで止まらずに読める。
+EXPORT_SKIP_DIRS = {".claude"}
+EXPORT_SKIP_FILES = {".mcp.json"}
+
+
+def exported(path: str) -> bool:
+    parts = path.split("/")
+    if parts[0] == ATLAS_DIR or any(p in ("", ".", "..") for p in parts):
+        return False
+    return not (EXPORT_SKIP_DIRS & set(parts[:-1]) or parts[-1] in EXPORT_SKIP_FILES or parts[-1] in EXPORT_SKIP_DIRS)
+
+
+def write_tree(source: Path, commit: str, out: Path) -> list[dict]:
+    """commit の木を out に書き出す（属性もフィルタも掛けない）。作らなかったリンクを返す。"""
+    base = [*GIT, "-C", str(source)]
+    listing = subprocess.run([*base, "ls-tree", "-r", "-z", "--full-tree", commit], capture_output=True)
+    if listing.returncode != 0:
+        raise InputError(f"断面を書き出せません: {commit[:12]}: {listing.stderr.decode(errors='replace').strip()}")
+    blobs: list[tuple[str, str, str]] = []  # (mode, sha, path)
+    for entry in listing.stdout.split(b"\0"):
+        if not entry:
+            continue
+        meta, _, raw = entry.partition(b"\t")
+        mode, kind, sha = meta.decode().split()
+        path = os.fsdecode(raw)
+        if not exported(path):
+            continue
+        if kind == "commit":  # サブモジュール: 中身は写さない
+            (out / path).mkdir(parents=True, exist_ok=True)
+        elif kind == "blob":
+            blobs.append((mode, sha, path))
+    skipped: list[dict] = []
+    proc = subprocess.Popen([*base, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    assert proc.stdin is not None and proc.stdout is not None
+
+    def feed() -> None:
+        try:
+            for _, sha, _ in blobs:
+                proc.stdin.write(sha.encode() + b"\n")
+        finally:
+            proc.stdin.close()
+
+    writer = threading.Thread(target=feed, daemon=True)
+    writer.start()
+    try:
+        for mode, _sha, path in blobs:
+            header = proc.stdout.readline().split()
+            if len(header) != 3 or header[1] != b"blob":
+                raise InputError(
+                    f"断面を書き出せません: {path} を読めません（{b' '.join(header).decode(errors='replace')}）"
+                )
+            data = proc.stdout.read(int(header[2]))
+            proc.stdout.read(1)  # 区切りの改行
+            target = out / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if mode == "120000":
+                link = os.fsdecode(data)
+                inside = os.path.normpath(os.path.join(os.path.dirname(path), link))
+                if os.path.isabs(link) or inside == ".." or inside.startswith("../") or not exported(inside):
+                    skipped.append({"path": path, "target": link})
+                    continue
+                os.symlink(link, target)
+            else:
+                target.write_bytes(data)
+                if mode == "100755":
+                    target.chmod(0o755)
+    finally:
+        writer.join()
+        proc.stdout.close()
+        proc.wait()
+    return skipped
 
 
 def run_snapshot(repo: Path, branch: str) -> str:
