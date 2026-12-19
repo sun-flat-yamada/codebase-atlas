@@ -1329,18 +1329,49 @@ def cmd_pointer(args: argparse.Namespace) -> int:
     if not args.check:
         print(want)
         return 0
-    path = Path(native_path(args.check))
-    if not path.is_file():
-        raise InputError(f"入口ファイルがありません: {path}")
-    text = path.read_text(encoding="utf-8")
-    start, end = text.find(POINTER_BEGIN), text.find(POINTER_END)
-    if start < 0 or end < start:
-        print(f"入口に codebase-atlas の数行がありません: {path}（atlas_run.py pointer の出力を貼る）")
+    bad = 0
+    for given in args.check:
+        path = Path(native_path(given))
+        if not path.is_file():
+            raise InputError(f"入口ファイルがありません: {path}")
+        text = path.read_text(encoding="utf-8")
+        start, end = text.find(POINTER_BEGIN), text.find(POINTER_END)
+        if start < 0 or end < start:
+            print(f"入口に codebase-atlas の数行がありません: {path}（atlas_run.py pointer の出力を貼る）")
+            bad += 1
+        elif text[start : end + len(POINTER_END)] != want:
+            print(f"入口の数行が古いか、手で直されています: {path}（atlas_run.py pointer の出力で置き換える）")
+            bad += 1
+        else:
+            print(f"ok {path} の入口は束を指している")
+        bad += claude_md_shadows(path)
+    return 1 if bad else 0
+
+
+CLAUDE_MD_NAMES = ("CLAUDE.md", ".claude/CLAUDE.md")
+AGENTS_IMPORT_RE = re.compile(r"(?m)^\s*@(\./)?AGENTS\.md\s*$")
+
+
+def claude_md_shadows(path: Path) -> int:
+    """AGENTS.md に貼っても、同じ所に CLAUDE.md があると Claude Code は既定で AGENTS.md を読まない（#13）。
+
+    CLAUDE.md が数行を持つか、@AGENTS.md で取り込んでいれば届く。届かないときは 1 を返して知らせる。
+    """
+    if path.name != "AGENTS.md":
+        return 0
+    root = path.parent.parent if path.parent.name == ".claude" else path.parent
+    for name in CLAUDE_MD_NAMES:
+        claude = root / name
+        if not claude.is_file():
+            continue
+        text = claude.read_text(encoding="utf-8", errors="replace")
+        if POINTER_BEGIN in text or AGENTS_IMPORT_RE.search(text):
+            return 0
+        print(
+            f"Claude Code には届きません: {claude} があると、Claude Code は既定で AGENTS.md を読みません。"
+            f"{name} に同じ数行を貼るか、@AGENTS.md の 1 行で取り込んでください"
+        )
         return 1
-    if text[start : end + len(POINTER_END)] != want:
-        print(f"入口の数行が古いか、手で直されています: {path}（atlas_run.py pointer の出力で置き換える）")
-        return 1
-    print(f"ok {path} の入口は束を指している")
     return 0
 
 
@@ -2904,7 +2935,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     pt = with_repo(sub.add_parser("pointer", help="解析対象の入口（AGENTS.md など）に貼る数行を出す・確かめる"))
     pt.add_argument("--location", help="束の場所（既定: ATLAS_BUNDLE_LOCATION、空ならこのリポジトリのパス）")
-    pt.add_argument("--check", help="解析対象の入口ファイル。いまの数行が入っているかを調べる（書かない）")
+    pt.add_argument(
+        "--check",
+        action="append",
+        help="解析対象の入口ファイル。いまの数行が入っているかを調べる（書かない。複数回指定できる）",
+    )
     pt.set_defaults(func=cmd_pointer)
 
     rv = sub.add_parser("review", help="人の確認状態（正本は review/status.review.jsonl）")

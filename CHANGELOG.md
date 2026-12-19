@@ -144,6 +144,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Pointer reaching Claude Code (#13): `pointer --check` can be given several times, and when it checks an
+  `AGENTS.md` next to a `CLAUDE.md` or `.claude/CLAUDE.md` that neither has the pointer nor imports `@AGENTS.md`,
+  it reports that Claude Code will not see the pointer (Claude Code reads `AGENTS.md` by default only when there
+  is no `CLAUDE.md`) and exits 1.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.
