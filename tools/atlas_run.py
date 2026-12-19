@@ -2069,6 +2069,62 @@ def scan_text(cfg: dict[str, str], text: str) -> list[dict]:
     ]
 
 
+SCAN_SKIP = {TOOL_DIR, SHARD_DIR, ".atlas-work", "__pycache__"}
+
+
+def committed_outputs(repo: Path) -> list[str]:
+    """置き場のうち、秘密の検査に掛けるもの（ツールの写し・作業用・区画の作業木を除く。相対パスの順）。"""
+    out = []
+    for path in sorted(repo.rglob("*")):
+        rel = path.relative_to(repo)
+        if not path.is_file() or path.name == ".gitkeep" or SCAN_SKIP & set(rel.parts):
+            continue
+        out.append(rel.as_posix())
+    return out
+
+
+def scan_files(cfg: dict[str, str], repo: Path, rels: list[str]) -> list[tuple[str, dict]]:
+    """ファイルをまとめて検査する（#27）。gitleaks は写しのフォルダを 1 回で調べる（ファイルごとに起動しない）。"""
+    if not rels:
+        return []
+    scanner = os.environ.get("ATLAS_SECRET_SCANNER") or cfg.get("ATLAS_SECRET_SCANNER", "gitleaks")
+    if scanner == "builtin":
+        return [
+            (rel, f)
+            for rel in rels
+            for f in atlas_unit.builtin_scan((repo / rel).read_text(encoding="utf-8", errors="replace"))
+        ]
+    cmd = shlex.split(scanner)
+    if not cmd or not shutil.which(cmd[0]):
+        raise InputError(f"秘密情報の検査器が見つかりません: {scanner}（束に入れずに止めます。#27）")
+    with tempfile.TemporaryDirectory(prefix="atlas-scan-") as tmp:
+        tree = Path(tmp) / "tree"
+        for rel in rels:
+            dest = tree / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / rel, dest)
+        report = Path(tmp) / "report.json"
+        proc = subprocess.run(
+            [*cmd, "dir", str(tree), "--no-banner", "--report-format", "json", "--report-path", str(report)]
+            + ["--exit-code", "7"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        if proc.returncode == 0:
+            return []
+        if proc.returncode != 7 or not report.is_file():
+            raise InputError(f"秘密情報の検査が失敗しました（exit {proc.returncode}）: {proc.stderr.strip()[:200]}")
+        found = json.loads(report.read_text(encoding="utf-8") or "[]")
+    out = []
+    for f in found:
+        path = Path(f.get("File", ""))
+        rel = (path if path.is_absolute() else tree / path).as_posix()
+        rel = rel[len(tree.as_posix()) + 1 :] if rel.startswith(tree.as_posix() + "/") else f.get("File", "")
+        out.append((rel, {"rule": f.get("RuleID", "secret"), "line": int(f.get("StartLine", 1))}))
+    return sorted(out, key=lambda x: (x[0], x[1]["line"], x[1]["rule"]))
+
+
 def unit_state(records: list[dict]) -> dict:
     """単位の記録を畳む: 生成（gen）と、その後の検証（verify）の最後の状態、入力指紋（fp）。"""
     state: dict = {}
@@ -2786,13 +2842,10 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
     limit = int(cfg.get("ATLAS_ENTRY_MAX_LINES", "150"))
     if entry.is_file() and len(entry.read_text(encoding="utf-8").splitlines()) > limit:
         problems.append(f"入口が {limit} 行を超えています: ai-knowledge/AGENTS.md（G-AIK-SIZE）")
-    # 秘密情報: 束に入れる前に、成果物を検査する（#27）。
-    for folder in ("facts", "ai-knowledge", "human-knowledge"):
-        for path in sorted(p for p in (repo / folder).rglob("*") if p.is_file() and p.name != ".gitkeep"):
-            for finding in scan_text(cfg, path.read_text(encoding="utf-8", errors="replace")):
-                problems.append(
-                    f"秘密情報の疑い: {path.relative_to(repo).as_posix()}:{finding['line']}（{finding['rule']}）"
-                )
+    # 秘密情報: 束に入れる前に、置き場のコミットされるもの（ツールの写しを除く）をすべて検査する（#27）。
+    # runs/（構造化出力の控え）・queue/・01-plan/・review/ もコミットされ、対象のリポジトリに残る。
+    for rel, finding in scan_files(cfg, repo, committed_outputs(repo)):
+        problems.append(f"秘密情報の疑い: {rel}:{finding['line']}（{finding['rule']}）")
     # この走行で終えた単位は、項目と出力がそろっている（閉じている）。
     for r in unit_records(repo, branch):
         if r.get("status") == "done" and r.get("item_id"):
