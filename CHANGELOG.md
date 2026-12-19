@@ -241,6 +241,9 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   gate now scans every committed file in the investigation folder except the tool copy and work folders, adding
   `runs/`, `queue/`, `01-plan/` and `review/`; with gitleaks it scans a copy of those files in one `gitleaks dir`
   call instead of starting the scanner once per file.
+- `resume` lists the right units (#51): units that already passed the verifier are no longer listed as pending,
+  planned units that were never started are listed, and each line says whether the unit needs `generate` or
+  `verify` next (the same rule as `units pending`).
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.

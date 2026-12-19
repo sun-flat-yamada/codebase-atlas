@@ -2985,10 +2985,14 @@ def cmd_resume(args: argparse.Namespace) -> int:
     for key in ("resets_at", "reason"):
         run.pop(key, None)
     save_state(repo, state)
-    pending = sorted(u for u, st in unit_status(unit_records(repo, branch)).items() if st != "done")
+    # 続ける単位: 計画した単位と、この走行で記録のある単位のうち、終わっていないもの（#51）。
+    # 終わったかは unit_finished で決める（検証役の合格まで要るか・保留は終わりとみなす）。
+    units = sorted(set(planned_units(repo)) | set(unit_status(unit_records(repo, branch))))
     print(f"resumed {branch}")
-    for u in pending:
-        print(f"pending {u}")
+    for u in units:
+        st = unit_state(all_unit_records(repo, u))
+        if not unit_finished(st, cfg):
+            print(f"pending {u}\t{'verify' if st.get('gen') == 'done' else 'generate'}")
     return 0
 
 
