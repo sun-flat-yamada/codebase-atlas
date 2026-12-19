@@ -8,6 +8,16 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Investigation gates, verifier and secret scanning (#16, #37, #27): `ask --unit-file` runs a first-stage
+  check (schema, cited ranges exist and were given, no citation of branches the configuration skips) and
+  never sends failing units to the verifier; after `ATLAS_MAX_TRIES` failures or the same error twice the
+  unit is held and queued. `verify` is the verifier: only units that passed the first stage, reading only the
+  target and the configuration view, never the investigation repository. `gate milestone|finish|resume` is
+  the two-layer investigation gate (IDs and references, every fact's evidence re-read at the current
+  snapshot, presence, entry size, secrets in the bundle; at finish also every planned unit done and verified
+  or held, and no open decisions), run first by `milestone`, `finish` and `resume`. Contexts are scanned with
+  gitleaks and secrets are redacted on the same line before sending; a missing scanner stops the call. The
+  analysis container now pins gitleaks (`GITLEAKS_VERSION`) and `atlas-verify-tools` probes it.
 - Unit processing for the investigation workflow (#14, #15, #17): `atlas_run.py ask --unit-file <spec.json>`
   builds the unit's context in a fixed order (a stable prefix of conventions, frozen glossary, procedure and
   output schema passed with `--append-system-prompt-file`, then the unit body with numbered source excerpts

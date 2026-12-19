@@ -1,0 +1,260 @@
+"""1 段目の検査と保留（#16）・検証役と 2 層のゲート（#37）・秘密情報の伏せ字（#27）の単体テスト。
+
+合成の題材で、差分更新・節目の取り込み・検証役の読める範囲・埋め込んだ偽の鍵の検出を確かめる。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+
+import atlas_run  # noqa: E402
+from test_atlas_run import run, sh  # noqa: E402
+from test_atlas_unit import UnitPipelineCase, output  # noqa: E402
+
+FAKE = """
+import json, os, sys
+argv = sys.argv[1:]
+stdin = sys.stdin.read()
+with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps({"argv": argv, "stdin": stdin}) + "\\n")
+schema = argv[argv.index("--json-schema") + 1] if "--json-schema" in argv else ""
+out = os.environ.get("FAKE_VERDICT" if "verdict" in schema else "FAKE_OUTPUT")
+print(json.dumps({"type": "system", "subtype": "init"}))
+result = {"type": "result", "subtype": "success", "is_error": False, "result": "", "total_cost_usd": 0.01,
+          "usage": {"input_tokens": 5}, "session_id": "s"}
+if out is not None:
+    result["structured_output"] = json.loads(out)
+print(json.dumps(result))
+"""
+
+FAKE_KEY = "AKIA" + "QWERTYUIOPASDFGH"  # 偽の鍵（検出の型に合う形だけ）
+
+
+class GateCase(UnitPipelineCase):
+    def setUp(self) -> None:
+        super().setUp()
+        (self.tmp / "fake_claude.py").write_text(FAKE, encoding="utf-8")
+        os.environ["FAKE_VERDICT"] = json.dumps({"verdict": "pass", "problems": []})
+
+    def plan_with_unit(self) -> Path:
+        """setup を終え、計画（単位の定義つき）を承認して、explore を始める。"""
+        self.assertEqual(self.r("finish")[0], 0)
+        self.assertEqual(self.r("start", "plan")[0], 0)
+        self.commit(atlas_run.PLAN_FILE, "# 計画\n")
+        spec = self.spec()
+        self.commit("01-plan/units/mod__net.json", spec.read_text("utf-8"))
+        self.assertEqual(self.r("approve-plan", "--by", "reviewer")[0], 0)
+        self.assertEqual(self.r("finish")[0], 0)
+        self.assertEqual(self.r("start", "explore")[0], 0)
+        return self.repo / "01-plan" / "units" / "mod__net.json"
+
+    def commit_all(self, message: str) -> None:
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", message)
+
+    def unit_records(self) -> list[dict]:
+        branch = self.branch().rsplit("/", 1)[-1]
+        path = self.repo / "runs" / branch / "units.jsonl"
+        return [json.loads(x) for x in path.read_text("utf-8").splitlines()] if path.is_file() else []
+
+
+class SecretTest(GateCase):
+    def test_fake_key_in_context_is_redacted_before_sending(self):
+        # 構成ビュー（解析対象の写し）に鍵が埋まっている場合
+        view = self.tmp / "view-a"
+        (view / "src").mkdir(parents=True)
+        lines = (self.source / "src" / "net.c").read_text("utf-8").splitlines()
+        lines[3] = f'    const char *k = "{FAKE_KEY}"; return fd > 0;'
+        (view / "src" / "net.c").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        rc, _, err = self.ask(self.spec(view_root=str(view)))
+        self.assertEqual(rc, 0, err)
+        [call] = self.calls()
+        self.assertNotIn(FAKE_KEY, call["stdin"])
+        self.assertIn("[REDACTED:", call["stdin"])
+        rec = self.records()[-1]
+        self.assertEqual(rec["redactions"][0]["source"], "src/net.c:4")
+
+    def test_redaction_keeps_lines_and_records_position(self):
+        text = f'line1\nkey = "{FAKE_KEY}"\nline3'
+        findings = atlas_run.scan_text({"ATLAS_SECRET_SCANNER": "builtin"}, text)
+        redacted, red = atlas_run.atlas_unit.redact(text, findings)
+        self.assertNotIn(FAKE_KEY, redacted)
+        self.assertEqual(redacted.count("\n"), text.count("\n"))
+        self.assertEqual(red[0]["line"], 2)
+        body = "### src/net.c:1-3\n```\n     1| a\n     2| b\n```\n"
+        self.assertEqual(atlas_run.body_source(body, 4), "src/net.c:2")
+
+    def test_moved_source_is_refused(self):
+        (self.source / "src" / "main.c").write_text("int main(void) { return 3; }\n", encoding="utf-8")
+        sh(self.source, "git", "commit", "-q", "-am", "moved")
+        rc, _, err = self.ask(self.spec())
+        self.assertEqual(rc, 2)
+        self.assertIn("走行の断面", err)
+
+    def test_missing_scanner_stops_before_sending(self):
+        os.environ["ATLAS_SECRET_SCANNER"] = "no-such-gitleaks-binary"
+        rc, _, err = self.ask(self.spec())
+        self.assertEqual(rc, 2)
+        self.assertIn("検査器が見つかりません", err)
+        self.assertEqual(self.calls(), [])
+
+    def test_secret_in_bundle_fails_the_gate(self):
+        self.commit("ai-knowledge/items/net/leak.md", f"token: '{FAKE_KEY}'\n")
+        rc, out, _ = self.r("gate", "milestone")
+        self.assertEqual(rc, 1)
+        self.assertIn("秘密情報の疑い: ai-knowledge/items/net/leak.md:1", out)
+
+
+class Stage1Test(GateCase):
+    def test_three_failures_hold_the_unit(self):
+        spec = self.spec()
+        del os.environ["FAKE_OUTPUT"]
+        self.assertEqual(self.ask(spec)[0], atlas_run.EXIT_INVALID)
+        bad = output()
+        bad["claims"][0]["kind"] = "guess"
+        os.environ["FAKE_OUTPUT"] = json.dumps(bad)
+        self.assertEqual(self.ask(spec)[0], atlas_run.EXIT_INVALID)
+        os.environ["FAKE_OUTPUT"] = json.dumps(output(end=99))
+        rc, _, err = self.ask(spec)
+        self.assertEqual(rc, atlas_run.EXIT_INVALID)
+        self.assertIn("HELD", err)
+        queue = atlas_run.queue_items(atlas_run.queue_events(self.repo, "verification"))
+        self.assertEqual([i["unit"] for i in queue.values()], ["mod/net"])
+        rc, _, err = self.ask(spec)
+        self.assertEqual(rc, 2)
+        self.assertIn("保留", err)
+        self.assertEqual(len(self.calls()), 3)  # 保留の後は呼ばない
+        os.environ["FAKE_OUTPUT"] = json.dumps(output())
+        self.assertEqual(self.ask(spec, "--redo")[0], 0)
+
+    def test_same_error_twice_holds_at_once(self):
+        spec = self.spec()
+        del os.environ["FAKE_OUTPUT"]
+        self.assertEqual(self.ask(spec)[0], atlas_run.EXIT_INVALID)
+        rc, _, err = self.ask(spec)
+        self.assertIn("同じ誤りが続いた", err)
+
+    def test_citing_a_skipped_branch_is_invalid(self):
+        (self.tmp / "skipped.json").write_text(
+            json.dumps([{"path": "src/net.c", "start": 4, "end": 4}]), encoding="utf-8"
+        )
+        rc, _, err = self.ask(self.spec(skipped=str(self.tmp / "skipped.json")))
+        self.assertEqual(rc, atlas_run.EXIT_INVALID)
+        self.assertIn("通らない範囲", err)
+
+    def test_check_unit_writes_nothing(self):
+        spec = self.spec()
+        self.assertEqual(self.ask(spec)[0], 0)
+        self.commit_all("unit")
+        rc, out, _ = run("check-unit", "--repo", str(self.repo), "--unit-file", str(spec))
+        self.assertEqual((rc, out.strip()), (0, "ok mod/net は 1 段目の検査に合格"))
+        bad = self.tmp / "bad.json"
+        bad.write_text(json.dumps(output(path="src/nope.c")), encoding="utf-8")
+        rc, out, _ = run("check-unit", "--repo", str(self.repo), "--unit-file", str(spec), "--output", str(bad))
+        self.assertEqual(rc, 1)
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
+
+
+class VerifierTest(GateCase):
+    def test_verifier_runs_only_after_stage1_and_reads_only_source(self):
+        spec = self.spec()
+        rc, _, err = self.r("verify", "--unit-file", str(spec))
+        self.assertEqual(rc, 2)
+        self.assertIn("1 段目に合格していない", err)
+        self.assertEqual(self.ask(spec)[0], 0)
+        rc, out, err = self.r("verify", "--unit-file", str(spec))
+        self.assertEqual(rc, 0, err)
+        call = self.calls()[-1]
+        dirs = [call["argv"][i + 1] for i, a in enumerate(call["argv"]) if a == "--add-dir"]
+        self.assertEqual([Path(d).resolve() for d in dirs], [self.source.resolve()])  # 調査リポジトリは読ませない
+        self.assertIn("確かめる項目", call["stdin"])
+        self.assertEqual(atlas_run.unit_state(self.unit_records()).get("verify"), "verified")
+        self.assertIn("skip", self.r("verify", "--unit-file", str(spec))[1])
+
+    def test_rejection_sends_the_unit_back(self):
+        spec = self.spec()
+        self.assertEqual(self.ask(spec)[0], 0)
+        os.environ["FAKE_VERDICT"] = json.dumps(
+            {"verdict": "fail", "problems": [{"fact": "F-net-x", "reason": "根拠に無い"}]}
+        )
+        rc, _, _ = self.r("verify", "--unit-file", str(spec))
+        self.assertEqual(rc, atlas_run.EXIT_INVALID)
+        self.assertNotIn("skip", self.ask(spec)[1])  # 差し戻した単位は、指紋が同じでも作り直す
+
+
+class GateTest(GateCase):
+    def test_milestone_and_finish_layers(self):
+        spec = self.plan_with_unit()
+        rc, out, _ = self.r("gate", "finish")
+        self.assertEqual(rc, 1)
+        self.assertIn("未消化の単位: mod/net（未生成）", out)
+        self.assertEqual(self.ask(spec)[0], 0)
+        self.commit_all("unit")
+        self.assertEqual(self.r("gate", "milestone")[0], 0)
+        self.assertIn("未消化の単位: mod/net（done）", self.r("gate", "finish")[1])  # 検証役がまだ
+        self.assertEqual(self.r("verify", "--unit-file", str(spec))[0], 0)
+        self.commit_all("verified")
+        rc, _, _ = run("queue", "add", "--repo", str(self.repo), "decision", "--subject", "s", "--candidate", "a")
+        self.commit_all("queue")
+        self.assertIn("判断待ちが 1 件", self.r("gate", "finish")[1])
+        qid = atlas_run.queue_id("decision", "s", "")
+        run("queue", "resolve", "--repo", str(self.repo), qid, "--choice", "a", "--by", "reviewer")
+        self.commit_all("resolve")
+        rc, out, _ = self.r("gate", "finish")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.r("finish")[0], 0)
+
+    def test_tampered_evidence_fails(self):
+        spec = self.plan_with_unit()
+        self.assertEqual(self.ask(spec)[0], 0)
+        ledger = self.repo / "facts" / "ledger.jsonl"
+        fact = json.loads(ledger.read_text("utf-8").splitlines()[0])
+        fact["refs"][0]["sha256"] = "0" * 64
+        ledger.write_text(json.dumps(fact) + "\n", encoding="utf-8")
+        self.commit_all("tamper")
+        rc, out, _ = self.r("gate", "milestone")
+        self.assertEqual(rc, 1)
+        self.assertIn("根拠の中身が変わりました", out)
+        rc, _, err = self.r("milestone")
+        self.assertEqual(rc, 2)
+
+    def test_differential_update(self):
+        spec = self.plan_with_unit()
+        self.assertEqual(self.ask(spec)[0], 0)
+        self.assertEqual(self.r("verify", "--unit-file", str(spec))[0], 0)
+        self.commit_all("unit")
+        self.assertEqual(self.r("finish")[0], 0)
+        # 根拠に関係の無いファイルだけが変わった断面: 作り直さずに取り込める
+        (self.source / "src" / "main.c").write_text("int main(void) { return 2; }\n", encoding="utf-8")
+        sh(self.source, "git", "commit", "-q", "-am", "main")
+        os.environ["ATLAS_TODAY"] = "20261220"
+        self.assertEqual(self.r("start", "update")[0], 0)
+        calls = len(self.calls())
+        self.assertIn("skip", self.ask(spec)[1])
+        self.assertEqual(len(self.calls()), calls)
+        self.assertEqual(self.r("gate", "milestone")[0], 0)
+        self.assertEqual(self.r("abandon", "--reason", "next")[0], 0)
+        # 根拠の行が変わった断面: 作り直すまで取り込めない
+        text = (self.source / "src" / "net.c").read_text("utf-8").replace("return fd > 0;", "return fd >= 0;")
+        (self.source / "src" / "net.c").write_text(text, encoding="utf-8")
+        sh(self.source, "git", "commit", "-q", "-am", "net")
+        os.environ["ATLAS_TODAY"] = "20261221"
+        self.assertEqual(self.r("start", "update")[0], 0)
+        rc, out, _ = self.r("gate", "milestone")
+        self.assertEqual(rc, 1)
+        self.assertIn("根拠の中身が変わりました", out)
+        self.assertNotIn("skip", self.ask(spec)[1])
+        self.commit_all("redo")
+        rc, out, _ = self.r("gate", "milestone")
+        self.assertEqual(rc, 0, out)
+
+
+if __name__ == "__main__":
+    unittest.main()
