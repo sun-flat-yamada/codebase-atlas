@@ -123,6 +123,18 @@ class HumanProjectionTest(UnitPipelineCase):
             out, atlas_human.render(facts, items, model, ["cfg-a"], Counter({("net", "core"): 3}), atlas_run.make_id)
         )
 
+    def test_presence_all_is_not_a_condition(self):
+        facts = [dict(f) for f in atlas_run.read_ledger(self.repo)]
+        facts[0]["presence"] = "all"
+        extra = {**facts[0], "id": facts[0]["id"][:-1] + "x", "presence": "cfg-a || cfg-b"}
+        out = atlas_human.render(
+            facts + [extra], atlas_run.read_items(self.repo), None, ["cfg-a"], Counter(), atlas_run.make_id
+        )
+        conf = out[atlas_human.CONFIGURATIONS]
+        self.assertNotIn("〔all〕", conf)
+        self.assertIn("| cfg-a | 1 |", conf)
+        self.assertIn("すべての構成で成り立つ事実（presence: all）: 1 件", conf)
+
 
 class DenominatorAdrTest(RunnerCase):
     def setUp(self) -> None:
@@ -156,6 +168,14 @@ class DenominatorAdrTest(RunnerCase):
     def test_example_inside_the_comment_does_not_count(self):
         drops, problems = atlas_run.adr_drops(atlas_run.DECISIONS_TEMPLATE)
         self.assertEqual((drops, problems), (set(), []))
+
+    def test_example_inside_a_code_block_does_not_count(self):
+        text = (
+            "## ADR-1: a\n- **分母から外す**: unit:x\n\n書き方の例:\n\n```markdown\n## ADR-9: 例\n"
+            "- **分母から外す**: config:example\n```\n~~~\n- **分母から外す**: unit:y\n~~~\n"
+        )
+        drops, problems = atlas_run.adr_drops(text)
+        self.assertEqual((drops, problems), ({"unit:x"}, []))
 
     def test_duplicate_adr_numbers_are_reported(self):
         text = "## ADR-1: a\n- **分母から外す**: unit:x\n## ADR-1: b\n- **分母から外す**: partition:y、config:z\n"

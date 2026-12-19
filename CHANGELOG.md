@@ -144,6 +144,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- `presence: all` and ADR examples (#42, #44): the human chapter on configurations no longer lists facts with
+  `presence: all` as a condition of their own (counted as zero for every configuration); it reports how many
+  facts hold in every configuration. `adr_drops` skips fenced code blocks, so an example "分母から外す" line in
+  `decisions.md` no longer excuses a real drop of the denominator.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.
