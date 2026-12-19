@@ -10,7 +10,9 @@ AI 駆動ワークフローを、`init.sh` + テンプレート群 + プレイ�
 reverse-spec-flow v2.2.1 を基に、**コードベースの解析手段として graphify を組み込んだ**（`GP-108`）。
 
 - 依存パッケージ・ビルドシステムは**存在しない**（bash + Markdown ＋ Python 標準ライブラリのみ）。
-  Python は `tools/atlas_graph.py`（graphify との突き合わせ）と `scripts/automerge.py`（Auto-Pilot）に限る。
+  Python は `tools/`（`atlas_graph.py` = graphify との突き合わせ、`atlas_run.py` = コードベース調査ワークフローの入口など、
+  標準ライブラリだけのスクリプト）と `scripts/automerge.py`（Auto-Pilot）に置く。標準ライブラリ以外を import しないことは
+  `tests/test_stdlib_only.py` が検査する。
   テストは `selftest.sh`（フレームワーク全体）と `python3 -m unittest discover -s tests`（Python 部分）。
 - このリポジトリは GitHub で管理する（`sun-flat-yamada/codebase-atlas`）。`init.sh` は**別の**新規リポジトリ（仕様リポジトリ）を作る。
 - **graphify は外部の道具**（`uv tool install git+https://github.com/sun-flat-yamada/graphify@<GRAPHIFY_TESTED_REF>`）。同梱しない。
@@ -24,7 +26,10 @@ reverse-spec-flow v2.2.1 を基に、**コードベースの解析手段とし�
   「消費時の検索/chat（将来ポータル）」と「無人自動生成（自動化版）」の 2 局面のみで、いずれもスコープ外。
   この境界を変える提案が来たら、ツール非依存・依存ゼロの核心価値と衝突しないか必ず確認する（詳細は `pipeline.md` スコープ境界節）。
 
-## 唯一の主要コマンド
+## 主要コマンド（2 つのワークフローの入口）
+
+仕様生成ワークフローの入口は `init.sh`、コードベース調査ワークフロー（`docs/designs/investigation-workflow.md`。#12 D16）の
+入口は `tools/atlas_run.py` である。2 つは互いの成果物やゲートを書き換えない。
 
 ```bash
 ./init.sh <解析対象ソースのパス> <spec-name> [purpose] [--playbook <name|path>] [--host <name|path>] [--code-graph-tool graphify|none]
@@ -36,9 +41,18 @@ reverse-spec-flow v2.2.1 を基に、**コードベースの解析手段とし�
 テンプレートを配置して初期コミットし、`spec/<spec-name>` ブランチに切り替える。
 解析対象ソースは**コピーも変更もしない**（参照専用）。
 
+```bash
+python3 tools/atlas_run.py init <解析対象ソースのパス> <名前>   # 調査リポジトリ <source>-atlas/ と初期化 1 段目のブランチ
+python3 tools/atlas_run.py start plan|explore|update|audit    # 調査リポジトリの中で（または --repo）。本線 atlas/<名前> から解析用ブランチを切る
+python3 tools/atlas_run.py milestone | finish | check-mainline
+```
+
+`atlas_run.py init` は解析対象の隣に `<source>-atlas/`（本線 `atlas/<名前>`）を作る。解析は `run/<名前>/<種類>-<日付>-<断面>` の
+ブランチで行い、本線へはマージコミットでだけ取り込む。解析対象はやはり**コピーも変更もしない**。
+
 ## 決定的に重要な役割分担（セッション境界）
 
-**このリポジトリで行うのは init.sh の実行（STEP 1）まで。** 実際の仕様書生成作業（Phase 0〜4）は
+**このリポジトリで行うのは init.sh・`atlas_run.py init` の実行（STEP 1）まで。** 実際の仕様書生成作業（Phase 0〜4）は
 生成された `<source>-spec/`（ルート。`spec-extraction/` で開かない）を開いて**別セッション**で行う。ここで解析作業を始めてはいけない。
 
 生成される構造:
