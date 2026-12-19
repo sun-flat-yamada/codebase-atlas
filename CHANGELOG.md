@@ -8,6 +8,14 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Investigation runner, run records and resume (#50, #51, #19): `ask --unit` records each unit's estimated
+  cost, tokens, context hash and input fingerprint in `runs/<run>/units.jsonl` and does not redo finished
+  units; usage limits and capacity errors that outlast the configured wait pause the run (exit 75) after
+  discarding partial output, while authentication and billing refusals stop it (exit 3); `resume` continues
+  the one open run after the usage-limit reset time or a fixed interval, runs the gate first and lists
+  unfinished units; `units pending` and `units report` show progress and usage; `queue add|resolve|list`
+  keeps the decision and verification queues append-only in `queue/*.jsonl` and renders the same list from
+  the same records. Shards write their unit records and queue entries under `shards/<shard>/`.
 - Investigation runner `tools/atlas_run.py` (#49), the entry point of the codebase investigation workflow:
   `init` creates `<source>-atlas/` next to the target (mainline `atlas/<name>`) and opens the first setup
   branch; `start` cuts `run/<name>/<kind>-<date>-<sha7>` from the mainline and records the snapshot, the
