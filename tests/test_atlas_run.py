@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -612,6 +613,42 @@ class QueueTest(AskCase):
         before = atlas_run.queue_items(events)
         path.write_text("".join(atlas_run.dumps_line(e) + "\n" for e in reversed(events)), encoding="utf-8")
         self.assertEqual(atlas_run.queue_items(atlas_run.queue_events(self.repo, "decision")), before)
+
+    def test_pipes_and_newlines_do_not_break_the_table(self):
+        self.add("decision", "--subject", "戻り値は int | null か\n二行目", "--candidate", "A | B", "--candidate", "C")
+        self.assertEqual(run("queue", "list", "--repo", str(self.repo))[0], 0)
+        text = (self.repo / "queue" / "README.md").read_text("utf-8")
+        row = next(line for line in text.splitlines() if line.startswith("| DQ-"))
+        self.assertIn("int \\| null か<br>二行目", row)
+        self.assertIn("A \\| B / C", row)
+        self.assertEqual(len(re.findall(r"(?<!\\)\|", row)), 7)  # 6 列の区切りだけ
+
+    def test_a_resolved_item_that_comes_back_is_reopened(self):
+        qid = self.add("decision", "--subject", "s", "--candidate", "a", "--evidence", "src/a.c:1")
+        rc, _, err = run("queue", "resolve", "--repo", str(self.repo), qid, "--choice", "a", "--by", "r")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            self.add("decision", "--subject", "s", "--candidate", "a", "--evidence", "src/a.c:9"), f"reopened {qid}"
+        )
+        item = atlas_run.queue_items(atlas_run.queue_events(self.repo, "decision"))[qid]
+        self.assertIsNone(item["resolution"])
+        self.assertEqual(item["evidence"], ["src/a.c:9"])
+        self.assertEqual(self.add("decision", "--subject", "s", "--candidate", "a"), f"exists {qid}")
+        rc, _, err = run("queue", "resolve", "--repo", str(self.repo), qid, "--choice", "b", "--by", "r")
+        self.assertEqual(rc, 0, err)  # 開き直した問いは、もう一度決められる
+        item = atlas_run.queue_items(atlas_run.queue_events(self.repo, "decision"))[qid]
+        self.assertEqual(item["resolution"]["choice"], "b")
+
+    def test_queue_events_are_committed_on_the_run_branch(self):
+        self.finish_setup_and_plan()
+        self.assertEqual(self.r("start", "explore")[0], 0)
+        qid = self.add("decision", "--subject", "s", "--candidate", "a")
+        rc, _, err = run("queue", "resolve", "--repo", str(self.repo), qid, "--choice", "a", "--by", "r")
+        self.assertEqual(rc, 0, err)
+        status = sh(self.repo, "git", "status", "--porcelain", "--", "queue")
+        self.assertEqual(status, "")  # 次の単位が書きかけを捨てても、キューは残る
+        log = sh(self.repo, "git", "log", "--format=%s", "-2").split()
+        self.assertIn(f"{qid}", " ".join(log))
 
     def test_decision_needs_candidates(self):
         rc, _, err = run("queue", "add", "--repo", str(self.repo), "decision", "--subject", "s")

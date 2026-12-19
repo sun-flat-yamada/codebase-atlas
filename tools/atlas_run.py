@@ -2522,14 +2522,27 @@ def queue_events(repo: Path, kind: str, base: Path | None = None) -> list[dict]:
 
 def queue_items(events: list[dict]) -> dict[str, dict]:
     """追記だけの記録を畳んで、項目ごとのいまの姿にする。"""
-    # 併合（union）で行の順が入れ替わっても同じ姿になるよう、追加を先に、決着を後に畳む。
+    # 併合（union）で行の順が入れ替わっても同じ姿になるよう、追加を先に畳み、決着と再開（reopen）は
+    # 記録の時刻の順に当てる（#50。決着した問いが後の走行でまた出たら、同じ ID のまま開き直す）。
     items: dict[str, dict] = {}
     for e in events:
         if e["op"] == "add" and e["id"] not in items:
             items[e["id"]] = {**e, "resolution": None}
-    for e in events:
-        if e["op"] == "resolve" and e["id"] in items and items[e["id"]]["resolution"] is None:
-            items[e["id"]]["resolution"] = e
+    # 同じ秒の記録は、ファイルに書いた順に当てる（1 つの走行の追記は順を保つ）。
+    later = sorted(
+        ((e.get("at", ""), n, e) for n, e in enumerate(events) if e["op"] in ("resolve", "reopen")),
+        key=lambda x: x[:2],
+    )
+    for _, _, e in later:
+        item = items.get(e["id"])
+        if item is None:
+            continue
+        if e["op"] == "resolve" and item["resolution"] is None:
+            item["resolution"] = e
+        elif e["op"] == "reopen" and item["resolution"] is not None:
+            item["resolution"] = None
+            item["evidence"] = e.get("evidence") or item.get("evidence")
+            item["reopened"] = e.get("run", "")
     return items
 
 
@@ -2556,20 +2569,37 @@ def render_queue(repo: Path) -> str:
         if open_:
             lines += ["| ID | 決めること | 候補 | おすすめ | 根拠 | 単位 |", "|---|---|---|---|---|---|"]
             for i in open_:
-                candidates = " / ".join(i.get("candidates") or [])
-                evidence = "<br>".join(i.get("evidence") or [])
+                candidates = " / ".join(md_cell(c) for c in i.get("candidates") or [])
+                evidence = "<br>".join(md_cell(e) for e in i.get("evidence") or [])
+                recommendation = md_cell(i.get("recommendation") or "")
                 lines.append(
-                    f"| {i['id']} | {i['subject']} | {candidates} | {i.get('recommendation') or ''} | "
-                    f"{evidence} | {i.get('unit') or ''} |"
+                    f"| {i['id']} | {md_cell(i['subject'])} | {candidates} | {recommendation} | "
+                    f"{evidence} | {md_cell(i.get('unit') or '')} |"
                 )
             lines.append("")
         if closed:
             lines += ["| ID | 決めること | 決めた内容 | 決めた人 |", "|---|---|---|---|"]
             for i in closed:
                 r = i["resolution"]
-                lines.append(f"| {i['id']} | {i['subject']} | {r.get('choice', '')} | {r.get('by', '')} |")
+                choice, by = md_cell(r.get("choice", "")), md_cell(r.get("by", ""))
+                lines.append(f"| {i['id']} | {md_cell(i['subject'])} | {choice} | {by} |")
             lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def md_cell(value: object) -> str:
+    """表の 1 マス。| と改行で表が崩れないようにする（#50。型の Foo | Bar や論理和が入りうる）。"""
+    return str(value).replace("\r\n", "\n").replace("|", "\\|").replace("\n", "<br>")
+
+
+def commit_queue(repo: Path, base: Path, kind: str, message: str) -> None:
+    """走行のあいだのキューの追記は、すぐコミットする（次の単位が止まって書きかけを捨てても消えない。#50）。"""
+    cfg = load_config(repo)
+    if current_branch(repo) == mainline(cfg):
+        return  # 本線では人が決めた記録を人がコミットする
+    rel = str((base / QUEUE_FILES[kind]).relative_to(repo))
+    git(repo, "add", "--", rel)
+    git(repo, "commit", "-q", "-m", message, "--", rel)
 
 
 def write_queue_list(repo: Path) -> Path:
@@ -2584,8 +2614,25 @@ def cmd_queue_add(args: argparse.Namespace) -> int:
     branch = working_run(repo, load_state(repo))  # 走行のあいだに積む（本線では積まない）
     base = own_dir(repo)
     qid = queue_id(args.kind, args.subject, args.unit or "")
-    if qid in queue_items(queue_events(repo, args.kind, base)):
+    existing = queue_items(queue_events(repo, args.kind, base)).get(qid)
+    if existing is not None and existing["resolution"] is None:
         print(f"exists {qid}")
+        return 0
+    if existing is not None:  # 決着した問いがまた出た: 同じ ID で開き直す（#50）
+        append_event(
+            base,
+            args.kind,
+            {
+                "op": "reopen",
+                "id": qid,
+                "evidence": args.evidence,
+                "unit": args.unit or "",
+                "run": branch,
+                "at": now_iso(),
+            },
+        )
+        commit_queue(repo, base, args.kind, f"atlas: reopen {qid}")
+        print(f"reopened {qid}")
         return 0
     if args.kind == "decision" and not args.candidate:
         raise InputError("判断待ちには候補（--candidate）を 1 つ以上つけてください")
@@ -2602,6 +2649,7 @@ def cmd_queue_add(args: argparse.Namespace) -> int:
         "at": now_iso(),
     }
     append_event(base, args.kind, event)
+    commit_queue(repo, base, args.kind, f"atlas: queue {qid}")
     print(qid)
     return 0
 
@@ -2618,6 +2666,7 @@ def cmd_queue_resolve(args: argparse.Namespace) -> int:
     if items[args.id]["resolution"] is not None:
         raise InputError(f"もう決着しています: {args.id}")
     append_event(base, kind, {"op": "resolve", "id": args.id, "choice": args.choice, "by": args.by, "at": now_iso()})
+    commit_queue(repo, base, kind, f"atlas: resolve {args.id}")
     print(f"resolved {args.id}")
     return 0
 
