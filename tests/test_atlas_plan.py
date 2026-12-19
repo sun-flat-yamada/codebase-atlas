@@ -88,6 +88,25 @@ class DiagramTest(unittest.TestCase):
         self.assertGreater(omitted["edges"], 0)
         self.assertIn("p80", text)  # 重い辺から残す
 
+    def test_class_diagram_uses_plain_labels_and_no_empty_relation_label(self):
+        text = atlas_plan.domain_diagram(
+            {
+                "concepts": [{"name": 'Order "A"'}, {"name": "Item<T>"}],
+                "relations": [
+                    {"from": 'Order "A"', "to": "Item<T>"},
+                    {"from": "Item<T>", "to": 'Order "A"', "label": "a:b"},
+                ],
+            }
+        )
+        self.assertNotIn("#quot;", text)
+        self.assertNotIn("#lt;", text)
+        self.assertIn('["Order ”A”"]', text)
+        self.assertIn('["Item＜T＞"]', text)
+        lines = text.splitlines()
+        self.assertFalse(any(line.rstrip().endswith(":") for line in lines))  # 空のラベルの「 : 」を残さない
+        self.assertTrue(any(line.endswith(" : a：b") for line in lines))
+        self.assertRegex(atlas_plan.domain_diagram({}), r'class n_[0-9a-f]+\["未確定"\]')
+
     def test_labels_are_escaped(self):
         self.assertEqual(atlas_plan.mermaid_label('a"b<c>[d]|e'), "a#quot;b#lt;c#gt;#91;d#93;#124;e")
 
