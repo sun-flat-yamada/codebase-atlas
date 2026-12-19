@@ -8,6 +8,16 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Investigation plan (#41, #21, #22, #20): `atlas_run.py plan` keeps one machine-readable plan
+  (`01-plan/plan/model.json`: partitions, hypothesised partition edges, milestones M0-M4, thresholds, budget
+  shares, viewpoint priorities, units) and generates `work-plan.md`, `roadmap.md` and the plan-review
+  `plan/overview.md` from it; the gate fails when they drift or the unit list differs from `01-plan/units/`.
+  `plan sample` picks reading samples per partition deterministically (PageRank within the partition, entry
+  candidates from the Playbook, recent churn, sparse files, seeded random; shared base files in their own
+  stratum). The partition dependency map is the code graph's file edges summed by partition, folded above
+  30 nodes / 60 edges with the omitted count, in fixed order with escaped labels. `plan measure` measures the
+  mid-course conditions (Reflexion-style mismatch, failure rate per stratum, budget ratio, stall in M0/M1,
+  recent failure rate) and appends them to `plan/checkpoints.jsonl` (exit 1 to revise, 5 to stop).
 - Investigation gates, verifier and secret scanning (#16, #37, #27): `ask --unit-file` runs a first-stage
   check (schema, cited ranges exist and were given, no citation of branches the configuration skips) and
   never sends failing units to the verifier; after `ATLAS_MAX_TRIES` failures or the same error twice the

@@ -252,9 +252,9 @@ class FingerprintTest(UnitPipelineCase):
 
 class ShardUnitTest(UnitPipelineCase):
     def test_shard_outputs_are_assembled(self):
-        self.commit(atlas_run.PLAN_FILE, "# 計画\n")
         self.assertEqual(self.r("finish")[0], 0)
         self.assertEqual(self.r("start", "plan")[0], 0)
+        self.write_plan()
         self.assertEqual(self.r("approve-plan", "--by", "reviewer")[0], 0)
         self.assertEqual(self.r("finish")[0], 0)
         self.assertEqual(self.r("start", "explore")[0], 0)

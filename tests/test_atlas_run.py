@@ -82,11 +82,22 @@ class RunnerCase(unittest.TestCase):
     def branch(self) -> str:
         return sh(self.repo, "git", "rev-parse", "--abbrev-ref", "HEAD")
 
+    def write_plan(self) -> None:
+        """計画の正本を既定の形で作り、生成物をそろえてコミットする（plan の走行で）。"""
+        for argv in (
+            ("plan", "init", "--repo", str(self.repo), "--force"),
+            ("plan", "render", "--repo", str(self.repo)),
+        ):
+            rc, _, err = run(*argv)
+            self.assertEqual(rc, 0, err)
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "plan")
+
     def finish_setup_and_plan(self) -> None:
         self.commit(atlas_run.LOCK_FILE, json.dumps({"configurations": ["default"]}))
         self.assertEqual(self.r("finish")[0], 0)
         self.assertEqual(self.r("start", "plan")[0], 0)
-        self.commit(atlas_run.PLAN_FILE, "# 調査計画\n")
+        self.write_plan()
         rc, _, err = self.r("approve-plan", "--by", "reviewer")
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.r("finish")[0], 0)
@@ -137,7 +148,7 @@ class TwoStageInitTest(RunnerCase):
         self.assertEqual(rc, 2)
         self.assertIn("承認されていません", err)
         self.assertEqual(self.r("start", "plan")[0], 0)
-        self.commit(atlas_run.PLAN_FILE, "# 調査計画\n")
+        self.write_plan()
         self.assertEqual(self.r("approve-plan", "--by", "reviewer")[0], 0)
         self.assertEqual(self.r("finish")[0], 0)
         rc, out, err = self.r("start", "explore")

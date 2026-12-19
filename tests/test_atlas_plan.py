@@ -1,0 +1,198 @@
+"""調査計画（tools/atlas_plan.py と atlas_run.py plan）の単体テスト（#41・#21・#22・#20）。
+
+同じ入力と種からは同じサンプル・同じ図・同じ判定が出ること、図の辺がコードグラフの辺と一致すること、
+計画の正本と生成物の食い違いを検査が見つけることを、合成の題材で確かめる。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import unittest
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / "tools"))
+
+import atlas_plan  # noqa: E402
+import atlas_run  # noqa: E402
+from test_atlas_run import RunnerCase, run, sh  # noqa: E402
+
+GRAPH = ROOT / "tests" / "fixtures" / "graphify-out" / "graph.json"
+
+FILES = [f"{d}/f{i}.c" for d in ("core", "net", "ui", "db") for i in range(4)] + ["base/log.c"]
+EDGES = Counter(
+    {
+        ("net/f0.c", "core/f0.c"): 3,
+        ("ui/f0.c", "core/f0.c"): 2,
+        ("db/f1.c", "core/f0.c"): 1,
+        ("net/f1.c", "net/f0.c"): 2,
+        ("net/f2.c", "net/f0.c"): 1,
+        ("core/f1.c", "base/log.c"): 1,
+        ("net/f3.c", "base/log.c"): 1,
+        ("ui/f1.c", "base/log.c"): 1,
+        ("db/f2.c", "base/log.c"): 1,
+        ("ui/f2.c", "net/f1.c"): 1,
+    }
+)
+
+
+def parts() -> list[dict]:
+    return atlas_plan.partitions_from_files(FILES, 1)
+
+
+class SamplingTest(unittest.TestCase):
+    def test_same_seed_same_sample(self):
+        a = atlas_plan.sample(FILES, EDGES, parts(), 1, seed=7, entries=["ui/f3.c"], churn={"db/f3.c": 5})
+        b = atlas_plan.sample(FILES, EDGES, parts(), 1, seed=7, entries=["ui/f3.c"], churn={"db/f3.c": 5})
+        self.assertEqual(a, b)
+        self.assertEqual(atlas_plan.samples_tsv(a), atlas_plan.samples_tsv(b))
+
+    def test_methods(self):
+        rows = atlas_plan.sample(FILES, EDGES, parts(), 1, seed=1, entries=["ui/f3.c"], churn={"db/f3.c": 5})
+        got = {(r["stratum"], r["method"]): r["file"] for r in rows}
+        self.assertEqual(got[("net", "centrality")], "net/f0.c")  # 区画の中で最も参照される
+        self.assertEqual(got[("ui", "entry")], "ui/f3.c")
+        self.assertEqual(got[("db", "change")], "db/f3.c")
+        # 4 つの区画から使われる基盤は shared の枠に分ける
+        self.assertIn(("shared", "centrality"), got)
+        self.assertNotIn("base/log.c", [r["file"] for r in rows if r["stratum"] != "shared"])
+        self.assertEqual(len({r["file"] for r in rows}), len(rows))  # 同じファイルを二度選ばない
+
+    def test_no_git_reassigns_to_other_methods(self):
+        rows = atlas_plan.sample(FILES, EDGES, parts(), 1, seed=1, churn={})
+        self.assertNotIn("change", {r["method"] for r in rows})
+
+
+class DiagramTest(unittest.TestCase):
+    def test_dependency_edges_match_the_code_graph(self):
+        pe = atlas_plan.partition_edges(EDGES, parts())
+        text, omitted = atlas_plan.dependency_diagram(pe)
+        ids = {atlas_plan.mermaid_id(p): p for e in pe for p in e}
+        drawn = Counter()
+        for m in re.finditer(r"^\s+(n_[0-9a-f]+) -->\|(\d+)\| (n_[0-9a-f]+)$", text, re.MULTILINE):
+            drawn[(ids[m.group(1)], ids[m.group(3)])] = int(m.group(2))
+        self.assertEqual(drawn, pe)
+        self.assertEqual(omitted["edges"], 0)
+        self.assertEqual(
+            text, atlas_plan.dependency_diagram(Counter(dict(reversed(list(pe.items())))))[0]
+        )  # 並びで変わらない
+
+    def test_large_graph_is_folded_with_the_omitted_count(self):
+        edges = Counter({(f"p{i}", f"p{i + 1}"): i + 1 for i in range(80)})
+        text, omitted = atlas_plan.dependency_diagram(edges, max_nodes=30, max_edges=60)
+        self.assertLessEqual(len(re.findall(r"-->", text)), 60)
+        self.assertGreater(omitted["edges"], 0)
+        self.assertIn("p80", text)  # 重い辺から残す
+
+    def test_labels_are_escaped(self):
+        self.assertEqual(atlas_plan.mermaid_label('a"b<c>[d]|e'), "a#quot;b#lt;c#gt;#91;d#93;#124;e")
+
+
+class MeasureTest(unittest.TestCase):
+    def model(self) -> dict:
+        m = json.loads(json.dumps(atlas_plan.DEFAULT_MODEL))
+        m["partitions"] = parts()
+        m["units"] = ["u1", "u2", "u3", "u4"]
+        m["budget"]["total_usd"] = 10
+        return m
+
+    def test_reflexion_and_same_result(self):
+        m = self.model()
+        m["model"]["edges"] = [["net", "core"], ["ui", "db"]]
+        code = atlas_plan.partition_edges(EDGES, parts())
+        r1 = atlas_plan.measure(m, code, [], {}, [], "M1")
+        r2 = atlas_plan.measure(m, code, [], {}, [], "M1")
+        self.assertEqual(r1, r2)
+        self.assertIn(["ui", "db"], r1["reflexion"]["absences"])
+        self.assertIn(["ui", "core"], r1["reflexion"]["divergences"])
+        self.assertIn("mismatch", r1["triggers"])
+
+    def test_fail_rate_budget_and_breaker(self):
+        m = self.model()
+        code = Counter()
+        recs = [{"unit": "u1", "status": "invalid", "cost_usd": 4}, {"unit": "u1", "status": "done", "cost_usd": 4}]
+        r = atlas_plan.measure(m, code, recs, {"u1": "net"}, [], "M2")
+        self.assertEqual(r["fail_rates"], {"net": 0.5})
+        self.assertIn("fail_rate", r["triggers"])
+        self.assertIn("budget", r["triggers"])  # 予算の 80% で進み具合 25%
+        bad = [{"unit": f"x{i}", "status": "held"} for i in range(10)]
+        self.assertTrue(atlas_plan.measure(m, code, bad, {}, [], "M3")["stop"])
+
+    def test_stall_only_in_early_milestones(self):
+        m = self.model()
+        code = Counter({("a", "b"): 1})
+        prev = [{"growth": {"units": 0, "edges": 1}}] * 3
+        self.assertIn("stall", atlas_plan.measure(m, code, [], {}, prev, "M1")["triggers"])
+        self.assertNotIn("stall", atlas_plan.measure(m, code, [], {}, prev, "M3")["triggers"])
+
+
+class PlanCommandTest(RunnerCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.init()
+        self.commit(atlas_run.LOCK_FILE, "{}")
+        self.assertEqual(self.r("finish")[0], 0)
+        self.assertEqual(self.r("start", "plan")[0], 0)
+
+    def plan(self, *argv: str) -> tuple[int, str, str]:
+        return run("plan", argv[0], "--repo", str(self.repo), *argv[1:])
+
+    def test_init_sample_render_and_check(self):
+        self.commit("01-plan/units/a.json", json.dumps({"unit": "web/a"}))
+        self.assertEqual(self.plan("init", "--graph", str(GRAPH), "--depth", "5")[0], 0)
+        model = atlas_plan.load_model(self.repo)
+        self.assertEqual(
+            [p["id"] for p in model["partitions"]],
+            ["src-main-java-shop-repo", "src-main-java-shop-service", "src-main-java-shop-web"],
+        )
+        self.assertEqual(model["units"], ["web/a"])
+        self.assertEqual(self.plan("sample", "--graph", str(GRAPH), "--seed", "3")[0], 0)
+        first = (self.repo / atlas_plan.SAMPLES).read_text("utf-8")
+        self.assertEqual(self.plan("sample", "--graph", str(GRAPH), "--seed", "3")[0], 0)
+        self.assertEqual((self.repo / atlas_plan.SAMPLES).read_text("utf-8"), first)
+        self.assertEqual(self.plan("render")[0], 0)
+        overview = (self.repo / atlas_plan.OVERVIEW).read_text("utf-8")
+        self.assertIn("-->|3|", overview)  # web → service、service → repo（コードグラフの重み）
+        self.assertEqual(overview.count("```mermaid"), 5)  # 図 5 つと計画表
+        self.assertIn("## 5. 観点 × 区画の計画表", overview)
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "plan")
+        self.assertEqual(self.r("gate", "milestone")[0], 0)
+        # 生成物を手で直すと、正本と合わないことを検査が見つける
+        wp = self.repo / atlas_plan.WORK_PLAN
+        wp.write_text(wp.read_text("utf-8") + "手で足した行\n", encoding="utf-8")
+        rc, out, _ = self.r("gate", "milestone")
+        self.assertEqual(rc, 1)
+        self.assertIn("正本と合いません", out)
+        self.assertEqual(self.plan("render")[0], 0)
+        # 単位の定義だけ足して正本に入れていない
+        self.commit("01-plan/units/b.json", json.dumps({"unit": "web/b"}))
+        rc, out, _ = self.r("gate", "milestone")
+        self.assertIn("計画の単位と 01-plan/units が合いません", out)
+        self.assertEqual(self.plan("sync-units")[0], 0)
+        self.assertEqual(self.plan("render")[0], 0)
+        self.assertEqual(self.r("gate", "milestone")[0], 0)
+
+    def test_measure_appends_checkpoints(self):
+        self.assertEqual(self.plan("init", "--graph", str(GRAPH), "--depth", "5")[0], 0)
+        rc, out, _ = self.plan("measure", "--milestone", "M1")
+        self.assertEqual(rc, 1)  # 仮の全体像が空なので、コードの辺はすべて食い違い
+        self.assertIn('"mismatch"', out)
+        model = atlas_plan.load_model(self.repo)
+        model["model"]["edges"] = [
+            ["src-main-java-shop-service", "src-main-java-shop-repo"],
+            ["src-main-java-shop-web", "src-main-java-shop-service"],
+        ]
+        atlas_plan.write_model(self.repo, model)
+        rc, out, _ = self.plan("measure", "--milestone", "M2")
+        self.assertEqual(rc, 0, out)
+        lines = (self.repo / atlas_plan.CHECKPOINTS).read_text("utf-8").splitlines()
+        self.assertEqual(len(lines), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
