@@ -130,7 +130,7 @@ generated-by: <生成器と版>
 
 - 解析対象のコードを送ってよいのは、**組織が契約・許可した提供元だけ**（例: Claude、GitHub Copilot、GCP の Vertex AI）。
 - **生成には Claude を既定で使い、GitHub Copilot CLI を補助に使う**（2026-12-18 決定）。
-- `gate-config.env` に許可リスト（例: `ALLOWED_MODEL_PROVIDERS=anthropic,github-copilot`）を持ち、
+- 調査リポジトリの `atlas.config.env` に許可リスト（例: `ALLOWED_MODEL_PROVIDERS=anthropic,github-copilot`）を持ち、
   走行の記録（進捗ノート）に実際に使った提供元とモデルを残す。許可リストに無い提供元を記録に見つけたら FAIL にする。
 - **LLM はクラウド SaaS 型の Claude を前提とする**（Claude Enterprise・Team・Pro プラン。2026-12-19 決定）。
   ローカル LLM での実行は必須にしない。手元の機械は LLM を動かさないので、GPU は要らない。
@@ -227,7 +227,7 @@ flowchart LR
 3. ~~対象のビルドの仕組みと構成の数~~ → **決定済み**（2026-12-18）: 事前には決めず、対象のセットアップ時に
    機構が調べて候補を出し、人が確認して確定・記録する（[configuration-views.md](configuration-views.md#セットアップ時の調査と確定)）。
 4. ~~送り先の許可リスト~~ → **決定済み**（2026-12-18）: 生成は Claude を既定、GitHub Copilot CLI を補助とする。
-   残るのは使うモデルの名前を `gate-config.env` にどう書くかだけ。
+   残るのは使うモデルの名前を `atlas.config.env` にどう書くかだけ。
 5. **解析用コンテナのイメージを配るか。** 今は各自がビルドする（初回 10 分前後）。GitHub Container Registry に
    置けば開くだけで済むが、公開範囲を決める必要がある。
 
