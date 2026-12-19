@@ -567,6 +567,32 @@ class UsageTest(AskCase):
 
 
 class ResumeTest(AskCase):
+    def test_resume_lists_unfinished_planned_units_only(self):
+        # 検証まで終わった単位は続けない。計画にあって一度も始めていない単位は続ける（#51）
+        runs = self.repo / "runs" / f"setup-20261219-{self.sha7}" / "units.jsonl"
+        rows = [
+            {"unit": "u-verified", "phase": "generate", "status": "done", "input_fingerprint": "f"},
+            {"unit": "u-verified", "phase": "verify", "status": "verified"},
+            {"unit": "u-done", "phase": "generate", "status": "done", "input_fingerprint": "f"},
+        ]
+        runs.parent.mkdir(parents=True, exist_ok=True)
+        runs.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        planned = self.repo / "01-plan" / "units"
+        planned.mkdir(parents=True, exist_ok=True)
+        for u in ("u-verified", "u-new"):
+            (planned / f"{u}.json").write_text(json.dumps({"unit": u}), encoding="utf-8")
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "records")
+        state = self.state()
+        state["runs"][self.branch()].update(status="paused", paused_at="2026-01-01T00:00:00+00:00")
+        (self.source / ".git" / atlas_run.STATE_FILE).write_text(json.dumps(state), encoding="utf-8")
+        rc, out, err = self.r("resume", "--now")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            [x for x in out.splitlines() if x.startswith("pending")],
+            ["pending u-done\tverify", "pending u-new\tgenerate"],
+        )
+
     def test_usage_limit_pauses_discards_partial_and_resumes(self):
         os.environ["FAKE_MODE"] = "usage_limit"
         (self.repo / "facts" / "partial.jsonl").write_text('{"id":"half"}\n', encoding="utf-8")
