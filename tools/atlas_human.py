@@ -28,6 +28,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 
 import atlas_plan
+import atlas_unit
 
 GENERATOR = "atlas_human/1"  # 章立て・書式を変えたら上げる
 HUMAN_DIR = "human-knowledge"
@@ -74,7 +75,7 @@ def presence_mentions(presence: str, config: str) -> bool:
 def fact_line(f: dict) -> str:
     refs = ", ".join(f"{r['path']}:{r['start']}-{r['end']}" for r in f.get("refs", []))
     cond = f"〔{f['presence']}〕" if f.get("presence") else ""
-    return f"- {f['claim']}（{refs}）{cond}[[{f['id']}]]"
+    return f"- {f['claim']}（{refs}）{cond}{atlas_unit.impact_note(f)}[[{f['id']}]]"
 
 
 def chapter(make_id: Callable[[str, str, str], str], rel: str, part: str, title: str, facts: list[str]) -> list[str]:

@@ -12,6 +12,7 @@
 # 使い方:
 #   ./next-id.sh          全系列の次番号を表示
 #   ./next-id.sh GP       GP の次番号だけを数値で出力（スクリプトから使える）
+#   ./next-id.sh IV       調査用の規約（docs/investigation/rules.md の IV-N。#48）の次番号
 #   ./next-id.sh --check  フレームワーク本体の番号が他リポジトリと衝突していないか検査（exit 1 で衝突）
 #
 # 走査対象: 本リポジトリの pipeline.md / playbook.md ＋ 同階層の全 *-spec リポジトリのコピー。
@@ -86,6 +87,25 @@ fb_max() {
   } | sort -n | tail -1
 }
 
+# IV（調査用の規約。#48）は本体だけが採番する系列。台帳は docs/investigation/rules.md。
+# 読めなければ -1 を返し、呼び出し側で落とす（series_max と同じ fail-closed）。
+iv_max() {
+  local file="$SCRIPT_DIR/docs/investigation/rules.md"
+  if [ ! -r "$file" ]; then
+    echo "-1"; return
+  fi
+  { grep -oE '^## IV-[0-9]+' "$file" | grep -oE '[0-9]+'; echo 0; } | sort -n | tail -1
+}
+
+# next_seq <現在の最大> → 通常の連番（読めなければ落ちる）
+next_seq() {
+  if [ "$1" -lt 0 ]; then
+    echo "ERROR: 台帳（docs/investigation/rules.md）を読めないため採番できません。" >&2
+    exit 2
+  fi
+  echo $(( $1 + 1 ))
+}
+
 # 本体が定義している番号のうち、他リポジトリでも定義されているもの（＝意味の衝突）
 collisions() {
   local series="$1" file="$2" own other
@@ -132,6 +152,8 @@ case "${1:-}" in
   # FB（実運用フィードバック）は本体のみが採番する系列（プロジェクトは一度も採番していない）。
   # 帯を適用すると FB-100 になり不合理なので、FB は通常の連番のままにする。
   FB) echo $(( $(fb_max) + 1 )) ;;
+  # IV（調査用の規約）も本体だけが採番する系列なので、帯を使わず通常の連番にする。
+  IV) next_seq "$(iv_max)" ;;
   --check)
     found=""
     for pair in "GP pipeline.md" "SB playbook.md"; do
@@ -148,12 +170,13 @@ case "${1:-}" in
     ;;
   "")
     echo "=== 次に採るべき番号（フレームワーク帯 = ${FRAMEWORK_BASE} 番以降） ==="
-    printf '  GP-%s / SB-%s / FB-%s\n' \
-      "$(next_in_band "$(series_max GP)")" "$(next_in_band "$(series_max SB)")" "$(( $(fb_max) + 1 ))"
+    printf '  GP-%s / SB-%s / FB-%s / IV-%s\n' \
+      "$(next_in_band "$(series_max GP)")" "$(next_in_band "$(series_max SB)")" "$(( $(fb_max) + 1 ))" \
+      "$(next_seq "$(iv_max)")"
     echo ""
     echo "  ※ 単一連番を本体とプロジェクトが同時に消費すると必ず衝突する（3 回発生）。"
     echo "     本体は ${FRAMEWORK_BASE} 番以降を使い、プロジェクトが使う 1〜99 と構造的に分離する。"
-    echo "     FB は本体のみが採番する系列なので帯を適用しない（通常の連番）。"
+    echo "     FB と IV（調査用の規約）は本体のみが採番する系列なので帯を適用しない（通常の連番）。"
     echo ""
     echo "=== 占有状況 ==="
     printf '  %-28s GP最大=%s SB最大=%s\n' "reverse-spec-flow（本体）" \
@@ -170,6 +193,6 @@ case "${1:-}" in
     echo "※ 実測値を文書に書き写さない（書き写した瞬間に古くなる）。採番の直前に本コマンドを実行する。"
     ;;
   *)
-    echo "Usage: $0 [GP|SB|FB|--check]" >&2
+    echo "Usage: $0 [GP|SB|FB|IV|--check]" >&2
     exit 2 ;;
 esac
