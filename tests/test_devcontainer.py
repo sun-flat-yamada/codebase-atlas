@@ -24,6 +24,8 @@ COMPOSE = DEVCONTAINER / "compose.yaml"
 VERIFY = DEVCONTAINER / "verify-tools.sh"
 EGRESS = DEVCONTAINER / "egress"
 CHECK_EGRESS = DEVCONTAINER / "check-egress.sh"
+PUBLISH = ROOT / ".github" / "workflows" / "publish-image.yml"
+IMAGE = "ghcr.io/sun-flat-yamada/codebase-atlas-analysis"
 
 
 def _arg(name: str) -> str:
@@ -182,6 +184,22 @@ class DevcontainerTest(unittest.TestCase):
         self.assertTrue(CHECK_EGRESS.is_file())
         self.assertIn("COPY check-egress.sh /usr/local/bin/atlas-check-egress", DOCKERFILE.read_text(encoding="utf-8"))
         self.assertIn("atlas-check-egress", VERIFY.read_text(encoding="utf-8"))
+
+    def test_image_is_published_only_from_public_main_after_checks(self) -> None:
+        # 無料で済む間だけ公開する（#12 D20）: 公開リポジトリの main からだけ、道具の検査を通してから push する。
+        text = PUBLISH.read_text(encoding="utf-8")
+        self.assertIn("branches: [main]", text)
+        self.assertIn("github.event.repository.private == false", text)
+        self.assertIn("packages: write", text)
+        self.assertNotIn("pull_request", text)
+        check = text.index("atlas-verify-tools")
+        self.assertLess(check, text.index("docker push"), "検査の前に push している")
+        self.assertIn(f"IMAGE: {IMAGE}", text)
+        self.assertIn("org.opencontainers.image.source", text)
+        self.assertIn("BUILDKIT_INLINE_CACHE=1", text)
+
+    def test_compose_reuses_published_layers(self) -> None:
+        self.assertIn(f"- {IMAGE}:latest", self._service("atlas"))
 
 
 if __name__ == "__main__":
