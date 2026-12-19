@@ -158,7 +158,7 @@ Python 標準ライブラリだけで動く。解析対象のコードは読む�
 | `check-mainline` | 本線に、解析用ブランチからのマージ・`sync` のマージ・`codebase-atlas/` の `review/`・`queue/`・`tool/` だけの変更のほかのコミットが無いかを調べる（`atlas: init` より前は解析対象の履歴なので見ない）。`start`・`milestone`・`finish` も先にこれを確かめる |
 | `shard add` / `shard merge` | 区画ごとに `git worktree` を割り当てる。区画は `shards/<区画>/` だけに書き、統合のときに事実の台帳（`facts/ledger.jsonl`）と `ai-knowledge/index.json` を 1 か所で決定的に組み立てる |
 | `ask --prompt-file <ファイル> [--unit <単位>]` | Claude Code を非対話で呼ぶ。作業ディレクトリは毎回作る空のディレクトリで、断面の写し（`codebase-atlas/` を除く）と調査の置き場は `--add-dir` で読ませる。断面に `.claude/` か `.mcp.json` があれば呼ばない。道具は読み取りだけ（`ATLAS_ALLOWED_TOOLS`）。購読プランでは `--bare` を使わず `ANTHROPIC_API_KEY` も渡さない。`--unit` をつけると、利用量（費用の見積もり・トークン）・文脈のハッシュ・入力指紋を `runs/<走行>/units.jsonl` に追記し、終わった単位は二重に作らない（#19・#50） |
-| `resume` | 利用枠や中断で止まった走行を続ける。取り込み済み・取りやめた走行は選ばない。利用枠の戻る時刻（API の再試行イベントの `usage_limit.resets_at`）か、分からなければ決まった間隔の後に、ゲートを走らせてから再開し、終わっていない単位を示す（#51） |
+| `resume` | 利用枠や中断で止まった走行を続ける。取り込み済み・取りやめた走行は選ばない。利用枠の戻る時刻（API の再試行イベントの `usage_limit.resets_at`）か、分からなければ決まった間隔の後に、ゲートを走らせてから再開し、終わっていない単位（計画した単位と記録のある単位のうち、検証役の合格まで終わっていないもの）と次にすること（generate か verify）を示す（#51） |
 | `units pending --plan <ファイル>` / `units report` | 計画した単位のうち終わっていないもの / 単位の数と利用量の集計（判断条件の測定 #20 の入力） |
 | `id fact\|aik\|human\|unit --part <区画> --key <鍵>` | 項目の ID を決定的に作る（`<種類>-<区画>-<ハッシュ 10 桁>`。例: `F-net-1a2b3c4d5e`）。同じ種類・区画・鍵からは同じ ID になり、区画が違えばぶつからない（#43） |
 | `check-ids` | 事実の台帳・AI 用と人間用の項目・確認の単位（`review/units.jsonl`）の ID の形と重複、`derived-from`・`units`・本文の `[[ID]]`・確認台帳の単位の参照が解決するかを調べる（`G-AIK-DERIVED` を広げたもの。調査用のゲートから呼ぶ） |
