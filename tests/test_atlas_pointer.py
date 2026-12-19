@@ -61,6 +61,21 @@ class PointerTest(RunnerCase):
         self.assertEqual(rc, 1)
         self.assertIn("ありません", out)
 
+    def test_agents_md_shadowed_by_claude_md_is_reported(self):
+        _, block, _ = self.pointer("--location", LOCATION)
+        agents, claude = self.source / "AGENTS.md", self.source / "CLAUDE.md"
+        agents.write_text(block + "\n", encoding="utf-8")
+        claude.write_text("# Claude の決まり\n", encoding="utf-8")
+        rc, out, _ = self.pointer("--location", LOCATION, "--check", str(agents))
+        self.assertEqual(rc, 1)
+        self.assertIn("Claude Code には届きません", out)
+        claude.write_text("# Claude の決まり\n\n@AGENTS.md\n", encoding="utf-8")  # 取り込めば届く
+        self.assertEqual(self.pointer("--location", LOCATION, "--check", str(agents))[0], 0)
+        claude.write_text("# Claude の決まり\n\n" + block + "\n", encoding="utf-8")  # 同じ数行を貼っても届く
+        rc, out, _ = self.pointer("--location", LOCATION, "--check", str(agents), "--check", str(claude))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("ok "), 2)
+
 
 class BundleEntryTest(UnitPipelineCase):
     def test_entry_is_generated_small_and_outside_the_index(self):
