@@ -249,6 +249,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   `reopen` event and prints `reopened <id>` instead of `exists <id>`; resolve and reopen events are applied in
   time order. On a run branch, `queue add` and `queue resolve` commit the queue file at once, so discarding a
   half-written unit no longer drops queue entries.
+- `review map` diffs (#26): changed lines are read from the hunk body (removed lines, and the neighbours of pure
+  insertions), so a normal `git diff` with three context lines no longer flags evidence that only sits next to a
+  change, and a removed line starting with `-- ` is no longer taken for a file header. Renamed files are reported
+  as "移動" for the units with evidence in them, and `--head` now detects renames instead of reporting a delete and a
+  new file.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.
