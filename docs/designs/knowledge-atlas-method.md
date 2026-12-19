@@ -96,13 +96,13 @@ AI 用の入口を短く保つのは、リポジトリの指示ファイル（AG
 
 ```yaml
 ---
-id: AIK-mod-payment-03             # 永続 ID（GP-9 ルール3）
+id: AIK-payment-3f2a9c1b0d         # 永続 ID。atlas_run.py id が種類・区画・鍵から決定的に作る（#43）
 type: module|api|invariant|flow|howto|glossary
-derived-from: [ARCH-12, API-31]    # 元の事実（正本は facts/）
+derived-from: [F-payment-8c41d2e07a] # 元の事実（正本は facts/ledger.jsonl）
 source-commit: <hash>
 source-paths: [src/pay/charge.c:120-188]
 presence: "cfg-standard || cfg-enterprise"   # 構成の条件（configuration-views.md）
-units: [UNIT-bc-payment]           # 確認の単位（review-status-and-audit.md）
+units: [UNIT-payment-02b7e9f413]   # 確認の単位（review/units.jsonl。review-status-and-audit.md）
 verified:
   gp16: true|false                 # GP-16 の検証を通ったか
   human: unreviewed                # 単位の確認状態（unreviewed|confirmed|corrected|disputed|stale|not_applicable）

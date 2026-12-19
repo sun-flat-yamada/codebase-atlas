@@ -519,5 +519,76 @@ class ShardWorkTest(AskCase):
         self.assertIn(qid.strip(), (self.repo / "queue" / "decisions.jsonl").read_text("utf-8"))
 
 
+class IdTest(RunnerCase):
+    def test_same_input_same_id(self):
+        a = atlas_run.make_id("fact", "net", "fact:src/net.c:connect")
+        self.assertEqual(a, atlas_run.make_id("fact", "net", "fact:src/net.c:connect"))
+        self.assertEqual(a, atlas_run.make_id("fact", "net", "  fact:src/net.c:connect "))  # 空白の揺れ
+        self.assertRegex(a, r"^F-net-[0-9a-f]{10}$")
+        # 区画や種類が違えば、同じ鍵でもぶつからない
+        self.assertNotEqual(a, atlas_run.make_id("fact", "core", "fact:src/net.c:connect"))
+        self.assertNotEqual(a, atlas_run.make_id("aik", "net", "fact:src/net.c:connect"))
+        rc, out, _ = run("id", "aik", "--part", "net", "--key", "module:src/net")
+        self.assertEqual((rc, out.strip()), (0, atlas_run.make_id("aik", "net", "module:src/net")))
+
+    def write_bundle(self, base: Path, part: str) -> tuple[str, str]:
+        fid = atlas_run.make_id("fact", part, f"fact:src/{part}.c")
+        aid = atlas_run.make_id("aik", part, f"module:src/{part}")
+        facts = base / "shards" / part / "facts" / "f.jsonl"
+        facts.parent.mkdir(parents=True, exist_ok=True)
+        facts.write_text(json.dumps({"id": fid}) + "\n", encoding="utf-8")
+        item = base / "shards" / part / "ai-knowledge" / "items" / f"{aid}.md"
+        item.parent.mkdir(parents=True, exist_ok=True)
+        item.write_text(
+            f"---\nid: {aid}\ntype: module\nderived-from: [{fid}]\nunits:\n  - UNIT-all-review\n---\n本文\n",
+            encoding="utf-8",
+        )
+        return fid, aid
+
+    def test_ids_survive_parallel_merge_and_regeneration(self):
+        self.init()
+        self.finish_setup_and_plan()
+        self.commit(atlas_run.UNITS_FILE, json.dumps({"id": "UNIT-all-review"}) + "\n")  # 本線の review/ に置ける
+        self.assertEqual(self.r("start", "explore")[0], 0)
+        self.assertEqual(run("shard", "add", "--repo", str(self.repo), "net", "core")[0], 0)
+        ids = {}
+        for part in ("net", "core"):
+            wt = self.repo / atlas_run.SHARD_DIR / part
+            ids[part] = self.write_bundle(wt, part)
+            sh(wt, "git", "add", "-A")
+            sh(wt, "git", "commit", "-q", "-m", part)
+        self.assertEqual(run("shard", "merge", "--repo", str(self.repo))[0], 0)
+        rc, out, _ = self.r("check-ids")
+        self.assertEqual(rc, 0, out)
+        index = json.loads((self.repo / "ai-knowledge" / "index.json").read_text("utf-8"))
+        self.assertEqual(sorted(e["id"] for e in index), sorted(ids[p][1] for p in ids))
+        # 同じ単位を作り直しても、ID は同じ
+        self.assertEqual(self.write_bundle(self.tmp / "again", "net"), ids["net"])
+
+    def test_check_finds_duplicates_and_unresolved_references(self):
+        self.init()
+        fid = atlas_run.make_id("fact", "all", "fact:a")
+        self.commit("facts/ledger.jsonl", json.dumps({"id": fid}) + "\n" + json.dumps({"id": fid}) + "\n")
+        self.commit(
+            "ai-knowledge/items/a.md",
+            "---\nid: AIK-all-x\nderived-from: [F-all-missing, " + fid + "]\nunits: [UNIT-all-none]\n---\n"
+            "[[HK-all-nowhere]] を見る\n",
+        )
+        self.commit("human-knowledge/b.md", "---\nid: AIK-all-x\n---\n")
+        self.commit("review/status.jsonl", json.dumps({"unit": "UNIT-all-none", "status": "confirmed"}) + "\n")
+        rc, out, _ = self.r("check-ids")
+        self.assertEqual(rc, 1)
+        self.assertIn("重複しています: " + fid, out)
+        self.assertIn("重複しています: AIK-all-x", out)
+        self.assertIn("台帳にありません: F-all-missing", out)
+        self.assertIn("[[HK-all-nowhere]]", out)
+        self.assertIn("review/status.jsonl:1", out)
+        self.assertNotIn("台帳にありません: " + fid, out)
+
+    def test_bad_part_name_is_refused(self):
+        rc, _, err = run("id", "fact", "--part", "Net_1", "--key", "k")
+        self.assertEqual(rc, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
