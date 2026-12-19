@@ -343,7 +343,7 @@ IV に混ぜず `dev/backport-procedure.md` の手順で GP・SB の改訂とし
 
 | 仕組み | 当てにしていた所 | 今の実装の前提 | 手直し |
 |--------|------------------|----------------|--------|
-| `tools/atlas_graph.py` | 広い索引・分母の検算 | 既定では設定を `spec-extraction/00-ingestion/gate-config.env` から読み、出力を `01-code-graph/graphify/` に書く。ただし `build` は `--source`・`--out`・`--config` を、ほかのサブコマンドはグラフの場所を引数で受け取る | 手直しは要らない（2026-12-19 に確認。仕様リポジトリの置き場が無くても引数だけで `build` が通ることをテストで押さえた） |
+| `tools/atlas_graph.py` | 広い索引・分母の検算 | 既定では設定を `spec-extraction/00-ingestion/gate-config.env` から読み、出力を `01-code-graph/graphify/` に書く。ただし `build` は `--source`・`--out`・`--config` を、ほかのサブコマンドはグラフの場所を引数で受け取る。調査が使うのは `build`・`inventory`・`stale`。`crosscheck`・`edge-gap` は仕様抽出の `code-graph.md`（`NODE-*` の表）を読む仕様抽出専用（#46） | 手直しは要らない（2026-12-19 に確認。仕様リポジトリの置き場が無くても引数だけで `build` が通ることをテストで押さえた） |
 | 検証官の隔離（`hosts/` の harness・`verifier-guard.sh`） | 検証役（`GP-16`） | 読める範囲を仕様リポジトリの `gate-config.env` の `SOURCE_PATH` だけにする。構成ビューは読めない | 調査用の設定を読む入口を足すか、調査用の隔離を別に置く（#37 の改善案 3） |
 | Playbook の `gate-snippets.sh` | 言語ごとの分母の検査 | `gates.sh` から呼ばれる形 | 調査用のゲートから同じ関数を呼べるかを確かめ、呼び方を決める |
 | `apply-host.sh`・`hosts/` | AI ツールごとの配置 | skill と設定を仕様リポジトリに置く。対応は Claude Code と Kiro で、GitHub Copilot CLI は無い | 調査ランナーは `claude -p` で動かす前提にする。Copilot CLI の補助の動かし方は別に決める |

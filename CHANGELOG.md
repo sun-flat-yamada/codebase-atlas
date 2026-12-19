@@ -144,6 +144,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Documentation (#40, #46): `planned-exploration.md` no longer says configuration views, indexes and the code graph
+  are built while the plan review waits; they are plan inputs and are built before the plan. The help of
+  `atlas_graph.py crosscheck` and `edge-gap`, and the workflow design, now say these two read the spec workflow's
+  `code-graph.md` and are not used by the investigation workflow.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.
