@@ -98,3 +98,20 @@ jobs:
         run: docker build -t codebase-atlas-analysis:ci .devcontainer
       - name: Check the tools and the configuration-view prerequisites
         run: docker run --rm codebase-atlas-analysis:ci atlas-verify-tools
+      - name: Egress allow-list (atlas behind the egress relay, #39)
+        run: |
+          set -eu
+          compose="docker compose -f .devcontainer/compose.yaml"
+          docker tag codebase-atlas-analysis:ci codebase-atlas-analysis:local
+          $compose build egress
+          $compose up -d --no-build atlas egress
+          for _ in $(seq 1 30); do
+            $compose exec -T egress bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128' 2>/dev/null && break
+            sleep 2
+          done
+          $compose exec -T --user atlas -e ATLAS_EGRESS_STRICT=1 atlas atlas-check-egress
+      - name: Egress relay log (on failure)
+        if: failure()
+        run: |
+          docker compose -f .devcontainer/compose.yaml logs egress || true
+          docker compose -f .devcontainer/compose.yaml exec -T egress cat /var/log/squid/access.log || true

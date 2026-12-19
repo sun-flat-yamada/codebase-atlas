@@ -104,7 +104,8 @@ RUN set -eu; \
     rm -rf /var/lib/apt/lists/*
 
 COPY verify-tools.sh /usr/local/bin/atlas-verify-tools
-RUN chmod 0755 /usr/local/bin/atlas-verify-tools
+COPY check-egress.sh /usr/local/bin/atlas-check-egress
+RUN chmod 0755 /usr/local/bin/atlas-verify-tools /usr/local/bin/atlas-check-egress
 
 USER ${USERNAME}
 WORKDIR /workspaces

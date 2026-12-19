@@ -12,6 +12,16 @@ services:
     environment:
       ATLAS_WORK_DIR: /workspaces/work
       ATLAS_TARGET_DIR: /workspaces/work/target
+      # 外へは中継（egress）を通る。中継は allowed-hosts.txt の宛先への HTTPS だけを通す（#39）。
+      HTTPS_PROXY: http://egress:3128
+      HTTP_PROXY: http://egress:3128
+      https_proxy: http://egress:3128
+      http_proxy: http://egress:3128
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1
+    # 外へ直接出られないネットワークにだけつなぐ。中継を通らない通信は届かない。
+    networks: [atlas-internal]
+    depends_on: [egress]
     volumes:
       # このリポジトリ（init.sh・テンプレート・ツール）。解析のあいだは読み取り専用にする（#39）。
       # フレームワーク自体をコンテナの中で直すときだけ、環境変数 ATLAS_REPO_MODE=rw を入れてから開く。
@@ -37,3 +47,22 @@ services:
     volumes:
       - ${ATLAS_WORK:-../.atlas-work}:/workspaces/work
       - ${ATLAS_TARGET:-../.atlas-target}:/workspaces/work/target:ro
+
+  # 外向き通信の中継（#39）。atlas から見える外への出口はここだけ。
+  # 許す宛先は egress/allowed-hosts.txt（直したら docker compose -f .devcontainer/compose.yaml restart egress）。
+  egress:
+    build:
+      context: egress
+    image: codebase-atlas-egress:local
+    init: true
+    security_opt: ["no-new-privileges:true"]
+    networks: [atlas-internal, atlas-outside]
+    volumes:
+      - ./egress/allowed-hosts.txt:/etc/squid/allowed-hosts.txt:ro
+
+networks:
+  # 外へ出られない（internal）。atlas はここにだけつながる。
+  atlas-internal:
+    internal: true
+  # 外へ出られる。中継（egress）だけがつながる。
+  atlas-outside: {}

@@ -174,16 +174,32 @@ clone したものの中のパスは解析対象のパスと違うので、構�
   docker compose -f .devcontainer/compose.yaml run --rm atlas-build bash
   ```
 
+- **外へは許可した宛先にだけ出る。** 解析用コンテナ（`atlas`）は外へ直接出られないネットワークにだけつながり、
+  外へは中継（`egress`。squid）を通ります。中継が通すのは `.devcontainer/egress/allowed-hosts.txt` にある宛先への
+  HTTPS だけです。既定の宛先は、Claude（`api.anthropic.com`、購読プランのトークンの交換と更新に使う `claude.ai`・
+  `platform.claude.com`。[Claude Code の network-config](https://code.claude.com/docs/en/network-config)）と、
+  Dev Containers で開くときの VS Code のサーバーと拡張機能の取得先です
+  （[VS Code の network](https://code.visualstudio.com/docs/setup/network)）。GitHub Copilot CLI を使うときは、
+  一覧の Copilot の行の `#` を外します（[Copilot allowlist reference](https://docs.github.com/en/copilot/reference/copilot-allowlist-reference)）。
+  宛先を足すのは、そこへ解析対象のコードが出てよいと確かめてからにします。一覧を直したら中継を再起動します。
+
+  ```bash
+  docker compose -f .devcontainer/compose.yaml restart egress
+  # 絞れているかを確かめる（許可していない宛先と、中継を通らない通信が失敗することを見る）
+  docker compose -f .devcontainer/compose.yaml exec atlas atlas-check-egress
+  # 断った記録
+  docker compose -f .devcontainer/compose.yaml exec egress tail /var/log/squid/access.log
+  ```
+
+  `atlas-verify-tools` も同じ確認をします。CI の `Analysis container` ジョブは、許可していない宛先
+  （`example.com`）に出られないこと、中継を通らずに出られないこと、`api.anthropic.com` には届くことを確かめます。
+  `pip install` や `npm install` も通らないので、道具は `Dockerfile` に足します。
 - **Claude Code の必須でない通信を止める。** コンテナで Claude Code を動かすとき、使用量の指標・エラー報告・
   `/feedback`（会話とコードを送り、5 年保持される）を、環境変数で止めてあります。
-  外向き通信を絞るときに許す宛先は、`api.anthropic.com` と、購読プランで使うなら `claude.ai`・`platform.claude.com`
-  （トークンの交換と更新）です（[Claude Code の network-config](https://code.claude.com/docs/en/network-config)）。
 - **会話の記録の置き場。** Claude Code は会話の記録を `~/.claude/projects/` に平文で既定 30 日残します。
   短くするときは設定の `cleanupPeriodDays` を使います（[Data usage](https://code.claude.com/docs/en/data-usage)）。
 - **解析対象を作業ディレクトリにして `claude -p` を呼ばない。** 解析対象に `.claude/` や `.mcp.json` があると、
   その hook と MCP が確認なしに走りえます。`atlas-verify-tools` は、それらを見つけると警告します（#18・#49）。
-
-外向き通信を許可した宛先だけに絞る仕組み（プロキシやファイアウォール）は、まだ入れていません（#39 の残り）。
 
 ## 困ったとき
 
@@ -192,5 +208,7 @@ clone したものの中のパスは解析対象のパスと違うので、構�
 | Linux で作業フォルダに書けない | コンテナの利用者（UID 1000）と PC の利用者の UID が違う。VS Code・devcontainer CLI は `updateRemoteUserUID` で合わせる。Docker だけで使うときは作業フォルダを書き込み可にする |
 | `ATLAS_TARGET` を設定したのに `/workspaces/work/target` が空 | 環境変数を設定する前に開いた VS Code から開いている。VS Code を閉じて開き直し、「Rebuild Container」 |
 | 社内のプロキシで取得に失敗する | Docker Desktop のプロキシ設定を使う。社内の CA は、`Dockerfile` の最初の `RUN` の前に CA を入れる行を足した派生イメージで扱う |
+| コンテナの中で `Could not resolve proxy: egress` や接続の失敗が出る | 中継（`egress`）が止まっている。`docker compose -f .devcontainer/compose.yaml up -d egress`。社内のプロキシの内側では、中継の先にもう 1 段プロキシが要る。`egress/squid.conf` に `cache_peer` と `never_direct allow all` を足した派生を使う |
+| 要る宛先が断られる | `egress/allowed-hosts.txt` に足して `restart egress`。断った宛先は中継の `access.log` に出る。足すのは、そこへ解析対象のコードが出てよい宛先だけ |
 | 社内の登録所（ミラー）から土台を取りたい | `--build-arg BASE_IMAGE=<ミラーの Ubuntu 24.04 系イメージ>` で差し替える |
 | 道具の版を上げたい | `Dockerfile` の `ARG` を変え、`atlas-verify-tools` と CI の `Analysis container` ジョブを通す。graphify の版は `tools/atlas_graph.py` の `GRAPHIFY_TESTED_REF` が正本（`tests/test_devcontainer.py` が突き合わせる） |
