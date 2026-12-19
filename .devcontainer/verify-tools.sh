@@ -47,6 +47,21 @@ check_tool typescript-language-server typescript-language-server --version
 check_tool uv                     uv --version
 check_tool graphify               graphify --version
 
+# 安全の前提（#39）: 作業ユーザーが root になれないこと。
+say ""
+say "== 安全の前提 =="
+if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+  ng "作業ユーザーが sudo で root になれる（Dockerfile で sudo を外す）"
+else
+  say "ok  作業ユーザーは root になれない"
+fi
+# 解析対象に Claude Code の設定（hook・MCP）があれば知らせる。解析対象を作業ディレクトリにして
+# claude -p を呼ぶと、その hook と MCP が確認なしに走りうる（#18・#49）。
+target="${ATLAS_TARGET_DIR:-/workspaces/work/target}"
+if [ -d "$target/.claude" ] || [ -f "$target/.mcp.json" ]; then
+  printf 'WARN 解析対象に .claude/ か .mcp.json がある。解析対象を作業ディレクトリにして claude -p を呼ばないこと\n' >&2
+fi
+
 # 動作確認: 条件コンパイルの「通らなかった範囲」を pp-trace が元のファイルの行で報告できるか。
 # 構成ビュー（docs/designs/configuration-views.md）の前提なので、版を上げたときにここで壊れていないかを見る。
 say ""

@@ -27,13 +27,21 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
+# Claude Code をこのコンテナで動かすときの、必須でない外向き通信を止める（#39）。
+# 使用量の指標・エラー報告・/feedback（会話とコードを送り、5 年保持される）を出さない。
+# 必要な宛先は api.anthropic.com と、購読プランなら claude.ai・platform.claude.com（docs/analysis-devcontainer.md）。
+ENV CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+    DISABLE_TELEMETRY=1 \
+    DISABLE_ERROR_REPORTING=1 \
+    DISABLE_FEEDBACK_COMMAND=1
+
 # ---- OS のパッケージ --------------------------------------------------------
 # C/C++ : clang 一式（clangd・clang-tidy・pp-trace など）・bear（Make 系から compile_commands.json）・CMake・Ninja
 # 条件コンパイル: unifdef（ビルドが動かないときの代替。docs/designs/configuration-views.md）
 # 探索  : ripgrep・universal-ctags・jq・git
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl xz-utils git openssh-client less sudo \
+      ca-certificates curl xz-utils git openssh-client less \
       build-essential make cmake ninja-build pkg-config bear \
       "clang-${LLVM_VERSION}" "clangd-${LLVM_VERSION}" "clang-tools-${LLVM_VERSION}" \
       "clang-tidy-${LLVM_VERSION}" "clang-format-${LLVM_VERSION}" \
@@ -85,8 +93,15 @@ RUN set -eu; \
       groupadd --gid "${USER_GID}" "${USERNAME}"; \
       useradd --uid "${USER_UID}" --gid "${USER_GID}" -m -s /bin/bash "${USERNAME}"; \
     fi; \
-    echo "${USERNAME} ALL=(root) NOPASSWD:ALL" > "/etc/sudoers.d/${USERNAME}"; \
-    chmod 0440 "/etc/sudoers.d/${USERNAME}"
+    true
+
+# 作業ユーザーに root の権限を渡さない（#39）。土台のイメージが入れている sudo と、その許可の設定を外す。
+# 道具を足すときは、コンテナの中で入れずに Dockerfile に足してイメージを作り直す。
+RUN set -eu; \
+    rm -f /etc/sudoers.d/*; \
+    if getent group sudo >/dev/null; then gpasswd -d "${USERNAME}" sudo 2>/dev/null || true; fi; \
+    if dpkg -s sudo >/dev/null 2>&1; then SUDO_FORCE_REMOVE=yes apt-get purge -y sudo; fi; \
+    rm -rf /var/lib/apt/lists/*
 
 COPY verify-tools.sh /usr/local/bin/atlas-verify-tools
 RUN chmod 0755 /usr/local/bin/atlas-verify-tools

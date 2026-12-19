@@ -51,6 +51,8 @@ flowchart LR
 ```
 
 - **解析対象は読み取り専用**で入ります（`SB-5`: 解析対象を変更しない）。書き込もうとするとエラーになります。
+- **このリポジトリも読み取り専用**で入ります（#39）。フレームワーク自体をコンテナの中で直すときだけ、
+  環境変数 `ATLAS_REPO_MODE=rw` を入れてから開きます。
 - 解析対象は作業フォルダの**中**に入るので、`init.sh` が解析対象の隣に作る仕様リポジトリ（`target-spec`）は
   作業フォルダにでき、**コンテナを作り直しても PC に残ります**。
 - ビルド（`compile_commands.json` 用）・構成ビュー・索引も作業フォルダに置きます。
@@ -157,6 +159,31 @@ bear --output /workspaces/work/build/<構成名>/compile_commands.json -- make <
 ```
 
 clone したものの中のパスは解析対象のパスと違うので、構成ビューでは**リポジトリからの相対パス**で突き合わせます。
+
+## 安全のための決まり
+
+解析対象のコードを扱うので、コンテナは次のように絞っています（#39）。
+
+- **root になれない。** 作業ユーザー（`atlas`）は sudo を使えません。道具を足すときは、コンテナの中で入れずに
+  `Dockerfile` に足してイメージを作り直します。`atlas-verify-tools` がこれを確かめます。
+- **ビルドはネットワークの無いコンテナで。** `compile_commands.json` を作るビルド（`cmake` の構成、`make -n` など）は、
+  解析対象のビルドスクリプトを走らせます。外へ通信したり認証情報を読んだりできないよう、
+  ネットワークを切った別のコンテナで走らせます。
+
+  ```bash
+  docker compose -f .devcontainer/compose.yaml run --rm atlas-build bash
+  ```
+
+- **Claude Code の必須でない通信を止める。** コンテナで Claude Code を動かすとき、使用量の指標・エラー報告・
+  `/feedback`（会話とコードを送り、5 年保持される）を、環境変数で止めてあります。
+  外向き通信を絞るときに許す宛先は、`api.anthropic.com` と、購読プランで使うなら `claude.ai`・`platform.claude.com`
+  （トークンの交換と更新）です（[Claude Code の network-config](https://code.claude.com/docs/en/network-config)）。
+- **会話の記録の置き場。** Claude Code は会話の記録を `~/.claude/projects/` に平文で既定 30 日残します。
+  短くするときは設定の `cleanupPeriodDays` を使います（[Data usage](https://code.claude.com/docs/en/data-usage)）。
+- **解析対象を作業ディレクトリにして `claude -p` を呼ばない。** 解析対象に `.claude/` や `.mcp.json` があると、
+  その hook と MCP が確認なしに走りえます。`atlas-verify-tools` は、それらを見つけると警告します（#18・#49）。
+
+外向き通信を許可した宛先だけに絞る仕組み（プロキシやファイアウォール）は、まだ入れていません（#39 の残り）。
 
 ## 困ったとき
 

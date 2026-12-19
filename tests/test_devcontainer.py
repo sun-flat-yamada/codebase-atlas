@@ -54,8 +54,9 @@ class DevcontainerTest(unittest.TestCase):
         self.assertEqual(config["remoteUser"], _arg("USERNAME"))
 
     def _volumes(self) -> list[str]:
-        # compose.yaml の volumes の行（"- 元:先[:ro]"）を取り出す。YAML ライブラリを使わずに読める形に保つ。
-        lines = COMPOSE.read_text(encoding="utf-8").splitlines()
+        # compose.yaml の解析用コンテナ（atlas）の volumes の行（"- 元:先[:ro]"）を取り出す。
+        # YAML ライブラリを使わずに読める形に保つ。ビルド用の atlas-build の行は含めない。
+        lines = COMPOSE.read_text(encoding="utf-8").split("  atlas-build:", 1)[0].splitlines()
         return [ln.strip()[2:] for ln in lines if ln.strip().startswith("- ")]
 
     def test_compose_is_used(self) -> None:
@@ -90,6 +91,38 @@ class DevcontainerTest(unittest.TestCase):
         self.assertIn("COPY verify-tools.sh /usr/local/bin/atlas-verify-tools", DOCKERFILE.read_text(encoding="utf-8"))
         self.assertEqual(_load_jsonc(CONFIG)["postCreateCommand"], "atlas-verify-tools")
 
+    def test_repository_is_read_only_by_default(self) -> None:
+        # #39: 解析のあいだはフレームワークのリポジトリも書き換えられないようにする。
+        repo = [v for v in self._volumes() if v.startswith("..:/workspaces/codebase-atlas")]
+        self.assertEqual(repo, ["..:/workspaces/codebase-atlas:${ATLAS_REPO_MODE:-ro}"])
+
+    def test_user_cannot_become_root(self) -> None:
+        # #39: 作業ユーザーに sudo の権限を与えない。土台の sudo は外す。
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        self.assertNotIn("NOPASSWD", text)
+        self.assertIn("rm -f /etc/sudoers.d/*", text)
+        self.assertIn("SUDO_FORCE_REMOVE=yes apt-get purge -y sudo", text)
+        self.assertIn("sudo -n true", VERIFY.read_text(encoding="utf-8"))
+
+    def test_nonessential_traffic_is_disabled(self) -> None:
+        # #39: Claude Code の必須でない外向き通信を止める。
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        for name in ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY",
+                     "DISABLE_ERROR_REPORTING", "DISABLE_FEEDBACK_COMMAND"):
+            with self.subTest(name=name):
+                self.assertRegex(text, rf"\b{name}=1\b")
+
+    def test_build_service_has_no_network(self) -> None:
+        # #39: 解析対象のビルドスクリプトは、ネットワークの無いコンテナで走らせる。
+        text = COMPOSE.read_text(encoding="utf-8")
+        block = text.split("  atlas-build:", 1)
+        self.assertEqual(len(block), 2, "compose.yaml に atlas-build が無い")
+        build = block[1]
+        self.assertIn("network_mode: none", build)
+        self.assertIn('profiles: ["build"]', build)
+        self.assertIn("/workspaces/work/target:ro", build)
+        self.assertNotIn("/workspaces/codebase-atlas", build)
+        self.assertNotIn("environment:", build)
 
 if __name__ == "__main__":
     unittest.main()
