@@ -24,9 +24,25 @@ import re
 import sys
 from pathlib import Path
 
-GENERATOR = "atlas_unit/2"  # 文脈の組み立て方・スキーマ・項目の書式を変えたら上げる（入力指紋に入る）
+GENERATOR = "atlas_unit/3"  # 文脈の組み立て方・スキーマ・項目の書式を変えたら上げる（入力指紋に入る）
 DEFAULT_BUDGET_TOKENS = 24000
 CLAIM_KINDS = ["responsibility", "invariant", "dependency", "flow", "api", "note"]
+# 高影響で取り消しにくい宣言（#47。調査用の規約 IV-1）: 全称・唯一・不在・外部との境界。
+IMPACT_KINDS = ["universal", "unique", "absence", "boundary"]
+IMPACT_LABEL = {"universal": "全称", "unique": "唯一", "absence": "不在", "boundary": "外部との境界"}
+# 生成役が impact を付け忘れても拾うための語（決定的。拾いすぎは検証範囲を書けば済む側に倒す）
+IMPACT_PATTERNS = {
+    "absence": re.compile(
+        r"使われていない|使われない|呼ばれていない|呼ばれない|参照されていない|存在しない|どこからも|"
+        r"\bnever\b|\bunused\b|\bnot used\b|\bno callers?\b|\bdead code\b",
+        re.I,
+    ),
+    "unique": re.compile(r"唯一|ただ一つ|ただ 1 つ|ここだけ|この関数だけ|\bonly one\b|\bthe only\b|\bsole\b", re.I),
+    "universal": re.compile(r"すべての|全ての|どの .{0,12}も|例外なく|\bevery\b|\ball callers\b|\balways\b", re.I),
+    "boundary": re.compile(
+        r"外部と通信しない|外部に出ない|外部へ送らない|ネットワークを使わない|\bno external\b|\bno network\b", re.I
+    ),
+}
 
 # AI 用の項目の中身（LLM が返すもの）。id・front-matter・根拠の正規化はスクリプトが受け持つ。
 ITEM_SCHEMA: dict = {
@@ -43,6 +59,9 @@ ITEM_SCHEMA: dict = {
                 "properties": {
                     "text": {"type": "string"},
                     "kind": {"type": "string", "enum": CLAIM_KINDS},
+                    # 高影響の宣言（#47）: 種類と、確かめた範囲（例: 「src/ 全体を grep で呼び出し元を探した」）
+                    "impact": {"type": "string", "enum": IMPACT_KINDS},
+                    "scope": {"type": "string"},
                     "source_refs": {
                         "type": "array",
                         "items": {
@@ -288,6 +307,16 @@ def load_skipped(spec: dict, view_root: Path) -> list[dict]:
     ]
 
 
+def claim_impact(claim: dict) -> str:
+    """主張の影響の種類: 生成役が付けたもの、無ければ文から拾ったもの（空なら高影響ではない）。"""
+    if claim.get("impact"):
+        return str(claim["impact"])
+    for kind in IMPACT_KINDS:
+        if IMPACT_PATTERNS[kind].search(str(claim.get("text", ""))):
+            return kind
+    return ""
+
+
 def stage1_problems(output: object, spec: dict, included: list[dict], view_root: Path) -> list[str]:
     """1 段目の検査（#16）: 機械で分かる誤り。ここで落ちたものは検証役に回さない。"""
     if output is None:
@@ -299,6 +328,12 @@ def stage1_problems(output: object, spec: dict, included: list[dict], view_root:
     problems = check_refs(output, included, view_root)
     skipped = load_skipped(spec, view_root)
     for i, claim in enumerate(output.get("claims", [])):
+        impact = claim_impact(claim)
+        if impact and not str(claim.get("scope", "")).strip():
+            problems.append(
+                f"claims[{i}]: 高影響の主張（{IMPACT_LABEL[impact]}）に検証範囲（scope）がありません。"
+                "どこまで確かめたかを書くか、言い切らない文にする（IV-1）"
+            )
         for ref in claim.get("source_refs", []):
             path, start, end = norm_path(ref["path"]), int(ref["start"]), int(ref["end"])
             for sk in skipped:
@@ -329,6 +364,7 @@ VERDICT_SCHEMA: dict = {
 DEFAULT_VERIFIER_PROMPT = """あなたは検証役です。生成役とは別に、次の AI 用の項目の各主張が、
 示した根拠の行で本当に言えるかを確かめます。根拠のファイルは読み取り専用で読めます（Read・Grep・Glob）。
 根拠に書かれていないことを主張していたら fail にし、problems にその事実の ID（[[F-...]] の中身）と理由を書きます。
+〔高影響〕の主張（全称・唯一・不在・外部との境界）は、書かれた検証範囲の中で反例を探し、見つけたら fail にします。
 すべて言えるなら pass にし、problems は空にします。
 """
 
@@ -400,19 +436,27 @@ def build_facts(output: dict, spec: dict, source_root: Path, source_commit: str,
         if fid in seen:
             continue
         seen.add(fid)
-        facts.append(
-            {
-                "id": fid,
-                "unit": spec["unit"],
-                "kind": claim["kind"],
-                "claim": text,
-                "refs": refs,
-                "presence": spec.get("presence", ""),
-                "source_commit": source_commit,
-                "view": spec.get("view_root", ""),  # 空なら解析対象そのもの。ゲートが根拠を読み直す場所
-            }
-        )
+        fact = {
+            "id": fid,
+            "unit": spec["unit"],
+            "kind": claim["kind"],
+            "claim": text,
+            "refs": refs,
+            "presence": spec.get("presence", ""),
+            "source_commit": source_commit,
+            "view": spec.get("view_root", ""),  # 空なら解析対象そのもの。ゲートが根拠を読み直す場所
+        }
+        impact = claim_impact(claim)
+        if impact:  # 高影響の宣言は検証範囲を持ち、独立検証（検証役の合格）までは候補として扱う（#47）
+            fact.update(impact=impact, scope=" ".join(str(claim.get("scope", "")).split()))
+        facts.append(fact)
     return facts
+
+
+def impact_note(fact: dict) -> str:
+    if not fact.get("impact"):
+        return ""
+    return f"〔高影響: {IMPACT_LABEL.get(fact['impact'], fact['impact'])}・検証範囲: {fact.get('scope', '')}〕"
 
 
 def yaml_list(values: list[str]) -> str:
@@ -449,7 +493,7 @@ def render_item(
         body += [f"## {kind}", ""]
         for f in by_kind[kind]:
             refs = ", ".join(f"{r['path']}:{r['start']}-{r['end']}" for r in f["refs"])
-            body.append(f"- {f['claim']}（{refs}）[[{f['id']}]]")
+            body.append(f"- {f['claim']}（{refs}）{impact_note(f)}[[{f['id']}]]")
         body.append("")
     if output.get("relations"):
         body += ["## 関係", ""]
