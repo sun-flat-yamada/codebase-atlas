@@ -220,10 +220,13 @@ classDiagram
 
 ```text
 01-plan/
-  work-plan.md          # GP-17 の形を借りる。マイルストーン・判断条件・予算配分の節を持つ
-  roadmap.md            # GP-18 の形を借りる。区画の順番
+  work-plan.md          # GP-17 の形を借りる。マイルストーン・判断条件・予算配分の節を持つ（model.json から生成）
+  roadmap.md            # GP-18 の形を借りる。区画の順番（model.json から生成）
+  units/                # 単位の定義（JSON。1 単位 1 ファイル）
   plan/
-    overview.md         # 計画レビューの資料（図 6 種・サンプルの一覧・決めてほしいこと）
+    model.json          # 計画の正本（機械が読む。#41）
+    graph-summary.json  # コードグラフの区画ごとの集計（図と判断条件が読む）
+    overview.md         # 計画レビューの資料（図 6 種・サンプルの一覧・決めてほしいこと。model.json から生成）
     samples.tsv         # 読んだサンプル（層・選び方・ファイル・結果）
     checkpoints.jsonl   # 判断条件の測定値（マイルストーンごと・追記だけ）
     history.md          # 計画の改訂履歴（小さな直し・大きな直し・理由）

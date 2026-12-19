@@ -31,6 +31,7 @@ Python 標準ライブラリだけで動く。解析対象は読むだけで、�
   check-unit    単位の出力に 1 段目の検査（機械で分かる誤り）をかける（ファイルを書かない。#16）
   verify        検証役: 1 段目に合格した単位だけを、生成役とは別に確かめる（解析対象と構成ビューだけを読む。#37）
   gate          調査用のゲート（milestone・finish・resume の 2 層。milestone・finish・resume も先に走らせる。#37）
+  plan          調査計画（init・sync-units・sample・render・measure。正本は 01-plan/plan/model.json。#41 ほか）
 
 終了コード: 0 = 成功 / 1 = 検出あり（check-mainline） / 2 = 入力の不備・前提を満たさない
            3 = 解析の提供元が断った（認証・請求など。待っても直らない） / 4 = 出力が検査に合わない（その単位をやり直す）
@@ -51,10 +52,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import atlas_graph  # noqa: E402
+import atlas_plan  # noqa: E402
 import atlas_unit  # noqa: E402
 from atlas_graph import native_path, read_gate_config  # noqa: E402
 
@@ -62,7 +66,7 @@ VERSION = "0.1.0"
 CONFIG_FILE = "atlas.config.env"
 KINDS = ("setup", "plan", "explore", "update", "audit")
 LOCK_FILE = "00-setup/configurations.lock.json"
-PLAN_FILE = "01-plan/plan.md"
+PLAN_FILE = atlas_plan.PLAN_MODEL  # 計画の正本（#41）。承認はこのファイルのハッシュに付く
 APPROVAL_FILE = "01-plan/plan-approval.json"
 SKELETON_DIRS = ("00-setup", "01-plan", "facts", "ai-knowledge", "human-knowledge", "review", "queue", "runs")
 SHARD_DIR = ".atlas-shards"
@@ -1373,6 +1377,179 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return EXIT_REFUSED
 
 
+# ---- 調査計画（#41・#21・#22・#20） ------------------------------------------------------------------
+
+GRAPH_SUMMARY = "01-plan/plan/graph-summary.json"
+
+
+def graph_inputs(graph_path: str, cfg: dict[str, str]) -> tuple[list[str], Counter]:
+    graph = atlas_graph.load_graph(atlas_graph.resolve_graph_path(Path(native_path(graph_path))))
+    exclude = atlas_graph.compile_exclude(cfg.get("SOURCE_EXCLUDE", ""))
+    files = sorted(f for f in graph.files if not atlas_graph.is_excluded(f, exclude))
+    edges = Counter({k: v for k, v in atlas_graph.file_edges(graph).items() if k[0] in files and k[1] in files})
+    return files, edges
+
+
+def write_graph_summary(repo: Path, model: dict, files: list[str], edges: Counter) -> None:
+    """図と判断条件が使う、コードグラフの区画ごとの集計（正本との突き合わせに使うので版管理する）。"""
+    parts = model["partitions"]
+    summary = {
+        "files_by_partition": dict(sorted(Counter(atlas_plan.partition_of(f, parts) for f in files).items())),
+        "partition_edges": sorted([[a, b, w] for (a, b), w in atlas_plan.partition_edges(edges, parts).items()]),
+    }
+    write_json(repo / GRAPH_SUMMARY, summary)
+
+
+def read_graph_summary(repo: Path) -> tuple[Counter, Counter]:
+    path = repo / GRAPH_SUMMARY
+    if not path.is_file():
+        return Counter(), Counter()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return Counter(data.get("files_by_partition", {})), Counter(
+        {(a, b): w for a, b, w in data.get("partition_edges", [])}
+    )
+
+
+def rendered_plan(repo: Path) -> dict[str, str] | None:
+    if not (repo / atlas_plan.PLAN_MODEL).is_file():
+        return None
+    try:
+        model = atlas_plan.load_model(repo)
+    except atlas_plan.PlanError:
+        return None
+    files_by_part, part_edges = read_graph_summary(repo)
+    return atlas_plan.render_all(model, part_edges, files_by_part, atlas_plan.read_samples(repo))
+
+
+def planned_units(repo: Path) -> list[str]:
+    return sorted(
+        json.loads(p.read_text(encoding="utf-8")).get("unit", p.stem)
+        for p in (repo / atlas_plan.UNITS_DIR).glob("*.json")
+    )
+
+
+def cmd_plan_init(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    working_run(repo, load_state(repo))
+    if (repo / atlas_plan.PLAN_MODEL).is_file() and not args.force:
+        raise InputError(f"計画の正本がもうあります: {atlas_plan.PLAN_MODEL}（作り直すときは --force）")
+    model = json.loads(json.dumps(atlas_plan.DEFAULT_MODEL))
+    if args.graph:
+        files, edges = graph_inputs(args.graph, cfg)
+        model["partitions"] = atlas_plan.partitions_from_files(files, args.depth)
+        write_graph_summary(repo, model, files, edges)
+    model["units"] = planned_units(repo)
+    atlas_plan.write_model(repo, model)
+    print(f"wrote {atlas_plan.PLAN_MODEL}（区画 {len(model['partitions'])}・単位 {len(model['units'])}）")
+    return 0
+
+
+def cmd_plan_sync_units(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    working_run(repo, load_state(repo))
+    model = atlas_plan.load_model(repo)
+    model["units"] = planned_units(repo)
+    atlas_plan.write_model(repo, model)
+    print(f"units {len(model['units'])}")
+    return 0
+
+
+def churn_counts(source: Path, commit: str, commits: int) -> dict[str, int]:
+    """変化: 断面から遡って直近 commits 個のコミットでの変更回数（git でなければ空。他の選び方に配分し直す）。"""
+    if commits <= 0 or not git_ok(source, "rev-parse", "HEAD"):
+        return {}
+    out = git(source, "log", f"-n{commits}", "--name-only", "--format=", commit or "HEAD")
+    return dict(Counter(line.strip() for line in out.splitlines() if line.strip()))
+
+
+def cmd_plan_sample(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    branch = working_run(repo, load_state(repo))
+    model = atlas_plan.load_model(repo)
+    files, edges = graph_inputs(args.graph, cfg)
+    entries: list[str] = []
+    if args.entries:
+        entries = [x.strip() for x in Path(args.entries).read_text(encoding="utf-8").splitlines() if x.strip()]
+    elif cfg.get("ATLAS_PLAYBOOK"):
+        entries = playbook_list(cfg, "list-ep")  # 入口の目印は本体に書かず、Playbook の出力を使う（GP-105）
+    run_json = repo / "runs" / run_id(branch) / "run.json"
+    snapshot = json.loads(run_json.read_text(encoding="utf-8")).get("source_commit", "") if run_json.is_file() else ""
+    churn = churn_counts(Path(native_path(cfg["SOURCE_PATH"])), snapshot, args.churn_commits)
+    rows = atlas_plan.sample(files, edges, model["partitions"], args.per_method, args.seed, entries, churn)
+    path = repo / atlas_plan.SAMPLES
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(atlas_plan.samples_tsv(rows), encoding="utf-8", newline="\n")
+    write_graph_summary(repo, model, files, edges)
+    print(f"wrote {atlas_plan.SAMPLES}（{len(rows)} 件・種 {args.seed}）")
+    return 0
+
+
+def cmd_plan_render(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    working_run(repo, load_state(repo))
+    model = atlas_plan.load_model(repo)
+    if args.graph:
+        files, edges = graph_inputs(args.graph, cfg)
+        write_graph_summary(repo, model, files, edges)
+    for rel, text in (rendered_plan(repo) or {}).items():
+        out = repo / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8", newline="\n")
+        print(f"wrote {rel}")
+    return 0
+
+
+def cmd_plan_measure(args: argparse.Namespace) -> int:
+    """判断条件を測る（#20）。超えたら exit 1（計画を直す）、全体の停止の条件なら exit 5。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    branch = working_run(repo, load_state(repo))
+    model = atlas_plan.load_model(repo)
+    if args.graph:
+        files, edges = graph_inputs(args.graph, cfg)
+        write_graph_summary(repo, model, files, edges)
+    _, part_edges = read_graph_summary(repo)
+    unit_parts = {}
+    for spec_path in sorted((repo / atlas_plan.UNITS_DIR).glob("*.json")):
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        unit_parts[spec.get("unit", spec_path.stem)] = spec.get("part", "")
+    path = repo / atlas_plan.CHECKPOINTS
+    previous = (
+        [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()] if path.is_file() else []
+    )
+    result = atlas_plan.measure(model, part_edges, unit_records(repo, branch), unit_parts, previous, args.milestone)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(dumps_line({**result, "run": branch, "at": now_iso()}) + "\n")
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    if result["stop"]:
+        print("STOP 直近の単位の失敗・保留が多すぎます。走行を止めて原因を確かめてください", file=sys.stderr)
+        return 5
+    return 1 if result["triggers"] else 0
+
+
+def playbook_list(cfg: dict[str, str], sub: str) -> list[str]:
+    """Playbook の gate-snippets.sh を、仕様生成ワークフローと同じ呼び方で呼ぶ（#45）。"""
+    script = playbook_dir(cfg) / "gate-snippets.sh"
+    if not script.is_file():
+        return []
+    source = native_path(cfg["SOURCE_PATH"])
+    out = subprocess.run(["bash", str(script), sub, source], capture_output=True, text=True, encoding="utf-8").stdout
+    prefix = str(Path(source).resolve()) + "/"
+    return [line.strip().replace(prefix, "") for line in out.splitlines() if line.strip()]
+
+
+def playbook_dir(cfg: dict[str, str]) -> Path:
+    name = cfg.get("ATLAS_PLAYBOOK", "")
+    if not name:
+        return Path("/nonexistent")
+    path = Path(native_path(name))
+    return path if path.is_dir() else Path(__file__).resolve().parent.parent / "playbooks" / name
+
+
 # ---- 調査用のゲート（#37） -------------------------------------------------------------------
 
 
@@ -1396,6 +1573,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
     branch = current_branch(repo)
     run = state["runs"].get(branch, {})
     problems = list(check_ids(repo))  # ID の形・重複・参照の解決（G-AIK-DERIVED を広げたもの。#43）
+    problems += atlas_plan.plan_problems(repo, rendered_plan(repo))  # 計画の正本は 1 つ（#41）
     run_json = repo / "runs" / run_id(branch) / "run.json"
     snapshot = json.loads(run_json.read_text(encoding="utf-8")).get("source_commit", "") if run_json.is_file() else ""
     source = Path(native_path(cfg["SOURCE_PATH"]))
@@ -1920,6 +2098,31 @@ def build_parser() -> argparse.ArgumentParser:
     vf.add_argument("--model")
     vf.add_argument("--redo", action="store_true", help="検証済みでも確かめ直す")
     vf.set_defaults(func=cmd_verify)
+
+    pl = sub.add_parser("plan", help="調査計画（正本は 01-plan/plan/model.json）")
+    pls = pl.add_subparsers(dest="plan_cmd", required=True)
+    pi = with_repo(pls.add_parser("init", help="計画の正本を既定の形で作る"))
+    pi.add_argument("--graph", help="graphify の graph.json（区画の既定をディレクトリから作る）")
+    pi.add_argument("--depth", type=int, default=1, help="区画にするディレクトリの深さ")
+    pi.add_argument("--force", action="store_true")
+    pi.set_defaults(func=cmd_plan_init)
+    with_repo(pls.add_parser("sync-units", help="単位の一覧を 01-plan/units に合わせる")).set_defaults(
+        func=cmd_plan_sync_units
+    )
+    ps = with_repo(pls.add_parser("sample", help="観点サンプリング（決定的）"))
+    ps.add_argument("--graph", required=True)
+    ps.add_argument("--seed", type=int, default=0)
+    ps.add_argument("--per-method", type=int, default=2, help="層 × 選び方ごとの数")
+    ps.add_argument("--entries", help="入口と設定の候補（1 行に 1 つ）。既定は Playbook の list-ep")
+    ps.add_argument("--churn-commits", type=int, default=200, help="変化を数える直近のコミット数")
+    ps.set_defaults(func=cmd_plan_sample)
+    pr = with_repo(pls.add_parser("render", help="正本から work-plan・roadmap・計画レビューの資料を作る"))
+    pr.add_argument("--graph")
+    pr.set_defaults(func=cmd_plan_render)
+    pm = with_repo(pls.add_parser("measure", help="判断条件を測る（超えたら exit 1、全体の停止は exit 5）"))
+    pm.add_argument("--graph")
+    pm.add_argument("--milestone", default="M1", choices=["M0", "M1", "M2", "M3", "M4"])
+    pm.set_defaults(func=cmd_plan_measure)
 
     gt = with_repo(sub.add_parser("gate", help="調査用のゲート（2 層）"))
     gt.add_argument("layer", choices=["milestone", "finish", "resume"])
