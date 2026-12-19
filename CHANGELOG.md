@@ -8,6 +8,22 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Install into the target repository (#12 D22, #65, revises D16/D18/D21): `atlas_run.py init <target> <name>`
+  now installs codebase-atlas into the target repository instead of creating a separate `<source>-atlas/`
+  repository. It creates the mainline `atlas/<name>` in the target, puts a copy of the tools (and the chosen
+  Playbook) with `VERSION` and `MANIFEST.sha256` in `codebase-atlas/tool/`, the configuration (no machine
+  paths; `ATLAS_SOURCE_BRANCH` names the branch to take new code from) and the skeleton in `codebase-atlas/`,
+  and commits them as `atlas: init <name>`. The canonical knowledge stays in the target repository;
+  codebase-atlas itself keeps nothing specific to a target (`/codebase-atlas/` is ignored and
+  `tests/test_no_target_data.py` fails on investigation outputs). `upgrade-tool` replaces the tool copy on the
+  mainline, `sync` merges the target's branch into the mainline (`atlas: sync <branch>`). The snapshot is the
+  last commit outside `codebase-atlas/`; the generator, the verifier and Playbook counts read a read-only
+  export of that commit without `codebase-atlas/` (kept under the git common directory and shared by
+  shards), never the working tree or earlier outputs. The gate checks the tool copy against its manifest and
+  fails a run branch that changes files outside `codebase-atlas/`; `check-mainline` starts at `atlas: init` and
+  allows `sync` merges and `codebase-atlas/{review,queue,tool}/`. Running against a codebase-atlas checkout is
+  refused. The analysis container mounts the target read-only by default and read-write with
+  `ATLAS_TARGET_MODE=rw` for this workflow.
 - Bundle placement (#12 D21): the AI bundle stays only in the investigation repository. `ai-knowledge/AGENTS.md`
   (snapshot, item count, how to use review states, partition table of contents) is generated whenever items
   are written. `atlas_run.py pointer` prints the few lines to paste into the target's entry file (bundle location

@@ -42,7 +42,7 @@ flowchart LR
   subgraph box["解析用コンテナ"]
     crepo["/workspaces/codebase-atlas"]
     cwork["/workspaces/work<br/>書き込み可"]
-    ctarget["/workspaces/work/target<br/>読み取り専用"]
+    ctarget["/workspaces/work/target<br/>既定は読み取り専用"]
     cspec["/workspaces/work/target-spec<br/>init.sh が作る仕様リポジトリ"]
   end
   repo --> crepo
@@ -51,7 +51,9 @@ flowchart LR
   cwork --- cspec
 ```
 
-- **解析対象は読み取り専用**で入ります（`SB-5`: 解析対象を変更しない）。書き込もうとするとエラーになります。
+- **解析対象は既定で読み取り専用**で入ります（`SB-5`: 解析対象を変更しない）。書き込もうとするとエラーになります。
+  コードベース調査ワークフローだけは、解析対象の中の `codebase-atlas/` と `.git` に書くので、`ATLAS_TARGET_MODE=rw` にして開きます
+  （下の「コードベース調査を始める」）。解析対象のコードを変えていないかは、調査用のゲートが確かめます。
 - 解析対象は作業フォルダの**中**に入るので、`init.sh` が解析対象の隣に作る仕様リポジトリ（`target-spec`）は
   作業フォルダにでき、**コンテナを作り直しても PC に残ります**。
 - ビルド（`compile_commands.json` 用）・構成ビュー・索引も作業フォルダに置きます。
@@ -103,7 +105,21 @@ python3 spec-extraction/tools/atlas_graph.py build    # graphify でコードグ
 
 ブランチの名前と取り込み方は [designs/scale-and-autonomous-run.md](designs/scale-and-autonomous-run.md#解析用ブランチ) にあります。
 ここで始めるのは既存の仕様生成ワークフローです。AI 用と人間用の 2 系統のナレッジを作るコードベース調査ワークフローは、
-それとは独立したもので、入口ができてから別の手順で始めます（[designs/investigation-workflow.md](designs/investigation-workflow.md)。2026-12-19 決定）。
+それとは独立したもので、次の手順で始めます（[designs/investigation-workflow.md](designs/investigation-workflow.md)。2026-12-19 決定）。
+
+### 4. コードベース調査を始める
+
+調査の正本は解析対象のリポジトリの `codebase-atlas/` に置きます（#12 D22）。このリポジトリには解析対象の情報を残しません。
+コンテナを開く前に `ATLAS_TARGET_MODE=rw` を設定します（Windows は `setx ATLAS_TARGET_MODE rw`）。
+
+```bash
+cd /workspaces/codebase-atlas
+python3 tools/atlas_run.py init /workspaces/work/target my-system --playbook <名前>   # 導入と初期化 1 段目
+cd /workspaces/work/target
+python3 codebase-atlas/tool/tools/atlas_run.py status                               # 以降は導入した写しで
+```
+
+本線 `atlas/my-system` は解析対象のリポジトリのブランチです。チームの既定のブランチへは、チームの PR で入れます。
 
 以降の進め方は [how-it-works.md](how-it-works.md) と同じです。仕様リポジトリは
 `/workspaces/work/target-spec`（PC では `ATLAS_WORK` の中の `target-spec`）にあります。

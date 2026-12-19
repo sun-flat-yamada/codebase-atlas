@@ -191,6 +191,7 @@ class PlaybookTest(RunnerCase):
         ).stdout.strip()
 
     def test_counts_match_the_spec_workflow_call(self):
+        expected = {sub: self.direct(sub) for sub in ("ep", "bnd", "mod")}  # 置き場を入れる前の解析対象で数える
         rc, _, err = run("init", str(self.source), "legacy", "--playbook", "java-jaxrs-jpa")
         self.assertEqual(rc, 0, err)
         self.assertIn("ATLAS_PLAYBOOK=java-jaxrs-jpa", (self.repo / "atlas.config.env").read_text("utf-8"))
@@ -198,7 +199,7 @@ class PlaybookTest(RunnerCase):
         playbook = record["playbook"]
         self.assertEqual(playbook["name"], "java-jaxrs-jpa")
         self.assertEqual(len(playbook["sha256"]), 64)
-        self.assertEqual(playbook["counts"], {sub: self.direct(sub) for sub in ("ep", "bnd", "mod")})
+        self.assertEqual(playbook["counts"], expected)  # 置き場（ツールの写し）は数えない
         self.assertEqual(playbook["counts"], {"ep": "2", "bnd": "1", "mod": "2"})  # テストコードは数えない
         listed = atlas_run.playbook_list(atlas_run.load_config(self.repo), "list-ep")
         self.assertEqual(listed, sorted(listed))
