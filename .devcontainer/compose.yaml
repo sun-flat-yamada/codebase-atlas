@@ -6,6 +6,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      # 公開イメージ（#12 D20）の層を使い回して、初回のビルドを短くする。取れなければ普通にビルドする。
+      cache_from:
+        - ghcr.io/sun-flat-yamada/codebase-atlas-analysis:latest
     image: codebase-atlas-analysis:local
     command: sleep infinity
     init: true

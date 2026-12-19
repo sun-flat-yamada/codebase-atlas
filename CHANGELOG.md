@@ -8,6 +8,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Published analysis image (#12 D20): `.github/workflows/publish-image.yml` builds `.devcontainer/Dockerfile` on
+  `main`, runs `atlas-verify-tools` and pushes `ghcr.io/sun-flat-yamada/codebase-atlas-analysis` (`latest` and
+  `sha-<7>`), only while the repository is public so it stays free. `compose.yaml` reuses its layers with
+  `cache_from`, so a first build is shorter when the image can be pulled.
 - Analysis DevContainer (`.devcontainer/`): clang 18 tools (clangd, clang-tidy, pp-trace, clang-check), bear,
   CMake, Ninja, unifdef, universal-ctags, Node.js, TypeScript and typescript-language-server, uv and graphify at
   `GRAPHIFY_TESTED_REF`, all pinned. The target code is mounted read-only inside a writable work folder, so

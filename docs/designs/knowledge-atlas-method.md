@@ -228,8 +228,8 @@ flowchart LR
    機構が調べて候補を出し、人が確認して確定・記録する（[configuration-views.md](configuration-views.md#セットアップ時の調査と確定)）。
 4. ~~送り先の許可リスト~~ → **決定済み**（2026-12-18）: 生成は Claude を既定、GitHub Copilot CLI を補助とする。
    残るのは使うモデルの名前を `atlas.config.env` にどう書くかだけ。
-5. **解析用コンテナのイメージを配るか。** 今は各自がビルドする（初回 10 分前後）。GitHub Container Registry に
-   置けば開くだけで済むが、公開範囲を決める必要がある。
+5. ~~解析用コンテナのイメージを配るか~~ → **決定済み**（2026-12-19）: 無料で済む間は GitHub Container Registry に公開する（#12 D20）。
+   公開の仕方と条件は [analysis-devcontainer.md](../analysis-devcontainer.md#公開イメージ)。
 
 ## 出典
 

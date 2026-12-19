@@ -89,6 +89,24 @@ code /path/to/codebase-atlas      # この端末から VS Code を開くと環�
 | Docker だけ | `docker compose -f .devcontainer/compose.yaml up -d --build` のあと `docker compose -f .devcontainer/compose.yaml exec atlas bash` |
 
 初回はイメージのビルドに 10 分前後かかります（約 3 GB）。2 回目からはすぐ開きます。
+公開イメージ（下の「公開イメージ」）が取れるときは、Compose がその層を使い回すので、初回も短くなります。
+
+#### 公開イメージ
+
+`main` の `Dockerfile` から作ったイメージを、GitHub Container Registry に公開しています（#12 D20）。
+
+```bash
+docker pull ghcr.io/sun-flat-yamada/codebase-atlas-analysis:latest   # 決まった版は :sha-<コミットの先頭 7 文字>
+```
+
+- `compose.yaml` の `cache_from` がこのイメージを指すので、上のどの開き方でも層を使い回します。取れなくても普通にビルドします。
+- 中身はこのリポジトリの `Dockerfile` で入れる OSS の道具だけです。解析対象のコードも秘密も入りません。
+  公開の前に `atlas-verify-tools` を通します（`.github/workflows/publish-image.yml`）。
+- 公開は無料で済む間だけ行います。GitHub Packages は公開パッケージに課金せず、Container registry の保存と転送は
+  現在無料で、変えるときは 1 か月以上前に知らせるとしています（[GitHub Packages の課金](https://docs.github.com/en/billing/concepts/product-billing/github-packages)）。
+  公開リポジトリの標準ランナーの Actions も無料です（[GitHub Actions の課金](https://docs.github.com/en/billing/concepts/product-billing/github-actions)）。
+  このリポジトリが非公開になったら、ワークフローは走りません。
+- 最初に公開したパッケージは非公開で作られます。公開にするのは、リポジトリの持ち主がパッケージの設定（Package settings → Change visibility）で 1 回だけ行います。
 
 ### 3. 解析を始める
 
