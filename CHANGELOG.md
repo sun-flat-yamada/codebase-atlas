@@ -144,6 +144,15 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Source text in the investigation workflow (#85): unit contexts, evidence hashes, the gate, `check-unit` and
+  the review evidence hash read target files through one decoder. It strips a BOM, tries UTF-8 and then the
+  encodings in the new setting `ATLAS_SOURCE_ENCODINGS` strictly (empty by default; `'euc_jp cp932'` for Japanese
+  legacy code, in that order), and falls back to UTF-8 with replacement. An unknown encoding name stops the
+  runner. Lines are split only on `\n` (a trailing `\r` is removed), so files with form feeds or other characters
+  that `str.splitlines()` treats as line breaks keep the line numbers that editors and Claude Code's Read report.
+  Git output and `review map --diff` no longer fail on non-UTF-8 lines. Evidence recorded earlier changes hash for
+  files with a BOM on line 1, such characters inside lines, a lone `\r` line end, or (once the setting is used)
+  legacy encodings: those facts are rebuilt and those reviews become stale.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.

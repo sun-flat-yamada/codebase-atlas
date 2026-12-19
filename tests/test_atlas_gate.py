@@ -15,8 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 import atlas_run  # noqa: E402
+import atlas_unit  # noqa: E402
 from test_atlas_run import run, sh  # noqa: E402
-from test_atlas_unit import UnitPipelineCase, output  # noqa: E402
+from test_atlas_unit import NET_C, UnitPipelineCase, output  # noqa: E402
 
 FAKE = """
 import json, os, sys
@@ -63,6 +64,44 @@ class GateCase(UnitPipelineCase):
         branch = self.branch().rsplit("/", 1)[-1]
         path = self.repo / "runs" / branch / "units.jsonl"
         return [json.loads(x) for x in path.read_text("utf-8").splitlines()] if path.is_file() else []
+
+
+class LegacySourceTest(GateCase):
+    """Shift_JIS で改ページの行があるソースでも、本文・根拠・ゲートの行番号がそろう（#85）。"""
+
+    net_bytes = ("#include <net.h>\r\n\x0c\r\n// 接続を張る\r\n" + "\r\n".join(NET_C.split("\n")[2:]) + "\r\n").encode(
+        "cp932"
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        cfg = (self.repo / atlas_run.CONFIG_FILE).read_text(encoding="utf-8")
+        self.commit(
+            atlas_run.CONFIG_FILE, cfg.replace("ATLAS_SOURCE_ENCODINGS=\n", "ATLAS_SOURCE_ENCODINGS='euc_jp cp932'\n")
+        )
+
+    def test_unknown_encoding_stops(self):
+        cfg = (self.repo / atlas_run.CONFIG_FILE).read_text(encoding="utf-8")
+        (self.repo / atlas_run.CONFIG_FILE).write_text(
+            cfg.replace("'euc_jp cp932'", "'no-such-codec'"), encoding="utf-8"
+        )
+        with self.assertRaises(atlas_run.InputError):
+            atlas_run.load_config(self.repo)
+
+    def test_body_and_evidence_use_newline_lines(self):
+        spec = self.plan_with_unit()
+        os.environ["FAKE_OUTPUT"] = json.dumps(output(start=3, end=4))
+        rc, _, err = self.ask(spec)
+        self.assertEqual(rc, 0, err)
+        body = json.loads(self.log.read_text("utf-8").splitlines()[-1])["stdin"]
+        self.assertIn("     3| // 接続を張る", body)
+        self.assertIn("     4| int connect_peer(int fd) {", body)
+        fact = json.loads((self.repo / "facts" / "ledger.jsonl").read_text("utf-8").splitlines()[0])
+        want = atlas_unit.sha256_text("// 接続を張る\nint connect_peer(int fd) {")
+        self.assertEqual(fact["refs"][0]["sha256"], want)
+        self.commit_all("unit")
+        rc, out, _ = self.r("gate", "milestone")
+        self.assertEqual(rc, 0, out)
 
 
 class SecretTest(GateCase):

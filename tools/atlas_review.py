@@ -243,7 +243,7 @@ def strip_license(lines: list[str], start: int) -> list[str]:
     text = "\n".join(lines)
     m = re.match(r"\s*(/\*.*?\*/|(?:\s*//[^\n]*\n)+)", text, re.S)
     if m and LICENSE_RE.search(m.group(1)):
-        return text[m.end() :].splitlines()
+        return text[m.end() :].split("\n")
     return lines
 
 

@@ -61,9 +61,11 @@ def output(path: str = "src/net.c", start: int = 3, end: int = 5, text: str = "�
 
 
 class UnitPipelineCase(RunnerCase):
+    net_bytes = (NET_C + "\n").encode("utf-8")
+
     def setUp(self) -> None:
         super().setUp()
-        (self.source / "src" / "net.c").write_text(NET_C + "\n", encoding="utf-8")
+        (self.source / "src" / "net.c").write_bytes(self.net_bytes)
         sh(self.source, "git", "add", "-A")
         sh(self.source, "git", "commit", "-q", "-m", "net")
         self.sha7 = sh(self.source, "git", "rev-parse", "--short=7", "HEAD")
@@ -109,6 +111,24 @@ class UnitPipelineCase(RunnerCase):
     def records(self) -> list[dict]:
         path = self.repo / "runs" / f"setup-20261219-{self.sha7}" / "units.jsonl"
         return [json.loads(x) for x in path.read_text("utf-8").splitlines()] if path.is_file() else []
+
+
+class SourceTextTest(unittest.TestCase):
+    """解析対象のバイト列を文字列と行にする（#85）。"""
+
+    def test_lines_split_only_on_newline(self):
+        self.assertEqual(atlas_unit.source_lines(b"a\x0cb\r\nc\x0bd\n\n"), ["a\x0cb", "c\x0bd", ""])
+        self.assertEqual(atlas_unit.source_lines(b""), [])
+        self.assertEqual(atlas_unit.source_lines(b"x"), ["x"])
+
+    def test_decode_falls_back_in_order(self):
+        sjis = "接続を張る".encode("cp932")
+        euc = "接続を張る".encode("euc_jp")
+        self.assertEqual(atlas_unit.decode_source(b"\xef\xbb\xbfok"), "ok")
+        self.assertEqual(atlas_unit.decode_source(sjis), sjis.decode("utf-8", errors="replace"))  # 既定は UTF-8 だけ
+        self.assertEqual(atlas_unit.decode_source(sjis, ("euc_jp", "cp932")), "接続を張る")
+        self.assertEqual(atlas_unit.decode_source(euc, ("euc_jp", "cp932")), "接続を張る")
+        self.assertEqual(atlas_unit.decode_source(sjis, ()), sjis.decode("utf-8", errors="replace"))
 
 
 class ContextTest(UnitPipelineCase):

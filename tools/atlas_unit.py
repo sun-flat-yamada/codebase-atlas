@@ -93,6 +93,36 @@ class UnitError(Exception):
     """単位の定義・出力の不備。"""
 
 
+# 解析対象のバイト列を文字列にする（#85）。UTF-8 で読めなければ、atlas_run が設定の ATLAS_SOURCE_ENCODINGS
+# （空白区切り）から入れたこの順に厳密に試す。既定は空（UTF-8 だけ）: cp932 などは Latin-1 のファイルも
+# 誤りなく読めてしまう（b"caf\xe9s" が漢字 1 字と "caf" になる）ので、解析対象に合わせて人が選ぶ。
+SOURCE_ENCODINGS: tuple[str, ...] = ()
+
+
+def decode_source(data: bytes, encodings: tuple[str, ...] | None = None) -> str:
+    """BOM を外し、UTF-8 → encodings の順に厳密に読む。どれでも読めなければ UTF-8 の置換で読む（決定的）。"""
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    for enc in ("utf-8", *(SOURCE_ENCODINGS if encodings is None else encodings)):
+        try:
+            return data.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def source_lines(data: bytes, encodings: tuple[str, ...] | None = None) -> list[str]:
+    """行は \\n だけで分ける（行末の \\r は外す）。str.splitlines() は改ページ（\\x0c）なども行の区切りにするので、
+    エディタや Claude Code の Read が数える行番号とずれる（#85）。"""
+    text = decode_source(data, encodings)
+    if not text:
+        return []
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [x[:-1] if x.endswith("\r") else x for x in lines]
+
+
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -142,7 +172,7 @@ def read_lines(root: Path, rel: str) -> list[str]:
         raise UnitError(f"解析対象の外を指しています: {rel}") from e
     if not path.is_file():
         raise UnitError(f"ファイルがありません: {rel}")
-    return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return source_lines(path.read_bytes())
 
 
 def build_prefix(repo: Path, spec: dict) -> str:

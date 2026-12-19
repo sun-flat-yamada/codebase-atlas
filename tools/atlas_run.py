@@ -48,6 +48,7 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
 from __future__ import annotations
 
 import argparse
+import codecs
 import datetime as _dt
 import hashlib
 import io
@@ -134,7 +135,10 @@ class InputError(Exception):
 
 
 def git(repo: Path, *args: str, check: bool = True) -> str:
-    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8")
+    # 差分などに UTF-8 でない解析対象の行が出るので、読めない所は置換する（#85）
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
     if check and proc.returncode != 0:
         raise InputError(f"git {' '.join(args)} が失敗しました: {proc.stderr.strip() or proc.stdout.strip()}")
     return proc.stdout.strip()
@@ -232,6 +236,14 @@ def load_config(repo: Path) -> dict[str, str]:
     if not cfg.get("ATLAS_NAME"):
         raise InputError(f"{CONFIG_FILE} に ATLAS_NAME がありません")
     # 解析対象は置き場を含むリポジトリそのもの。機械ごとのパスは設定に書かない（解析対象に残すのは相対の関係だけ）。
+    # 解析対象のソースを読む文字コード（UTF-8 の次に試す順。#85）。設定ごとに必ず入れ直す（前の設定を持ち越さない）。
+    encodings = tuple(cfg.get("ATLAS_SOURCE_ENCODINGS", "").split())
+    for enc in encodings:
+        try:
+            codecs.lookup(enc)
+        except LookupError as e:
+            raise InputError(f"ATLAS_SOURCE_ENCODINGS に知らない文字コードがあります: {enc}") from e
+    atlas_unit.SOURCE_ENCODINGS = encodings
     cfg["SOURCE_PATH"] = str(repo.parent)
     cfg["ATLAS_ROOT"] = str(repo)
     return cfg
@@ -461,6 +473,9 @@ ATLAS_CAPACITY_WAIT_MS=1800000
 ATLAS_RESUME_INTERVAL_S=1800
 # 秘密情報の検査器（#27）。gitleaks（解析用コンテナに版固定で入れる）。見つからないときは送らずに止まる。
 ATLAS_SECRET_SCANNER=gitleaks
+# ソースが UTF-8 で読めないときに順に試す文字コード（空白区切り。#85）。空なら UTF-8 だけ（読めない所は置換）。
+# 日本の旧資産なら 'euc_jp cp932'（この順。cp932 を先にすると EUC-JP を半角カナとして読む）。
+ATLAS_SOURCE_ENCODINGS=
 # 1 つの単位の検査（1 段目・検証役）に合わない回数の上限。超えたら保留にしてキューに積む（#16）。
 ATLAS_MAX_TRIES=3
 # 完了のゲートで検証役の合格を求めるか（required か optional）。
@@ -1272,7 +1287,8 @@ def cmd_review_map(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
     if args.diff:
-        text = sys.stdin.read() if args.diff == "-" else Path(args.diff).read_text(encoding="utf-8")
+        raw = sys.stdin.buffer.read() if args.diff == "-" else Path(args.diff).read_bytes()
+        text = raw.decode("utf-8", errors="replace")
     elif args.head:
         source = Path(native_path(cfg["SOURCE_PATH"]))
         base = args.base or latest_basis(repo)
@@ -1761,7 +1777,7 @@ def cmd_units_order(args: argparse.Namespace) -> int:
 
 def body_source(body: str, line: int) -> str:
     """本文の行番号から、解析対象の path:行 を引く（伏せ字の位置を検証役と記録に渡すため）。"""
-    lines = body.splitlines()
+    lines = body.split("\n")  # 本文に写したソースの行は改ページなどを含みうる（#85）
     path = ""
     for i, text in enumerate(lines[:line], 1):
         m = re.match(r"^### (.+):\d+-\d+$", text)
@@ -1870,6 +1886,7 @@ def hold_unit(repo: Path, branch: str, unit: str, reason: str) -> None:
 def cmd_check_unit(args: argparse.Namespace) -> int:
     """1 段目の検査だけを走らせる（#16）。ファイルは書かず、標準出力と終了コードで返す。"""
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    load_config(repo)  # 解析対象を読む文字コード（#85）を ask・gate と同じにする
     branch = working_run(repo, load_state(repo))
     try:
         spec = atlas_unit.load_spec(Path(args.unit_file))
@@ -2303,14 +2320,8 @@ def adr_problems(repo: Path, cfg: dict[str, str], branch: str) -> list[str]:
 def source_lines_at(source: Path, commit: str, rel: str, cache: dict) -> list[str] | None:
     key = (commit, rel)
     if key not in cache:
-        proc = subprocess.run(
-            ["git", "-C", str(source), "show", f"{commit}:{rel}"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        cache[key] = proc.stdout.splitlines() if proc.returncode == 0 else None
+        proc = subprocess.run(["git", "-C", str(source), "show", f"{commit}:{rel}"], capture_output=True)
+        cache[key] = atlas_unit.source_lines(proc.stdout) if proc.returncode == 0 else None
     return cache[key]
 
 
@@ -2345,7 +2356,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
         for ref in f.get("refs", []):
             if f.get("view"):
                 path = Path(f["view"]) / ref["path"]
-                lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else None
+                lines = atlas_unit.source_lines(path.read_bytes()) if path.is_file() else None
             else:
                 lines = source_lines_at(source, snapshot, ref["path"], cache) if snapshot else None
             where = f"{f['id']} {ref['path']}:{ref['start']}-{ref['end']}"
