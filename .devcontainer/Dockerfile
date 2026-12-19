@@ -17,6 +17,8 @@ ARG NODE_VERSION=26.15.1
 ARG TYPESCRIPT_VERSION=6.0.3
 ARG TS_LANGUAGE_SERVER_VERSION=6.1.0
 ARG UV_VERSION=0.14.0
+# gitleaks: 調査ランナーが送る文脈と束に入れる成果物の秘密情報の検査（#27）。無いと送らずに止まる。
+ARG GITLEAKS_VERSION=8.28.0
 # graphify は tools/atlas_graph.py の GRAPHIFY_TESTED_REF と同じコミット（tests/test_devcontainer.py が突き合わせる）。
 ARG GRAPHIFY_REF=14f35e381cab8d0ae10824a336114a907c288146
 ARG USERNAME=atlas
@@ -81,6 +83,20 @@ RUN set -eu; \
     PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin pipx install "uv==${UV_VERSION}"; \
     uv tool install "git+https://github.com/sun-flat-yamada/graphify@${GRAPHIFY_REF}"; \
     chmod -R a+rX /opt/uv /opt/pipx
+
+# ---- gitleaks（秘密情報の検査。#27）--------------------------------------------
+# 公式の配布物と、同じリリースの checksums で確かめてから入れる。
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in amd64) arch=x64 ;; arm64) arch=arm64 ;; *) echo "unsupported arch" >&2; exit 1 ;; esac; \
+    base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"; \
+    file="gitleaks_${GITLEAKS_VERSION}_linux_${arch}.tar.gz"; \
+    tmp="$(mktemp -d)"; cd "$tmp"; \
+    curl -fsSLO "${base}/${file}"; \
+    curl -fsSLO "${base}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"; \
+    grep " ${file}\$" "gitleaks_${GITLEAKS_VERSION}_checksums.txt" | sha256sum -c -; \
+    tar -xzf "${file}" gitleaks; \
+    install -m 0755 gitleaks /usr/local/bin/gitleaks; \
+    cd /; rm -rf "$tmp"
 
 # ---- 作業ユーザー -----------------------------------------------------------
 # 土台には UID 1000 のユーザー（vscode など）がいるので、名前を atlas に付け替えて使う。

@@ -115,8 +115,9 @@ class ContextTest(UnitPipelineCase):
     def test_same_input_same_context(self):
         spec = atlas_unit.load_spec(self.spec())
         branch = self.branch()
-        a = atlas_run.prepare_unit(self.repo, branch, spec, self.source, "m")
-        b = atlas_run.prepare_unit(self.repo, branch, spec, self.source, "m")
+        cfg = atlas_run.load_config(self.repo)
+        a = atlas_run.prepare_unit(self.repo, branch, spec, self.source, "m", cfg)
+        b = atlas_run.prepare_unit(self.repo, branch, spec, self.source, "m", cfg)
         self.assertEqual(a["fingerprint"], b["fingerprint"])
         self.assertEqual(a["context_sha256"], b["context_sha256"])
         prefix = a["prefix_path"].read_text("utf-8")
