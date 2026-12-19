@@ -162,6 +162,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   directory every time (under the git common directory) with `--exclude-dynamic-system-prompt-sections` and with
   CLAUDE.md, auto memory, git instructions and bundled skills turned off, so the prompt prefix stays the same and
   prompt caching works.
+- Review ledger on the mainline (#25): `check-mainline` (also run before `start`, `milestone` and `finish`) now
+  checks every mainline commit that changes `review/status.review.jsonl` against the previous mainline commit,
+  so a statement rewritten or removed by a direct commit on the mainline is caught. Before, the review check on
+  the mainline compared the ledger with `HEAD`, which already contained the rewrite.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.
