@@ -128,7 +128,7 @@ git ls-files '*.c' '*.h' '*.cc' '*.cpp' '*.hpp' | xargs -r grep -hoE '^[[:space:
 
 ### 5. 調査計画を立ててレビューを受ける
 
-構成の確定と同じ場で、調査計画を図でレビューしてもらいます（[designs/planned-exploration.md](designs/planned-exploration.md#計画レビュー)）。
+構成を確定し、構成ビューと索引を作った後に、調査計画を図でレビューしてもらいます（初期化の 2 段目。[designs/planned-exploration.md](designs/planned-exploration.md#計画レビュー)）。
 計画を作る道具は段階 A〜B で用意する予定で、それまでは観点の表に沿ってサンプルを読み、`01-code-graph/plan/overview.md` に
 仮の全体像の図と計画を書いて確認してもらいます。承認の後の走行は止めません。
 

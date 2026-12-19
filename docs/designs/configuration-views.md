@@ -134,9 +134,10 @@ Angular の `environment.*.ts` の差し替え、Vue のコンパイル時フラ
 
 対象のビルドの仕組みと構成の数は、プロジェクトごとに違い、事前には決めない（2026-12-18 決定）。
 **セットアップ時に機構が調べて候補を出し、人に確認を依頼し、確定したものを記録する。** 自律走行に入る前の
-最初の 1 回だけ人が関わる場面で、走行中には聞かない（[scale-and-autonomous-run.md](scale-and-autonomous-run.md) の
-「人が関わる場所」の初期化）。同じ場で、観点サンプリングから作った調査計画も図でレビューしてもらう
-（[planned-exploration.md](planned-exploration.md#計画レビュー)、2026-12-19 決定）。
+初期化の 1 段目で、走行中には聞かない（[scale-and-autonomous-run.md](scale-and-autonomous-run.md) の
+「人が関わる場所」の初期化）。初期化は 2 段に分ける（2026-12-19 決定）。1 段目がこの構成の確定で、
+2 段目は構成ビュー・索引・観点サンプリングの後に行う調査計画のレビュー（[planned-exploration.md](planned-exploration.md#計画レビュー)）。
+計画は構成ビューと索引の上で作るので、構成の確定と同じ場ではできないため。
 
 ```mermaid
 sequenceDiagram
