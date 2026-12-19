@@ -87,7 +87,7 @@ flowchart TB
   presence.json                     # { "<相対パス>": [{"lines": [a, b], "configs": ["cfgA", "cfgB"]}] }
 ```
 
-`presence.json` と `configurations.lock.json` は小さいので調査リポジトリ（`00-setup/`）に入れる。構成ビュー本体は作り直せる
+`presence.json` と `configurations.lock.json` は小さいので調査の置き場（`00-setup/`）に入れる。構成ビュー本体は作り直せる
 派生物なので git 管理外にする（`GP-108` の `graphify-out` と同じ扱い）。
 
 ## ナレッジ項目の条件の書き方
@@ -144,7 +144,7 @@ Angular の `environment.*.ts` の差し替え、Vue のコンパイル時フラ
 sequenceDiagram
   participant M as 機構（決定的な走査）
   participant H as 人
-  participant R as 調査リポジトリ
+  participant R as 調査の置き場
   M->>M: ビルドの仕組みを見分ける（ファイルの有無と中身）
   M->>M: 構成の候補を集める（プリセット・defconfig・CI の行列など）
   M->>R: 候補を書く<br/>00-setup/configurations.candidates.md
@@ -204,7 +204,7 @@ sequenceDiagram
 
 | 借りる仕組み | 調査ワークフローでの扱い |
 |--------------|-----------|
-| 断面（既存の `scope.md` の考え方） | 調査リポジトリの `00-setup/` に、断面・構成の一覧（`configurations.md`）・調査の結果（`configurations.candidates.md`）を置く |
+| 断面（既存の `scope.md` の考え方） | 調査の置き場の `00-setup/` に、断面・構成の一覧（`configurations.md`）・調査の結果（`configurations.candidates.md`）を置く |
 | `GP-108` graphify | 構成ビューに対して動かし、構成ごとの分母を作る。調査用のゲートでは「どれかの構成で通るファイル」を分母にする（既存の `G-GRAPHIFY` は変えない） |
 | `GP-2` コードグラフ | ノードに「成り立つ構成」の列を足す（全構成なら `all`） |
 | `GP-4` 根拠 `path:line` | 原典の行のまま（構成ビューは行が同じなのでそのまま書ける） |

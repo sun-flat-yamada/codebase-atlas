@@ -61,7 +61,7 @@ class RunnerCase(unittest.TestCase):
         sh(self.source, "git", "add", "-A")
         sh(self.source, "git", "commit", "-q", "-m", "initial")
         self.sha7 = sh(self.source, "git", "rev-parse", "--short=7", "HEAD")
-        self.repo = self.tmp / "legacy-atlas"
+        self.repo = self.source / atlas_run.ATLAS_DIR
 
     # ---- 手順の部品 ----
     def init(self) -> None:
@@ -81,6 +81,15 @@ class RunnerCase(unittest.TestCase):
 
     def branch(self) -> str:
         return sh(self.repo, "git", "rev-parse", "--abbrev-ref", "HEAD")
+
+    def team_commit(self, rel: str, text: str) -> None:
+        """チームの既定のブランチ（main）にコミットして、本線に取り込む（本線の上で解析対象は直さない）。"""
+        back = self.branch()
+        sh(self.source, "git", "switch", "-q", "main")
+        self.commit(rel, text, where=self.source)
+        sh(self.source, "git", "switch", "-q", back)
+        rc, _, err = run("sync", "--repo", str(self.repo))
+        self.assertEqual(rc, 0, err)
 
     def write_plan(self) -> None:
         """計画の正本を既定の形で作り、生成物をそろえてコミットする（plan の走行で）。"""
@@ -114,9 +123,21 @@ class InitTest(RunnerCase):
         self.assertIn("atlas_run", record["tools"])
         self.assertTrue((self.repo / "atlas.config.env").is_file())
         mainline_log = sh(self.repo, "git", "log", "--format=%s", "atlas/legacy")
-        self.assertEqual(mainline_log, "atlas: init legacy")
-        # 解析対象は変えない
+        self.assertEqual(mainline_log.splitlines(), ["atlas: init legacy", "initial"])
+        # 導入は codebase-atlas/ の中だけ。解析対象のコードは変えない
+        changed = sh(self.source, "git", "diff", "--name-only", "main", "atlas/legacy").splitlines()
+        self.assertTrue(changed and all(f.startswith("codebase-atlas/") for f in changed))
         self.assertEqual(sh(self.source, "git", "status", "--porcelain"), "")
+        # ツールの写し（版と中身のハッシュつき）から動かせる
+        tool = self.repo / "tool"
+        self.assertTrue((tool / "tools" / "atlas_run.py").is_file())
+        self.assertIn("codebase-atlas", (tool / "VERSION").read_text("utf-8"))
+        self.assertEqual(atlas_run.tool_problems(self.repo), [])
+        # 機械ごとのパスは残さない
+        config = (self.repo / "atlas.config.env").read_text("utf-8")
+        self.assertNotIn(str(self.tmp), config)
+        self.assertNotIn(str(self.tmp), json.dumps(record))
+        self.assertIn("ATLAS_SOURCE_BRANCH=main", config)
 
     def test_init_refuses_dirty_source(self):
         (self.source / "src" / "main.c").write_text("int main(void) { return 1; }\n", encoding="utf-8")
@@ -125,10 +146,82 @@ class InitTest(RunnerCase):
         self.assertIn("未コミットの変更", err)
         self.assertFalse(self.repo.exists())
 
-    def test_init_refuses_nested_repository(self):
-        rc, _, err = run("init", str(self.source), "legacy", "--repo", str(self.source / "atlas"))
+    def test_init_refuses_the_framework_checkout(self):
+        # codebase-atlas のリポジトリには解析対象の情報を残さない（#65）
+        rc, _, err = run("init", str(ROOT), "self")
         self.assertEqual(rc, 2)
         self.assertIn("入れ子", err)
+        self.assertFalse((ROOT / atlas_run.ATLAS_DIR).exists())
+
+    def test_init_refuses_twice_and_edited_tool_is_caught(self):
+        self.init()
+        rc, _, err = run("init", str(self.source), "legacy")
+        self.assertEqual(rc, 2)
+        self.assertIn("もう導入されています", err)
+        tool = self.repo / "tool" / "tools" / "atlas_unit.py"
+        tool.write_text(tool.read_text("utf-8") + "# edited\n", encoding="utf-8")
+        self.assertIn("ツールの写しが手で直されています", "".join(atlas_run.tool_problems(self.repo)))
+
+    def test_run_branch_must_not_change_the_source(self):
+        self.init()
+        self.commit("src/main.c", "int main(void) { return 2; }\n", where=self.source)
+        problems = atlas_run.gate_problems(self.repo, atlas_run.load_config(self.repo), "milestone")
+        self.assertIn(
+            "走行のブランチが解析対象のファイルを変えています: src/main.c（codebase-atlas/ の外は変えない）", problems
+        )
+
+
+class SyncAndToolTest(RunnerCase):
+    """解析対象の新しいコードの取り込みと、ツールの写しの入れ替え（#65）。"""
+
+    def to_mainline(self) -> None:
+        self.init()
+        self.assertEqual(self.r("abandon", "--reason", "test")[0], 0)
+        self.assertEqual(self.branch(), "atlas/legacy")
+
+    def test_sync_merges_the_team_branch_into_the_mainline(self):
+        self.to_mainline()
+        self.team_commit("src/main.c", "int main(void) { return 3; }\n")
+        self.assertEqual(sh(self.repo, "git", "log", "-1", "--format=%s"), "atlas: sync main")
+        self.assertEqual(self.r("check-mainline")[0], 0)
+        head = sh(self.source, "git", "rev-parse", "main")
+        self.assertEqual(atlas_run.source_snapshot(self.source), head)  # 断面は解析対象の最後のコミット
+        with mock.patch.dict(os.environ, {"ATLAS_TODAY": "20261220"}):
+            self.assertEqual(self.r("start", "setup")[0], 0)
+        self.assertTrue(self.branch().endswith(f"setup-20261220-{head[:7]}"))
+
+    def test_sync_only_on_the_mainline(self):
+        self.init()
+        rc, _, err = self.r("sync")
+        self.assertEqual(rc, 2)
+        self.assertIn("本線", err)
+
+    def test_direct_source_change_on_the_mainline_is_flagged(self):
+        self.to_mainline()
+        self.commit("src/main.c", "int main(void) { return 4; }\n", where=self.source)
+        rc, out, _ = self.r("check-mainline")
+        self.assertEqual(rc, 1, out)
+
+    def test_upgrade_tool_restores_the_copy_and_commits_only_tool(self):
+        self.to_mainline()
+        tool = self.repo / "tool" / "tools" / "atlas_unit.py"
+        tool.write_text(tool.read_text("utf-8") + "# edited\n", encoding="utf-8")
+        sh(self.repo, "git", "commit", "-q", "-am", "edit")
+        rc, _, err = run("upgrade-tool", str(self.source))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(atlas_run.tool_problems(self.repo), [])
+        changed = sh(self.repo, "git", "show", "--name-only", "--format=", "HEAD").splitlines()
+        self.assertEqual(changed, ["codebase-atlas/tool/tools/atlas_unit.py"])
+        self.assertIn("同じ版", run("upgrade-tool", str(self.source))[1])
+
+    def test_the_copied_tool_runs_from_the_target(self):
+        self.init()
+        copy = self.repo / "tool" / "tools" / "atlas_run.py"
+        proc = subprocess.run(
+            [sys.executable, str(copy), "status", "--repo", str(self.repo)], capture_output=True, text=True
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("active", proc.stdout)
 
 
 class TwoStageInitTest(RunnerCase):
@@ -178,7 +271,7 @@ class MainlineTest(RunnerCase):
         rc, _, err = self.r("milestone", "--note", "first unit")
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.branch(), explore)  # 走行は続く
-        self.assertTrue(sh(self.repo, "git", "show", "atlas/legacy:human-knowledge/overview.md"))
+        self.assertTrue(sh(self.repo, "git", "show", "atlas/legacy:./human-knowledge/overview.md"))
         subject = sh(self.repo, "git", "log", "-1", "--format=%s", "atlas/legacy")
         self.assertEqual(subject, f"atlas: milestone {explore}")
         self.assertEqual(self.r("check-mainline")[0], 0)
@@ -220,7 +313,7 @@ class MainlineTest(RunnerCase):
         rc, _, err = self.r("finish")
         self.assertEqual(rc, 2)
         self.assertIn("ゲートに合格しませんでした", err)
-        self.assertEqual(sh(self.repo, "git", "log", "--format=%s", "atlas/legacy"), "atlas: init legacy")
+        self.assertEqual(sh(self.repo, "git", "log", "-1", "--format=%s", "atlas/legacy"), "atlas: init legacy")
 
 
 class ShardTest(RunnerCase):
@@ -236,7 +329,7 @@ class ShardTest(RunnerCase):
         self.assertEqual(rc, 0, err)
 
     def wt(self, name: str) -> Path:
-        return self.repo / atlas_run.SHARD_DIR / name
+        return self.repo / atlas_run.SHARD_DIR / name / atlas_run.ATLAS_DIR
 
     def test_merge_assembles_deterministically(self):
         self.add("b-core", "a-net")
@@ -322,7 +415,7 @@ class AskCase(RunnerCase):
         return [json.loads(x) for x in path.read_text("utf-8").splitlines()] if path.is_file() else []
 
     def state(self) -> dict:
-        return json.loads((self.repo / ".git" / atlas_run.STATE_FILE).read_text("utf-8"))
+        return json.loads((self.source / ".git" / atlas_run.STATE_FILE).read_text("utf-8"))
 
 
 class AskTest(AskCase):
@@ -351,17 +444,33 @@ class AskTest(AskCase):
         self.assertIn("--bare", got["argv"])
         self.assertTrue(got["key"])
 
+    def with_committed(self, rel: str, text: str) -> None:
+        """解析対象のコミットに設定ファイルがある状態で、走行をやり直す（断面の写しに入る）。"""
+        self.assertEqual(self.r("abandon", "--reason", "test")[0], 0)
+        self.team_commit(rel, text)
+        with mock.patch.dict(os.environ, {"ATLAS_TODAY": "20261220"}):
+            self.assertEqual(self.r("start", "setup")[0], 0)
+
     def test_refuses_target_with_claude_settings(self):
-        (self.source / ".claude").mkdir()
+        self.with_committed(".claude/settings.json", "{}")
         rc, _, err = self.ask()
         self.assertEqual(rc, 2)
         self.assertIn(".claude", err)
 
     def test_refuses_target_with_mcp_config(self):
-        (self.source / ".mcp.json").write_text("{}", encoding="utf-8")
+        self.with_committed(".mcp.json", "{}")
         rc, _, err = self.ask()
         self.assertEqual(rc, 2)
         self.assertIn(".mcp.json", err)
+
+    def test_generator_reads_a_snapshot_without_the_atlas_folder(self):
+        rc, got, err = self.ask()
+        self.assertEqual(rc, 0, err)
+        dirs = [Path(got["argv"][i + 1]) for i, a in enumerate(got["argv"]) if a == "--add-dir"]
+        export = dirs[0]
+        self.assertTrue((export / "src" / "main.c").is_file())
+        self.assertFalse((export / atlas_run.ATLAS_DIR).exists())  # 以前の走行の成果は読めない
+        self.assertNotEqual(export.resolve(), self.source.resolve())
 
     def test_not_on_mainline(self):
         sh(self.repo, "git", "switch", "-q", "atlas/legacy")
@@ -516,7 +625,7 @@ class ShardWorkTest(AskCase):
         self.assertEqual(self.r("start", "explore")[0], 0)
         branch = self.branch()
         self.assertEqual(run("shard", "add", "--repo", str(self.repo), "net")[0], 0)
-        wt = self.repo / atlas_run.SHARD_DIR / "net"
+        wt = self.repo / atlas_run.SHARD_DIR / "net" / atlas_run.ATLAS_DIR
         rc, _, err = run("ask", "--repo", str(wt), "--prompt-file", str(self.prompt), "--unit", "mod/net")
         self.assertEqual(rc, 0, err)
         rc, qid, err = run("queue", "add", "--repo", str(wt), "decision", "--subject", "s", "--candidate", "a")
@@ -566,7 +675,7 @@ class IdTest(RunnerCase):
         self.assertEqual(run("shard", "add", "--repo", str(self.repo), "net", "core")[0], 0)
         ids = {}
         for part in ("net", "core"):
-            wt = self.repo / atlas_run.SHARD_DIR / part
+            wt = self.repo / atlas_run.SHARD_DIR / part / atlas_run.ATLAS_DIR
             ids[part] = self.write_bundle(wt, part)
             sh(wt, "git", "add", "-A")
             sh(wt, "git", "commit", "-q", "-m", part)

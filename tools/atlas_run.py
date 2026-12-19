@@ -3,17 +3,21 @@
 
 コードベース調査は、仕様生成ワークフロー（init.sh・Phase 0〜4・gates.sh）から独立したワークフローである
 （docs/designs/investigation-workflow.md。#12 D16）。このツールはその入口で、解析対象の隣に
-調査リポジトリ ``<source>-atlas/`` を作り、解析用ブランチでの走行を始めて、本線へ取り込むまでを受け持つ（#49）。
+解析対象のリポジトリの中に調査の置き場 ``codebase-atlas/``（ツールの写し・設定・台帳・ナレッジ）を作り（#65）、
+解析用ブランチでの走行を始めて、調査の本線 ``atlas/<名前>`` へ取り込むまでを受け持つ（#49）。
+ナレッジの正本は解析対象のリポジトリに残り、codebase-atlas のリポジトリには何も戻らない。
 
 人を待つのは初期化の 2 段（構成の確定・計画のレビュー）だけで、それぞれの記録も解析用ブランチにコミットする（#40）。
-本線（``atlas/<名前>``）に入るのは「解析用ブランチからのマージコミット」と
-「許可したパス（既定は ``review/``）だけの変更」に限る。
+本線（``atlas/<名前>``）に入るのは「解析用ブランチからのマージコミット」「元のブランチからの sync」と
+「許可したパス（既定は ``codebase-atlas/`` の ``review/``・``queue/``・``tool/``）だけの変更」に限る。
 解析の提供元（Claude Code）は、ランナーが用意した空の作業ディレクトリでだけ呼び、解析対象を作業ディレクトリにしない。
 
-Python 標準ライブラリだけで動く。解析対象は読むだけで、変更しない。
+Python 標準ライブラリだけで動く。解析対象のコード（codebase-atlas/ の外）は変更しない。
 
 サブコマンド:
-  init          調査リポジトリを作り、初期化 1 段目（setup）の解析用ブランチを切る
+  init          解析対象に導入し（codebase-atlas/ とツールの写し）、初期化 1 段目（setup）の解析用ブランチを切る
+  upgrade-tool  codebase-atlas の checkout から、解析対象のツールの写しを入れ替える
+  sync          解析対象の新しいコードを、元のブランチから調査の本線へ取り込む
   start         本線から解析用ブランチを切って走行を始める（setup・plan・explore・update・audit）
   approve-plan  初期化 2 段目: 人が調査計画（01-plan/plan.md）を承認した記録を書く
   milestone     ゲートに合格した分を、解析用ブランチから本線へマージコミットで取り込む（走行は続く）
@@ -46,6 +50,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import hashlib
+import io
 import json
 import os
 import platform
@@ -54,6 +59,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from collections import Counter
 from collections.abc import Iterable
@@ -68,6 +74,12 @@ import atlas_unit  # noqa: E402
 from atlas_graph import native_path, read_gate_config  # noqa: E402
 
 VERSION = "0.1.0"
+# 調査の置き場（#65）: 解析対象のリポジトリの中のこのディレクトリに、ツールの写し・設定・台帳・2 系統のナレッジ・
+# 確認台帳・実行記録を置く。正本は解析対象のリポジトリに残り、codebase-atlas には何も戻らない。
+ATLAS_DIR = "codebase-atlas"
+TOOL_DIR = "tool"  # ツールの写し（tool/tools/atlas_*.py・tool/playbooks/<名前>/・VERSION・MANIFEST.sha256）
+MANIFEST_FILE = "MANIFEST.sha256"
+FRAMEWORK_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_FILE = "atlas.config.env"
 KINDS = ("setup", "plan", "explore", "update", "audit")
 LOCK_FILE = "00-setup/configurations.lock.json"
@@ -86,9 +98,9 @@ STATE_FILE = "atlas-state.json"
 PLAYBOOKS_ROOT = Path(__file__).resolve().parent.parent / "playbooks"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHARD_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-DEFAULT_MAINLINE_PATHS = "review/ queue/"
+DEFAULT_MAINLINE_PATHS = "review/ queue/ tool/"  # codebase-atlas/ からの相対
 DEFAULT_ALLOWED_TOOLS = "Read Grep Glob"
-MERGE_MESSAGE_RE = re.compile(r"^atlas: (milestone|finish) run/[a-z0-9-]+/")
+MERGE_MESSAGE_RE = re.compile(r"^atlas: ((milestone|finish) run/[a-z0-9-]+/|sync )")
 UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
 EXIT_REFUSED = 3
 EXIT_INVALID = 4  # 出力がスキーマや根拠の検査に合わない。その単位をやり直す
@@ -141,30 +153,87 @@ def require_clean(repo: Path) -> None:
         raise InputError(f"作業ツリーに未コミットの変更があります: {repo}（コミットするか片付けてから）")
 
 
+SOURCE_PATHSPEC = (".", f":(exclude){ATLAS_DIR}")  # 解析対象のファイル（調査の置き場を除く）
+
+
 def source_snapshot(source: Path) -> str:
-    """解析対象の断面（HEAD のコミット）。未コミットの変更があれば始めない（同じ断面から同じ結果を作るため）。"""
+    """解析対象の断面: 調査の置き場（codebase-atlas/）の外を最後に変えたコミット。
+
+    置き場への記録のコミットでは動かないので、走行のあいだ同じ断面を指す。解析対象のファイルに
+    未コミットの変更があれば始めない（同じ断面から同じ結果を作るため）。
+    """
     if not git_ok(source, "rev-parse", "HEAD"):
         raise InputError(f"解析対象が git の作業ツリーではありません: {source}")
-    if git(source, "status", "--porcelain", "--untracked-files=no"):
+    if git(source, "status", "--porcelain", "--untracked-files=no", "--", *SOURCE_PATHSPEC):
         raise InputError(f"解析対象に未コミットの変更があります: {source}（断面が決まらないので始めません）")
-    return git(source, "rev-parse", "HEAD")
+    return git(source, "log", "-1", "--format=%H", "--", *SOURCE_PATHSPEC) or git(source, "rev-parse", "HEAD")
 
 
-# ---- 調査リポジトリ ------------------------------------------------------------
+def source_export(repo: Path, commit: str) -> Path:
+    """断面のコミットから、調査の置き場を除いて書き出した写し（読み取り専用）。生成役・検証役・数え方はこれを読む。
+
+    解析対象の作業ツリーそのものを渡すと、以前の走行の成果（codebase-atlas/）まで読めてしまうので渡さない。
+    置き場は .git の中（git-common-dir）なので、作業ツリーにも区画の作業ツリーにも出ず、区画どうしで共有する。
+    """
+    dest = state_path(repo).parent / "atlas-work" / "source" / commit[:12]
+    if dest.is_dir():
+        return dest
+    tmp = dest.with_name(dest.name + ".tmp")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    proc = subprocess.run(
+        ["git", "-C", str(repo.parent), "archive", "--format=tar", commit, "--", *SOURCE_PATHSPEC],
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise InputError(f"断面を書き出せません: {commit[:12]}: {proc.stderr.decode(errors='replace').strip()}")
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tar:
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(tmp, filter="data")
+        else:  # 古い Python: git archive の出力は自分のリポジトリのものだが、外へ出るパスは念のため断る
+            for m in tar.getmembers():
+                if m.name.startswith(("/", "..")) or "/../" in m.name:
+                    raise InputError(f"断面の書き出しに不正なパスがあります: {m.name}")
+            tar.extractall(tmp)
+    for f in tmp.rglob("*"):
+        if f.is_file():
+            f.chmod(0o444)
+    tmp.rename(dest)
+    return dest
+
+
+def run_snapshot(repo: Path, branch: str) -> str:
+    run_json = repo / "runs" / run_id(branch) / "run.json"
+    if run_json.is_file():
+        return json.loads(run_json.read_text(encoding="utf-8")).get("source_commit", "")
+    return ""
+
+
+def source_dir(cfg: dict[str, str]) -> Path:
+    """いまの断面の写し（Playbook の数え方など、ファイルを読む所が使う）。"""
+    repo = Path(cfg["ATLAS_ROOT"])
+    return source_export(repo, source_snapshot(repo.parent))
+
+
+# ---- 調査の置き場（解析対象のリポジトリの codebase-atlas/） ----------------------------------
 
 
 def find_repo(start: Path) -> Path:
+    """調査の置き場（解析対象のリポジトリの codebase-atlas/）。解析対象のどこから呼んでもよい。"""
     top = Path(git(start, "rev-parse", "--show-toplevel"))
-    if not (top / CONFIG_FILE).is_file():
-        raise InputError(f"調査リポジトリではありません（{CONFIG_FILE} が無い）: {top}")
-    return top
+    if not (top / ATLAS_DIR / CONFIG_FILE).is_file():
+        raise InputError(f"codebase-atlas が導入されていません（{ATLAS_DIR}/{CONFIG_FILE} が無い）: {top}")
+    return top / ATLAS_DIR
 
 
 def load_config(repo: Path) -> dict[str, str]:
     cfg = read_gate_config(repo / CONFIG_FILE)
-    for key in ("ATLAS_NAME", "SOURCE_PATH"):
-        if not cfg.get(key):
-            raise InputError(f"{CONFIG_FILE} に {key} がありません")
+    if not cfg.get("ATLAS_NAME"):
+        raise InputError(f"{CONFIG_FILE} に ATLAS_NAME がありません")
+    # 解析対象は置き場を含むリポジトリそのもの。機械ごとのパスは設定に書かない（解析対象に残すのは相対の関係だけ）。
+    cfg["SOURCE_PATH"] = str(repo.parent)
+    cfg["ATLAS_ROOT"] = str(repo)
     return cfg
 
 
@@ -313,14 +382,14 @@ def run_gate(repo: Path, cfg: dict[str, str], layer: str) -> None:
 
 def mainline_violations(repo: Path, cfg: dict[str, str]) -> list[str]:
     """本線の first-parent の履歴のうち、許していないコミットを返す。"""
-    allowed = cfg.get("ATLAS_MAINLINE_PATHS", DEFAULT_MAINLINE_PATHS).split()
+    allowed = [f"{ATLAS_DIR}/{p}" for p in cfg.get("ATLAS_MAINLINE_PATHS", DEFAULT_MAINLINE_PATHS).split()]
     out = git(repo, "rev-list", "--first-parent", "--parents", mainline(cfg))
     problems: list[str] = []
     for line in out.splitlines():
         sha, *parents = line.split()
         subject = git(repo, "log", "-1", "--format=%s", sha)
-        if not parents:
-            continue  # 最初のコミット（init が作る骨組み）
+        if subject == f"atlas: init {cfg['ATLAS_NAME']}" or not parents:
+            break  # 導入のコミット（ここより前は解析対象の元の履歴）
         if len(parents) >= 2:
             if not MERGE_MESSAGE_RE.match(subject):
                 problems.append(f"{sha[:7]} 解析用ブランチ以外からのマージ: {subject}")
@@ -343,32 +412,36 @@ def require_mainline_intact(repo: Path, cfg: dict[str, str]) -> None:
 # ---- コマンド ---------------------------------------------------------------------
 
 
-README = """# {name}（コードベース調査リポジトリ）
+README = """# codebase-atlas（このリポジトリのコードベース調査）
 
-`codebase-atlas` の調査ランナー（`tools/atlas_run.py`）が作った、コードベース調査ワークフローのリポジトリです。
-解析対象は `{source}` で、このリポジトリから読むだけです（変更しない）。
+このディレクトリは、codebase-atlas の調査ランナーが作った、このリポジトリについての調査の置き場です。
+ナレッジの正本はここにあり、codebase-atlas のリポジトリには何も戻りません。
 
-- 本線は `atlas/{name}`。解析は `run/{name}/<種類>-<日付>-<断面>` のブランチで行い、
-  ゲートに合格した分をマージコミットで取り込みます。
-- 本線に直接コミットしてよいのは `review/`（確認台帳）と `queue/`（判断の記入）だけです。
-  `atlas_run.py check-mainline` が検査します。
-- 人を待つのは初期化の 2 段（`00-setup/` の構成の確定、`01-plan/` の計画のレビュー）だけです。
+- ツールは `tool/` の写しを使います（版は `tool/VERSION`、中身のハッシュは `tool/MANIFEST.sha256`）。
+  `python3 codebase-atlas/tool/tools/atlas_run.py status` のように、このリポジトリのどこからでも動かせます。
+- 調査の本線は `atlas/{name}` ブランチです。解析は `run/{name}/<種類>-<日付>-<断面>` のブランチで行い、
+  ゲートに合格した分をマージコミットで取り込みます。チームの既定ブランチへは PR で入れます。
+  解析対象の新しいコードは `atlas_run.py sync` で `{source_branch}` から取り込みます。
+- 走行のブランチは `codebase-atlas/` の外（解析対象のコード）を変えません。ゲートが検査します。
+- 本線に直接コミットしてよいのは `review/`（確認台帳）・`queue/`（判断の記入）・`tool/`（ツールの更新）だけです。
 
 | 置き場 | 中身 |
 |--------|------|
-| `00-setup/` | 断面・構成の候補と確定（`configurations.lock.json`） |
-| `01-plan/` | 調査計画（`plan.md`）と承認の記録（`plan-approval.json`） |
+| `00-setup/` | 構成の候補と確定（`configurations.lock.json`）、分母を縮める判断（`decisions.md`） |
+| `01-plan/` | 調査計画（正本は `plan/model.json`）と承認の記録 |
 | `facts/` | 事実の台帳（2 系統の正本） |
-| `ai-knowledge/` | AI 用のナレッジ（`index.json` は統合のときに決定的に組み立てる） |
-| `human-knowledge/` | 人間用のナレッジ |
-| `review/` | 確認台帳（追記だけ） |
-| `queue/` | 判断待ち・未検証のキュー（追記だけ。一覧は `atlas_run.py queue list` が `queue/README.md` に作る） |
-| `runs/` | 走行ごとの記録（`run.json`・単位ごとの利用量 `units.jsonl`・節目） |
+| `ai-knowledge/` | AI 用のナレッジ（入口は `AGENTS.md`、一覧は `index.json`） |
+| `human-knowledge/` | 人間用のナレッジ（台帳から作る。注記は `notes/`） |
+| `review/` | 確認台帳（追記だけ）と表示 |
+| `queue/` | 判断待ち・未検証のキュー（追記だけ） |
+| `runs/` | 走行ごとの記録 |
 """
 
-CONFIG_TEMPLATE = """# コードベース調査リポジトリの設定（tools/atlas_run.py が読む）
+CONFIG_TEMPLATE = """# このリポジトリのコードベース調査の設定（codebase-atlas/tool/tools/atlas_run.py が読む）
+# 解析対象はこのディレクトリを含むリポジトリそのもの（機械ごとのパスは書かない）。
 ATLAS_NAME={name}
-SOURCE_PATH='{source}'
+# 解析対象の新しいコードを取り込む元のブランチ（atlas_run.py sync が調査の本線へマージする）。
+ATLAS_SOURCE_BRANCH={source_branch}
 # 解析の提供元（Claude Code）の使い方: subscription（Pro・Team・Enterprise のプラン）か api（商用 API）。
 # subscription のときは --bare を使わず、ANTHROPIC_API_KEY を渡さない。
 ATLAS_AUTH=subscription
@@ -378,7 +451,7 @@ ATLAS_MODEL=
 ATLAS_ALLOWED_TOOLS='{tools}'
 # 節目と完了のゲート（#37）。空なら走らせない。ATLAS_GATE_LAYER=milestone|finish が渡る。
 ATLAS_GATE_CMD=
-# 本線に直接コミットしてよいパス（空白区切り。前方一致）。
+# 本線に直接コミットしてよいパス（codebase-atlas/ からの相対。空白区切り。前方一致）。
 ATLAS_MAINLINE_PATHS='{mainline_paths}'
 # 利用枠が戻るのを 1 回の呼び出しで待つ上限（ミリ秒）。これより先なら一時停止し、resume で続ける。
 ATLAS_USAGE_LIMIT_WAIT_MS=900000
@@ -394,8 +467,7 @@ ATLAS_MAX_TRIES=3
 ATLAS_VERIFY=required
 # AI 用の入口（ai-knowledge/AGENTS.md）の行数の上限（G-AIK-SIZE）。
 ATLAS_ENTRY_MAX_LINES=150
-# AI 用の束の置き場を、解析対象の開発者から見た場所で書く（git の URL か相対パス。空ならこのリポジトリのパス）。
-# 解析対象の入口ファイルに貼る数行（pointer）に入る。束の正本はこのリポジトリだけに置く（#12 D21）。
+# 解析対象の入口ファイル（AGENTS.md など）に貼る数行（pointer）に書く束の場所（空なら codebase-atlas。#65）。
 ATLAS_BUNDLE_LOCATION=
 # 使う Playbook（playbooks/<名前>/ か、そのディレクトリのパス。空なら使わない。#45）。
 # gate-snippets.sh を仕様生成ワークフローと同じ呼び方（bash gate-snippets.sh <ep|bnd|mod|list-ep|…> <解析対象>）で呼ぶ。
@@ -466,7 +538,7 @@ def begin_run(repo: Path, cfg: dict[str, str], kind: str, model: str) -> str:
         "branch": branch,
         "kind": kind,
         "name": cfg["ATLAS_NAME"],
-        "source_path": str(source),
+        "source_path": "..",  # codebase-atlas/ を含むリポジトリ（機械ごとのパスは残さない）
         "source_commit": commit,
         "configurations_lock_sha256": sha256_file(repo / LOCK_FILE),
         "plan_sha256": sha256_file(repo / PLAN_FILE),
@@ -486,42 +558,97 @@ def begin_run(repo: Path, cfg: dict[str, str], kind: str, model: str) -> str:
     return branch
 
 
-def cmd_init(args: argparse.Namespace) -> int:
-    if not NAME_RE.match(args.name):
-        raise InputError("名前は英小文字・数字・ハイフンにしてください（例: order-system）")
-    source = Path(native_path(args.source)).resolve()
-    if not source.is_dir():
-        raise InputError(f"解析対象のディレクトリがありません: {source}")
-    source_snapshot(source)
-    repo = Path(native_path(args.repo)).resolve() if args.repo else source.parent / f"{source.name}-atlas"
-    for a, b in ((repo, source), (source, repo)):
+def tool_files(root: Path) -> list[Path]:
+    files = (p for p in root.rglob("*") if p.is_file() and p.name != MANIFEST_FILE)
+    return sorted(p for p in files if "__pycache__" not in p.parts)
+
+
+def install_tool(repo: Path, playbook: str) -> None:
+    """ツールの写しを codebase-atlas/tool/ に置く（tools/atlas_*.py と、選んだ Playbook。版と中身のハッシュつき）。"""
+    dest = repo / TOOL_DIR
+    if dest.exists():
+        shutil.rmtree(dest)
+    (dest / "tools").mkdir(parents=True)
+    for src in sorted(Path(__file__).resolve().parent.glob("atlas_*.py")):
+        shutil.copyfile(src, dest / "tools" / src.name)
+    if playbook:
+        shutil.copytree(playbook_dir({"ATLAS_PLAYBOOK": playbook}), dest / "playbooks" / Path(playbook).name)
+    proc = subprocess.run(["git", "-C", str(FRAMEWORK_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
+    commit = proc.stdout.strip() if proc.returncode == 0 else "unknown"
+    (dest / "VERSION").write_text(f"codebase-atlas {VERSION} {commit}\n", encoding="utf-8", newline="\n")
+    lines = [f"{sha256_file(f)}  {f.relative_to(dest).as_posix()}" for f in tool_files(dest)]
+    (dest / MANIFEST_FILE).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+
+def tool_problems(repo: Path) -> list[str]:
+    """ツールの写しが MANIFEST.sha256 と合うか（手で直した写しで走らせない）。"""
+    dest = repo / TOOL_DIR
+    manifest = dest / MANIFEST_FILE
+    if not manifest.is_file():
+        return [f"ツールの写しがありません: {ATLAS_DIR}/{TOOL_DIR}/{MANIFEST_FILE}（init か upgrade-tool で入れる）"]
+    want = dict(line.split("  ", 1)[::-1] for line in manifest.read_text(encoding="utf-8").splitlines() if line)
+    have = {f.relative_to(dest).as_posix(): sha256_file(f) for f in tool_files(dest)}
+    where = f"{ATLAS_DIR}/{TOOL_DIR}"
+    problems = [f"ツールの写しが手で直されています: {where}/{k}" for k in sorted(want) if have.get(k) != want[k]]
+    problems += [f"ツールの写しに無いはずのファイル: {where}/{k}" for k in sorted(set(have) - set(want))]
+    return problems
+
+
+def refuse_framework(target: Path) -> None:
+    """codebase-atlas の checkout の中や外側は解析しない（codebase-atlas に解析対象の情報を残さない。#65）。"""
+    fw = FRAMEWORK_ROOT
+    vendored = fw.parent.name == ATLAS_DIR and fw.name == TOOL_DIR
+    if vendored:
+        return
+    for a, b in ((target, fw), (fw, target)):
         try:
             a.relative_to(b)
-            raise InputError(f"調査リポジトリと解析対象を入れ子にしません: {repo} / {source}")
         except ValueError:
-            pass
-    if repo.exists() and any(repo.iterdir()):
-        raise InputError(f"置き場が空ではありません: {repo}")
+            continue
+        raise InputError(f"codebase-atlas のリポジトリと解析対象を入れ子にしません: {fw} / {target}")
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    """解析対象のリポジトリに codebase-atlas を導入する（ツールの写し・設定・骨組み）。初期化 1 段目の走行を始める。"""
+    if not NAME_RE.match(args.name):
+        raise InputError("名前は英小文字・数字・ハイフンにしてください（例: order-system）")
+    path = Path(native_path(args.source)).resolve()
+    if not path.is_dir() or not git_ok(path, "rev-parse", "HEAD"):
+        raise InputError(f"解析対象が git の作業ツリーではありません: {path}")
+    source = Path(git(path, "rev-parse", "--show-toplevel")).resolve()
+    refuse_framework(source)
+    repo = source / ATLAS_DIR
+    if repo.exists():
+        raise InputError(f"もう導入されています: {repo}（ツールの更新は upgrade-tool）")
     if args.playbook and not (playbook_dir({"ATLAS_PLAYBOOK": args.playbook}) / "gate-snippets.sh").is_file():
         known = sorted(p.parent.name for p in PLAYBOOKS_ROOT.glob("*/gate-snippets.sh"))
         raise InputError(f"Playbook がありません: {args.playbook}（ある Playbook: {', '.join(known)}）")
-    repo.mkdir(parents=True, exist_ok=True)
+    require_clean(source)
+    source_snapshot(source)
     name = args.name
-    git(repo, "init", "-q", "-b", f"atlas/{name}")
+    source_branch = current_branch(source)
+    if git_ok(source, "rev-parse", "--verify", f"refs/heads/atlas/{name}"):
+        raise InputError(f"調査の本線がもうあります: atlas/{name}")
+    git(source, "switch", "-q", "-c", f"atlas/{name}")
+    repo.mkdir()
+    install_tool(repo, args.playbook or "")
+    playbook = Path(args.playbook).name if args.playbook else ""
     (repo / CONFIG_FILE).write_text(
         CONFIG_TEMPLATE.format(
             name=name,
-            source=source,
+            source_branch=source_branch,
             tools=DEFAULT_ALLOWED_TOOLS,
             mainline_paths=DEFAULT_MAINLINE_PATHS,
-            playbook=args.playbook or "",
+            playbook=playbook,
         ),
         encoding="utf-8",
         newline="\n",
     )
-    (repo / "README.md").write_text(README.format(name=name, source=source), encoding="utf-8", newline="\n")
-    # 生成する一覧（queue/README.md）は版管理しない。追記だけの記録は、両方の追記を残す union で併合する。
-    ignore = f"/{SHARD_DIR}/\n/.atlas-work/\n/queue/README.md\n"
+    (repo / "README.md").write_text(
+        README.format(name=name, source_branch=source_branch), encoding="utf-8", newline="\n"
+    )
+    # 生成する一覧（queue/README.md）と作業の場所は版管理しない。追記だけの記録は、両方の追記を残す union で併合する。
+    ignore = f"/{SHARD_DIR}/\n/.atlas-work/\n/queue/README.md\n__pycache__/\n"
     (repo / ".gitignore").write_text(ignore, encoding="utf-8", newline="\n")
     (repo / ".gitattributes").write_text("*.jsonl merge=union\n", encoding="utf-8", newline="\n")
     for d in SKELETON_DIRS:
@@ -529,11 +656,51 @@ def cmd_init(args: argparse.Namespace) -> int:
         (repo / d / ".gitkeep").write_text("", encoding="utf-8")
     (repo / DECISIONS_FILE).write_text(DECISIONS_TEMPLATE, encoding="utf-8", newline="\n")
     (repo / LESSONS_FILE).write_text(LESSONS_TEMPLATE, encoding="utf-8", newline="\n")
-    git(repo, "add", "-A")
+    git(repo, "add", "-A", ".")
     git(repo, "commit", "-q", "-m", f"atlas: init {name}")
-    print(f"created {repo} (mainline atlas/{name})")
+    print(f"installed {repo} (mainline atlas/{name}, source branch {source_branch})")
     # 初期化 1 段目（構成の確定）の記録も解析用ブランチに置く（#40）。
     begin_run(repo, load_config(repo), "setup", args.model or "")
+    return 0
+
+
+def cmd_upgrade_tool(args: argparse.Namespace) -> int:
+    """codebase-atlas の checkout から、解析対象のツールの写しを入れ替える（本線で。tool/ だけのコミット）。"""
+    repo = find_repo(Path(native_path(args.target)))
+    refuse_framework(repo.parent)
+    cfg = load_config(repo)
+    if current_branch(repo) != mainline(cfg):
+        raise InputError(f"ツールの更新は本線 {mainline(cfg)} で行います")
+    require_clean(repo)
+    install_tool(repo, cfg.get("ATLAS_PLAYBOOK", ""))
+    if git(repo, "status", "--porcelain", "--", TOOL_DIR):
+        git(repo, "add", "-A", TOOL_DIR)
+        git(repo, "commit", "-q", "-m", f"atlas: tool {VERSION}")
+        print(f"upgraded {repo / TOOL_DIR} to {VERSION}")
+    else:
+        print("ツールは同じ版です")
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    """解析対象の新しいコードを、元のブランチから調査の本線へマージする（差分更新の走行の前に）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    if current_branch(repo) != mainline(cfg):
+        raise InputError(f"sync は本線 {mainline(cfg)} で行います（進行中の走行を終えてから）")
+    require_clean(repo)
+    src = args.branch or cfg.get("ATLAS_SOURCE_BRANCH", "")
+    if not src or not git_ok(repo, "rev-parse", "--verify", src):
+        raise InputError(f"取り込む元のブランチがありません: {src or '（ATLAS_SOURCE_BRANCH が空）'}")
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "merge", "--no-ff", "-q", "-m", f"atlas: sync {src}", src],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        git(repo, "merge", "--abort", check=False)
+        raise InputError(f"取り込めませんでした（衝突）: {proc.stdout.strip()} {proc.stderr.strip()}")
+    print(f"synced {src} into {mainline(cfg)} (断面 {source_snapshot(repo.parent)[:7]})")
     return 0
 
 
@@ -667,7 +834,7 @@ def cmd_shard_add(args: argparse.Namespace) -> int:
             raise InputError(f"区画の名前は英小文字・数字・. _ - にしてください: {shard}")
         path = repo / SHARD_DIR / shard
         git(repo, "worktree", "add", "-q", "-b", shard_branch(cfg, branch, shard), str(path), branch)
-        print(f"shard {shard}: {path}（書いてよいのは shards/{shard}/ だけ）")
+        print(f"shard {shard}: {path / ATLAS_DIR}（書いてよいのは shards/{shard}/ だけ）")
     return 0
 
 
@@ -988,7 +1155,7 @@ def review_base_text(repo: Path, base: str) -> str | None:
     if not git_ok(repo, "rev-parse", "--verify", f"{base}^{{commit}}"):
         return None
     proc = subprocess.run(
-        ["git", "-C", str(repo), "show", f"{base}:{atlas_review.STATUS_FILE}"], capture_output=True, text=True
+        ["git", "-C", str(repo), "show", f"{base}:./{atlas_review.STATUS_FILE}"], capture_output=True, text=True
     )
     return proc.stdout if proc.returncode == 0 else ""
 
@@ -1134,7 +1301,7 @@ POINTER_END = "<!-- codebase-atlas:end -->"
 
 
 def render_pointer(location: str) -> str:
-    """解析対象の入口ファイル（AGENTS.md など）に貼る数行。束の正本は調査リポジトリにだけ置き、ここは場所と使い方だけ。
+    """解析対象の入口ファイル（AGENTS.md など）に貼る数行。正本は codebase-atlas/ にだけ置き、ここは場所と使い方だけ。
 
     断面のコミットは入れない（走行のたびに解析対象への変更が要らないように。断面は束の入口が持つ）。
     """
@@ -1152,7 +1319,7 @@ def render_pointer(location: str) -> str:
 
 
 def pointer_location(repo: Path, cfg: dict[str, str], given: str | None) -> str:
-    return given or cfg.get("ATLAS_BUNDLE_LOCATION", "") or str(repo)
+    return given or cfg.get("ATLAS_BUNDLE_LOCATION", "") or ATLAS_DIR
 
 
 def cmd_pointer(args: argparse.Namespace) -> int:
@@ -1198,7 +1365,7 @@ def cmd_shard_merge(args: argparse.Namespace) -> int:
         sb = shard_branch(cfg, branch, shard)
         base = git(repo, "merge-base", branch, sb)
         changed = git(repo, "diff", "--name-only", base, sb).splitlines()
-        outside = [f for f in changed if not f.startswith(f"shards/{shard}/")]
+        outside = [f for f in changed if not f.startswith(f"{ATLAS_DIR}/shards/{shard}/")]
         if outside:
             raise InputError(f"区画 {shard} が shards/{shard}/ の外に書いています: {', '.join(outside[:5])}")
     for shard in names:
@@ -1434,15 +1601,13 @@ def write_unit_outputs(repo: Path, branch: str, spec: dict, output: dict, view_r
     return item_id
 
 
-def require_snapshot(repo: Path, branch: str, source: Path) -> None:
+def require_snapshot(repo: Path, branch: str) -> None:
     """解析対象が走行の断面のままか（同じ断面から同じ結果を作るため。動いていたら新しい走行で扱う）。"""
-    run_json = repo / "runs" / run_id(branch) / "run.json"
-    if not run_json.is_file():
-        return
-    expected = json.loads(run_json.read_text(encoding="utf-8")).get("source_commit", "")
-    if expected and source_snapshot(source) != expected:
+    expected = run_snapshot(repo, branch)
+    if expected and source_snapshot(repo.parent) != expected:
         raise InputError(
-            f"解析対象の HEAD が走行の断面（{expected[:7]}）と違います。新しい走行（update）で扱ってください"
+            f"解析対象のコードが走行の断面（{expected[:7]}）から動きました。"
+            "走行のブランチでは codebase-atlas/ の外を変えません（新しいコードは本線で sync してから update で扱う）"
         )
 
 
@@ -1466,9 +1631,9 @@ def cmd_ask(args: argparse.Namespace) -> int:
         raise InputError(f"単位 {unit} はもう終わっています（作り直すときは --redo）")
     if unit and not args.redo and unit_state(all_unit_records(repo, unit)).get("gen") == "held":
         raise InputError(f"単位 {unit} は保留です（キューで決めてから --redo で作り直す）")
-    source = Path(native_path(cfg["SOURCE_PATH"])).resolve()
+    require_snapshot(repo, branch)
+    source = source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
     view_root = Path(native_path(spec["view_root"])).resolve() if spec and spec.get("view_root") else source
-    require_snapshot(repo, branch, source)
     add_dirs = list(dict.fromkeys([source, view_root, repo, *(Path(d).resolve() for d in args.add_dir)]))
     for d in add_dirs:
         reason = unsafe_reason(d)
@@ -1705,13 +1870,12 @@ def hold_unit(repo: Path, branch: str, unit: str, reason: str) -> None:
 def cmd_check_unit(args: argparse.Namespace) -> int:
     """1 段目の検査だけを走らせる（#16）。ファイルは書かず、標準出力と終了コードで返す。"""
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
-    cfg = load_config(repo)
     branch = working_run(repo, load_state(repo))
     try:
         spec = atlas_unit.load_spec(Path(args.unit_file))
     except (atlas_unit.UnitError, json.JSONDecodeError) as e:
         raise InputError(str(e)) from e
-    source = Path(native_path(cfg["SOURCE_PATH"])).resolve()
+    source = source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
     view_root = Path(native_path(spec["view_root"])).resolve() if spec.get("view_root") else source
     output = (
         json.loads(Path(args.output).read_text(encoding="utf-8"))
@@ -1733,7 +1897,7 @@ def cmd_check_unit(args: argparse.Namespace) -> int:
 def cmd_verify(args: argparse.Namespace) -> int:
     """検証役（#37）。1 段目に合格した単位だけを、生成役の文脈を見せずに確かめる。
 
-    読めるのは解析対象と構成ビューだけ（調査リポジトリは渡さない）。
+    読めるのは解析対象の断面の写しと構成ビューだけ（codebase-atlas/ は渡さない）。
     """
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
@@ -1768,9 +1932,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
     )
     if item is None:
         raise InputError(f"単位 {unit} の項目がありません: {item_id}")
-    source = Path(native_path(cfg["SOURCE_PATH"])).resolve()
+    source = source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
     view_root = Path(native_path(spec["view_root"])).resolve() if spec.get("view_root") else source
-    add_dirs = list(dict.fromkeys([source, view_root]))  # 調査リポジトリ（生成役の文脈と記録）は読ませない
+    add_dirs = list(dict.fromkeys([source, view_root]))  # 調査の置き場（生成役の文脈と記録）は読ませない
     for d in add_dirs:
         reason = unsafe_reason(d)
         if reason:
@@ -2005,7 +2169,7 @@ def playbook_list(cfg: dict[str, str], sub: str) -> list[str]:
     script = playbook_dir(cfg) / "gate-snippets.sh"
     if not script.is_file():
         return []
-    source = native_path(cfg["SOURCE_PATH"])
+    source = str(source_dir(cfg))
     out = subprocess.run(["bash", str(script), sub, source], capture_output=True, text=True, encoding="utf-8").stdout
     prefix = str(Path(source).resolve()) + "/"
     return [line.strip().replace(prefix, "") for line in out.splitlines() if line.strip()]
@@ -2025,7 +2189,7 @@ def playbook_count(cfg: dict[str, str], sub: str) -> str:
     if not script.is_file():
         return "unknown"
     out = subprocess.run(
-        ["bash", str(script), sub, native_path(cfg["SOURCE_PATH"])], capture_output=True, text=True, encoding="utf-8"
+        ["bash", str(script), sub, str(source_dir(cfg))], capture_output=True, text=True, encoding="utf-8"
     ).stdout.split()
     return out[0] if out else "unknown"
 
@@ -2156,6 +2320,12 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
     branch = current_branch(repo)
     run = state["runs"].get(branch, {})
     problems = list(check_ids(repo))  # ID の形・重複・参照の解決（G-AIK-DERIVED を広げたもの。#43）
+    problems += tool_problems(repo)  # ツールの写しが手で直されていない（#65）
+    snap = run_snapshot(repo, branch)
+    if snap and git_ok(repo, "rev-parse", "--verify", f"{snap}^{{commit}}"):
+        touched = git(repo.parent, "diff", "--name-only", snap, "HEAD", "--", *SOURCE_PATHSPEC)
+        for path in touched.splitlines()[:20]:
+            problems.append(f"走行のブランチが解析対象のファイルを変えています: {path}（{ATLAS_DIR}/ の外は変えない）")
     problems += atlas_plan.plan_problems(repo, rendered_plan(repo))  # 計画の正本は 1 つ（#41）
     problems += human_problems(repo)  # 人間用は台帳からの投影で、AI 用と一致する（#42・G-AIK-COVER）
     problems += review_problems(repo, cfg)  # 確認の台帳は追記だけで、表示と合う（#25・#38）
@@ -2589,13 +2759,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def with_repo(sp: argparse.ArgumentParser) -> argparse.ArgumentParser:
-        sp.add_argument("--repo", help="調査リポジトリ（既定: いまのディレクトリ）")
+        sp.add_argument("--repo", help="解析対象のリポジトリか、その codebase-atlas/（既定: いまのディレクトリ）")
         return sp
 
-    i = sub.add_parser("init", help="調査リポジトリを作り、初期化 1 段目の解析用ブランチを切る")
-    i.add_argument("source", help="解析対象（git の作業ツリー。読むだけ）")
+    i = sub.add_parser("init", help="解析対象に導入し（codebase-atlas/）、初期化 1 段目の解析用ブランチを切る")
+    i.add_argument("source", help="解析対象（git の作業ツリー。codebase-atlas/ の外は変えない）")
     i.add_argument("name", help="名前（英小文字・数字・ハイフン）")
-    i.add_argument("--repo", help="調査リポジトリの置き場（既定: 解析対象の隣の <source>-atlas）")
     i.add_argument("--model", help="使うモデル（実行記録に残す）")
     i.add_argument("--playbook", help="使う Playbook（playbooks/<名前>。分母の数え方を仕様生成ワークフローと共有する）")
     i.set_defaults(func=cmd_init)
@@ -2725,6 +2894,13 @@ def build_parser() -> argparse.ArgumentParser:
     with_repo(hus.add_parser("render", help="章を台帳から作り直す（notes/ は残す）")).set_defaults(
         func=cmd_human_render
     )
+
+    up = sub.add_parser("upgrade-tool", help="codebase-atlas の checkout から、解析対象のツールの写しを入れ替える")
+    up.add_argument("target", help="解析対象のリポジトリ（codebase-atlas/ を含む）")
+    up.set_defaults(func=cmd_upgrade_tool)
+    sy = with_repo(sub.add_parser("sync", help="解析対象の新しいコードを元のブランチから本線へ取り込む"))
+    sy.add_argument("--branch", help="取り込む元のブランチ（既定: ATLAS_SOURCE_BRANCH）")
+    sy.set_defaults(func=cmd_sync)
 
     pt = with_repo(sub.add_parser("pointer", help="解析対象の入口（AGENTS.md など）に貼る数行を出す・確かめる"))
     pt.add_argument("--location", help="束の場所（既定: ATLAS_BUNDLE_LOCATION、空ならこのリポジトリのパス）")

@@ -38,7 +38,7 @@ flowchart LR
 |---|---|---|
 | 目的 | 根拠付きの仕様（`specs/`）を、人とセッションを重ねて作る | AI 用と人間用の 2 系統のナレッジを、自律で作り、差分で更新し続ける |
 | 入口 | `init.sh` | 調査ランナー `tools/atlas_run.py`（#18 の解析ランナーを入口に広げたもの。#49） |
-| リポジトリ | `<source>-spec/`（本線 `spec/<spec-name>`） | `<source>-atlas/`（解析対象の隣に作る独立した git リポジトリ） |
+| リポジトリ | `<source>-spec/`（本線 `spec/<spec-name>`） | 解析対象のリポジトリの中の `codebase-atlas/`（本線 `atlas/<名前>`。#65） |
 | 進め方 | Phase 0〜4 を順に | 初期化 2 段 → 自律走行（節目ごとに取り込み）→ 確認・定期監査 |
 | ゲート | `gates.sh`（今のまま） | 調査用のゲート（2 層。下の「ゲート」） |
 | 規約 | GP-N・SB-N（今のまま） | 調査用の規約を別に持つ。既存の規約は考え方を借りる元 |
@@ -51,7 +51,7 @@ flowchart LR
 
 ### 2 つの接点は一方向だけ
 
-- 仕様生成ワークフローのセッションは、調査リポジトリの成果（事実の台帳・2 系統のナレッジ）を**参考の入力として読める**。
+- 仕様生成ワークフローのセッションは、調査の置き場の成果（事実の台帳・2 系統のナレッジ）を**参考の入力として読める**。
   読んだものを仕様の根拠にするときは、仕様生成ワークフローの規約どおり原典の `path:line` で裏を取る。
 - 逆向き（調査が仕様リポジトリを読む・書く）はしない。どちらのゲートも、もう片方のリポジトリを検査しない。
 - 共有するのは道具と言語の知識だけ: 解析用コンテナ、graphify と `tools/atlas_graph.py`、Playbook の言語ごとの知識（分母の数え方・構成の取り出し方）。
@@ -67,22 +67,58 @@ flowchart LR
 
 既存の規則を弱めるのではなく、別のワークフローに別の規則を置く。仕様生成ワークフローの検査の厳しさはそのまま残る。
 
-## 調査リポジトリ（案）
+## 調査の置き場（解析対象のリポジトリの中。#12 D22・#65）
+
+調査の正本は、解析対象のリポジトリの `codebase-atlas/` に置く。codebase-atlas は解析対象に**道具として導入**し、
+codebase-atlas のリポジトリには解析対象に固有の情報（成果・設定・状態・断面）を一切残さない。
 
 ```text
-<source>-atlas/                  # 本線 atlas/<名前>。解析は run/<名前>/<種類>-<日付>-<断面> のブランチで
-  atlas.config.env               # 送り先の許可リスト・予算・停止条件
-  00-setup/                      # 断面・構成の候補と確定（configurations.md・configurations.lock.json）
-  01-plan/                       # 調査計画・計画レビューの資料・判断条件の測定・改訂履歴
-  facts/                         # 事実の台帳（根拠 path:line・presence・入力指紋）。2 系統の正本
-  ai-knowledge/                  # AI 用（入口・項目・Skills・index.json）
-  human-knowledge/               # 人間用（章立て・図・統合ビュー）
-  review/                        # 確認台帳（追記だけ）
-  queue/                         # 判断待ち・未検証のキュー（追記だけ）
-  shards/<区画>/                 # 並列中だけ使う。統合したら消す
-  runs/                          # 実行記録（断面・道具の版・計画の版・モデル・利用量）
+<解析対象>/                        # 解析対象のリポジトリ。調査の本線 atlas/<名前> もこのリポジトリのブランチ
+  （解析対象のコード）              # 調査は変えない（走行のブランチで変えるとゲートが止める）
+  codebase-atlas/                  # 調査の置き場。解析は run/<名前>/<種類>-<日付>-<断面> のブランチで
+    tool/                          # 導入したツールの写し（tools/atlas_*.py・選んだ Playbook・VERSION・MANIFEST.sha256）
+    atlas.config.env               # 送り先の許可リスト・予算・停止条件・取り込む元のブランチ（手元のパスは書かない）
+    00-setup/                      # 断面・構成の候補と確定（configurations.md・configurations.lock.json）
+    01-plan/                       # 調査計画・計画レビューの資料・判断条件の測定・改訂履歴
+    facts/                         # 事実の台帳（根拠 path:line・presence・入力指紋）。2 系統の正本
+    ai-knowledge/                  # AI 用（入口 AGENTS.md・項目・Skills・index.json）
+    human-knowledge/               # 人間用（章立て・図・統合ビュー）
+    review/                        # 確認台帳（追記だけ）
+    queue/                         # 判断待ち・未検証のキュー（追記だけ）
+    shards/<区画>/                 # 並列中だけ使う。統合したら消す
+    runs/                          # 実行記録（断面・道具の版・計画の版・モデル・利用量）
 ```
 
+```mermaid
+flowchart LR
+  subgraph FW["codebase-atlas のリポジトリ（道具だけ）"]
+    T["tools/atlas_*.py<br/>playbooks/"]
+  end
+  subgraph TG["解析対象のリポジトリ"]
+    C["解析対象のコード<br/>（既定のブランチ）"]
+    subgraph AT["codebase-atlas/（本線 atlas/名前）"]
+      TL["tool/（写し・MANIFEST）"]
+      K["facts・ai-knowledge・human-knowledge<br/>review・queue・runs"]
+    end
+  end
+  T -- "init / upgrade-tool で写す" --> TL
+  C -- "sync（マージ）" --> AT
+  AT -- "チームの PR で既定のブランチへ" --> C
+```
+
+- **導入**: `init` は解析対象のリポジトリに本線 `atlas/<名前>` を切り、`codebase-atlas/` にツールの写しと設定・骨組みを置いて
+  コミットする（`atlas: init <名前>`）。写しは `MANIFEST.sha256` と合うかをゲートが確かめ、入れ替えは `upgrade-tool`（本線で `tool/` だけのコミット）。
+  codebase-atlas の checkout の中や外側を解析対象にすることは断る。
+- **解析対象の新しいコード**: `sync` が取り込む元のブランチ（`ATLAS_SOURCE_BRANCH`。既定は init のときのブランチ）を本線へマージする
+  （`atlas: sync <ブランチ>`）。断面は `codebase-atlas/` の外を最後に変えたコミット。
+- **解析対象のコードは変えない**: 走行のブランチが `codebase-atlas/` の外を変えたら、ゲートが止める。本線に `codebase-atlas/` の外の変更が
+  入ってよいのは `sync` のマージだけ（`check-mainline`）。
+- **読ませる範囲**: 生成役・検証役・数え方（Playbook）は、断面のコミットから `codebase-atlas/` を除いて書き出した写し
+  （git の共通ディレクトリの `atlas-work/source/<断面>/`。読み取り専用）を読む。作業ツリーそのものも、以前の走行の成果も渡さない。
+- **チームの既定のブランチへ**: 本線はチームの PR で既定のブランチへ入れる（承認はチーム）。入れれば、解析対象で働く AI と人が
+  同じリポジトリの中で束を読める。
+- **codebase-atlas のリポジトリに残さない**: `.gitignore` の `/codebase-atlas/` と、調査の成果と同じ形のファイルが入っていないかを
+  見るテスト（`tests/test_no_target_data.py`）で守る。
 - ほかの設計文書に出てくる `00-ingestion/`・`01-code-graph/`・`work-plan.md` などの置き場は、
   調査ワークフローでは上の対応する場所を指す。既存のテンプレートを元にするものも、元のテンプレートは書き換えない。
 - 構成ビュー本体・索引・graphify の出力は作り直せる派生物なので、作業フォルダに置いて git 管理外にする。
@@ -108,23 +144,26 @@ flowchart TB
 
 ## 調査ランナー（`tools/atlas_run.py`。#49）
 
-Python 標準ライブラリだけで動く。解析対象は読むだけで、作業ディレクトリにもしない。
+Python 標準ライブラリだけで動く。解析対象のコードは読むだけで、書くのは `codebase-atlas/` と git の共通ディレクトリだけ。
+導入した後は、解析対象の `codebase-atlas/tool/tools/atlas_run.py` を使う（codebase-atlas の checkout は導入と入れ替えのときだけ要る）。
 
 | コマンド | すること |
 |----------|----------|
-| `init <解析対象> <名前>` | 解析対象の隣に `<source>-atlas/` を作り（本線 `atlas/<名前>`）、初期化 1 段目の解析用ブランチ `run/<名前>/setup-<日付>-<断面>` を切る |
+| `init <解析対象> <名前>` | 解析対象のリポジトリに本線 `atlas/<名前>` を切り、`codebase-atlas/` にツールの写し・設定・骨組みを置いてコミットし、初期化 1 段目の解析用ブランチ `run/<名前>/setup-<日付>-<断面>` を切る（codebase-atlas の checkout から実行する） |
+| `upgrade-tool <解析対象>` | ツールの写しを、実行した codebase-atlas の版に入れ替える（本線で。`tool/` だけのコミット） |
+| `sync [--branch <ブランチ>]` | 解析対象の新しいコード（既定は `ATLAS_SOURCE_BRANCH`）を本線へマージする。差分更新の走行の前に |
 | `start setup\|plan\|explore\|update\|audit` | 本線から解析用ブランチを切る。最初のコミット（`runs/<走行>/run.json`）に断面・構成の lock・計画・道具の版・モデルを記録する。plan は構成の確定（`00-setup/configurations.lock.json`）の後、explore などは計画の承認の後でないと始めない |
 | `approve-plan --by <人>` | 初期化 2 段目: 人が `01-plan/plan.md` を承認した記録（`01-plan/plan-approval.json`。計画のハッシュつき）を書く。計画を書き換えると承認は外れる |
 | `milestone` / `finish` | 調査用のゲート（`ATLAS_GATE_CMD`。#37）に合格したら、本線へマージコミットで取り込む。`finish` は種類ごとの成果（lock・計画の承認）もそろっていることを確かめる |
-| `check-mainline` | 本線に、解析用ブランチからのマージと `review/` だけの変更のほかのコミットが無いかを調べる。`start`・`milestone`・`finish` も先にこれを確かめる |
+| `check-mainline` | 本線に、解析用ブランチからのマージ・`sync` のマージ・`codebase-atlas/` の `review/`・`queue/`・`tool/` だけの変更のほかのコミットが無いかを調べる（`atlas: init` より前は解析対象の履歴なので見ない）。`start`・`milestone`・`finish` も先にこれを確かめる |
 | `shard add` / `shard merge` | 区画ごとに `git worktree` を割り当てる。区画は `shards/<区画>/` だけに書き、統合のときに事実の台帳（`facts/ledger.jsonl`）と `ai-knowledge/index.json` を 1 か所で決定的に組み立てる |
-| `ask --prompt-file <ファイル> [--unit <単位>]` | Claude Code を非対話で呼ぶ。作業ディレクトリは毎回作る空のディレクトリで、解析対象と調査リポジトリは `--add-dir` で読ませる。読ませる場所に `.claude/` か `.mcp.json` があれば呼ばない。道具は読み取りだけ（`ATLAS_ALLOWED_TOOLS`）。購読プランでは `--bare` を使わず `ANTHROPIC_API_KEY` も渡さない。`--unit` をつけると、利用量（費用の見積もり・トークン）・文脈のハッシュ・入力指紋を `runs/<走行>/units.jsonl` に追記し、終わった単位は二重に作らない（#19・#50） |
+| `ask --prompt-file <ファイル> [--unit <単位>]` | Claude Code を非対話で呼ぶ。作業ディレクトリは毎回作る空のディレクトリで、断面の写し（`codebase-atlas/` を除く）と調査の置き場は `--add-dir` で読ませる。断面に `.claude/` か `.mcp.json` があれば呼ばない。道具は読み取りだけ（`ATLAS_ALLOWED_TOOLS`）。購読プランでは `--bare` を使わず `ANTHROPIC_API_KEY` も渡さない。`--unit` をつけると、利用量（費用の見積もり・トークン）・文脈のハッシュ・入力指紋を `runs/<走行>/units.jsonl` に追記し、終わった単位は二重に作らない（#19・#50） |
 | `resume` | 利用枠や中断で止まった走行を続ける。取り込み済み・取りやめた走行は選ばない。利用枠の戻る時刻（API の再試行イベントの `usage_limit.resets_at`）か、分からなければ決まった間隔の後に、ゲートを走らせてから再開し、終わっていない単位を示す（#51） |
 | `units pending --plan <ファイル>` / `units report` | 計画した単位のうち終わっていないもの / 単位の数と利用量の集計（判断条件の測定 #20 の入力） |
 | `id fact\|aik\|human\|unit --part <区画> --key <鍵>` | 項目の ID を決定的に作る（`<種類>-<区画>-<ハッシュ 10 桁>`。例: `F-net-1a2b3c4d5e`）。同じ種類・区画・鍵からは同じ ID になり、区画が違えばぶつからない（#43） |
 | `check-ids` | 事実の台帳・AI 用と人間用の項目・確認の単位（`review/units.jsonl`）の ID の形と重複、`derived-from`・`units`・本文の `[[ID]]`・確認台帳の単位の参照が解決するかを調べる（`G-AIK-DERIVED` を広げたもの。調査用のゲートから呼ぶ） |
 | `check-unit --unit-file <定義>` | 1 段目の検査（スキーマ・根拠の範囲と実在・この構成で通らない範囲の引用）だけを走らせ、標準出力と終了コードで返す。ファイルは書かない（#16） |
-| `verify --unit-file <定義>` | 検証役。1 段目に合格した単位だけを、生成役の文脈を見せずに確かめる。読めるのは解析対象と構成ビューだけで、調査リポジトリは渡さない（#37。`verifier-guard.sh` は変えない） |
+| `verify --unit-file <定義>` | 検証役。1 段目に合格した単位だけを、生成役の文脈を見せずに確かめる。読めるのは断面の写しと構成ビューだけで、調査の置き場は渡さない（#37。`verifier-guard.sh` は変えない） |
 | `plan init\|sync-units\|sample\|render\|measure` | 調査計画。正本は `01-plan/plan/model.json`（区画・仮の全体像・マイルストーン・判断条件のしきい値・予算配分・観点の優先度・単位）。`work-plan.md`・`roadmap.md`・`plan/overview.md`（計画レビューの図）は正本から生成し、手で直したものはゲートが見つける。`sample` は観点サンプリング（区画ごとに中心性・入口・変化・参照の少ない所・固定の種の無作為。多くの区画から使われる基盤は shared の枠）、`measure` は判断条件の測定（#41・#21・#22・#20。下の「計画」） |
 | `gate milestone\|finish\|resume` | 調査用の 2 層のゲート（下の「ゲート」）。`milestone`・`finish`・`resume` は先にこれを走らせる |
 | `queue add\|resolve\|list` | 判断待ち（候補・おすすめ・根拠・決めること）と未検証のキュー。`queue/*.jsonl` に追記だけで持ち、人が読む一覧（`queue/README.md`）はそこから同じ形に作る（#50） |
@@ -266,24 +305,24 @@ Playbook の中身も呼び方も変えない。走行の始めに、Playbook �
 `[REDACTED:<規則>]` に置き換えてから送る（行はずれない）。伏せた位置（本文の行と解析対象の `path:行`）は実行記録に残す。
 束に入れる前の検査は節目のゲートが行う。検査器が無いときは送らない（fail-closed）。
 
-## AI 用の束の置き場（#12 D21）
+## AI 用の束の入口（#12 D21 を D22 で見直し）
 
-束の正本は調査リポジトリにだけ置く。`ai-knowledge/AGENTS.md`（束の入口。断面・項目の数・確認状態の使い方・区画の目次だけ）は、
+束の正本は解析対象のリポジトリの `codebase-atlas/ai-knowledge/` に置く（上の「調査の置き場」）。`ai-knowledge/AGENTS.md`（束の入口。断面・項目の数・確認状態の使い方・区画の目次だけ）は、
 項目を置くたびにスクリプトが作り直す。解析対象で働く AI には、解析対象の入口ファイル（AGENTS.md など）に貼った数行で場所を知らせる。
 
 | コマンド | すること |
 |----------|----------|
-| `atlas_run.py pointer [--location <URL かパス>]` | 解析対象の入口に貼る数行を出す（場所の既定は `ATLAS_BUNDLE_LOCATION`、空ならこのリポジトリのパス） |
+| `atlas_run.py pointer [--location <URL かパス>]` | 解析対象の入口に貼る数行を出す（場所の既定は `ATLAS_BUNDLE_LOCATION`、空なら同じリポジトリの `codebase-atlas`） |
 | `atlas_run.py pointer --check <解析対象の入口ファイル>` | いまの数行がそのまま入っているかを調べる（書かない。無いか古ければ exit 1） |
 
-- 貼るのは解析対象のチームの PR で、機構は解析対象に書かない（読み取り専用のまま）。数行には断面を入れないので、初回の 1 回だけで済む。
+- 貼るのは解析対象のチームの PR で、機構はチームの入口ファイルを書き換えない。数行には断面を入れないので、初回の 1 回だけで済む。
 - 束の中身を解析対象に写さないのは、正本と確認状態を 1 か所に保つため、また大きな指示ファイルは費用を増やすだけという評価があるため
   （[knowledge-atlas-method.md](knowledge-atlas-method.md) の「AI 用の入口を短く保つ」）。
 
 ## 調査用の規約と教訓（#48）
 
 調査ワークフローの規約は `docs/investigation/rules.md` に `IV-N` で置き、`./next-id.sh IV` で採番する（GP・SB とは別の系列）。
-解析対象に固有の教訓は調査リポジトリの `review/lessons.md`（`LL-N`。`init` が作る）に書く。仕様生成側にも効く知見は、
+解析対象に固有の教訓は調査の置き場の `review/lessons.md`（`LL-N`。`init` が作る）に書く。仕様生成側にも効く知見は、
 IV に混ぜず `dev/backport-procedure.md` の手順で GP・SB の改訂として提案する。
 
 ## 既存の仕組みに頼っていた所（点検、2026-12-19）
@@ -319,7 +358,7 @@ IV に混ぜず `dev/backport-procedure.md` の手順で GP・SB の改訂とし
 | 分母と作業リスト | 網羅の節目（M3）・完了 | `code-graph.md`（`GP-2`）、`G-CODEGRAPH`・`G-DENOM`・`G-GRAPHIFY` | 調査用の完了ゲート（#37） |
 | 検証役と合格基準 | 単位ごとの合否 | `skills/density-verify`、`density-ledger.tsv`、`G-LEDGER`・`G-VERIFIER`、密度の基準（`GP-20`〜`GP-22`） | 調査用の検証役の指示と、数値つきの合格基準（#16・#37） |
 | 断面と非破壊の確認 | 最初のコミットの記録・差分更新 | `source-baseline.env`、`G-SOURCE-INTACT`、`scope.md` の除外 | `00-setup/` の断面の記録と調査用の検査（コンテナの読み取り専用 #39 と二重にする） |
-| 分母を縮めたときの ADR | 構成を外す・範囲を狭める判断 | `decisions.md`、`G-HOLD-ADR` | 調査リポジトリの ADR の置き場と検査 |
+| 分母を縮めたときの ADR | 構成を外す・範囲を狭める判断 | `decisions.md`、`G-HOLD-ADR` | 調査の置き場の ADR の置き場と検査 |
 | 永続 ID と参照の解決 | `derived-from`・確認の単位 | `GP-9` の ID、`G-SPECID`・`G-LINK` | 項目 ID の採番と参照の解決（`G-AIK-DERIVED` を広げる） |
 | UNKNOWN と仮置きの残り | 完了の判定 | `G-FRESH`・`G-PROVISIONAL` | 調査用の検査（#16 の安い検査に入れる） |
 | 人間用の章立てと統合ビュー | `human-knowledge/` | `specs/` の章立て、`GP-8`、`G-VIEW`・`G-INDEX`・`G-DENSITY` | `human-knowledge/` のテンプレートと検査 |
@@ -353,7 +392,7 @@ IV に混ぜず `dev/backport-procedure.md` の手順で GP・SB の改訂とし
 |-------------|----|
 | 根拠は原典の `path:line` | `GP-4` |
 | 分からないことは UNKNOWN と書き、推測で埋めない | `GP-5` |
-| 解析対象を変えない・コピーしない | `SB-5` |
+| 解析対象のコードを変えない（書くのは `codebase-atlas/` だけ） | `SB-5` |
 | 分母を黙って減らさない。範囲を狭める判断は人 | `SB-11`・`GP-106`（HOLD-1・HOLD-8） |
 | 検証役は生成側と別の視野で判定する | `GP-16`・`SB-12` |
 | 判断は積んで止まらない | `GP-106` ルール 5 |
@@ -362,8 +401,9 @@ IV に混ぜず `dev/backport-procedure.md` の手順で GP・SB の改訂とし
 
 ## 決めたこと（既定どおり。2026-12-19）
 
-1. **リポジトリを分ける**（2026-12-19 に推奨どおり決定）。既定どおり分ける（`<source>-atlas/`）。仕様リポジトリの中に別の木として置くと、
-   既存のゲートが全 front-matter を見るため、またぶつかる。
+1. **仕様リポジトリとは分ける**（2026-12-19 に推奨どおり決定）。仕様リポジトリの中に別の木として置くと、
+   既存のゲートが全 front-matter を見るため、またぶつかる。置き場は当初の独立したリポジトリ（`<source>-atlas/`）から、
+   **解析対象のリポジトリの中の `codebase-atlas/`** に改めた（2026-12-19 の指示。#12 D22・#65）。
 2. **仕様生成ワークフローからは、調査の成果を参考の入力として読むだけにする**（2026-12-19 に推奨どおり決定）。
    仕様の根拠にするときは原典で裏を取り直す。
 3. **CLAUDE.md は #49 で直す**（2026-12-19 に推奨どおり決定）。「唯一の主要コマンド」「このリポジトリで行うのは init.sh の実行まで」に、

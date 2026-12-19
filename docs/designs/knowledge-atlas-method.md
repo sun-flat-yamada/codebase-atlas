@@ -56,9 +56,9 @@ flowchart TB
   AU --> P2
 ```
 
-- すべて調査リポジトリ（`<source>-atlas/`）の中で完結し、既存の仕様生成パイプラインには載せない（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。
+- すべて解析対象のリポジトリの中の調査の置き場（`codebase-atlas/`。#65）で完結し、既存の仕様生成パイプラインには載せない（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。
 - LLM が関わるのは調査計画・事実の台帳・2 系統の読解と記述だけで、送り先は許可リストの提供元に限る。LLM はクラウドの Claude を使い、手元では動かさない。
-- 解析は毎回その解析用のブランチで行い、検査に合格したら調査リポジトリの本線（`atlas/<名前>`）に自動で取り込む。
+- 解析は毎回その解析用のブランチで行い、検査に合格したら調査の置き場の本線（`atlas/<名前>`）に自動で取り込む。
 - 構成ビューと索引は決定的なので、同じ断面・同じ道具の版から同じ結果が出る。道具の版は解析用コンテナで固定する。
 
 ## 2 系統のナレッジ
@@ -85,7 +85,7 @@ AI 用の入口を短く保つのは、リポジトリの指示ファイル（AG
 ### AI 用バンドルの形（案）
 
 ```
-<調査リポジトリ>/ai-knowledge/
+<調査の置き場>/ai-knowledge/
   AGENTS.md                 # 入口。目次・用語・作業の約束だけ（目安 150 行以内）
   index.json                # 全項目の一覧（id・種類・対象パス・presence・source-commit・verified・単位と確認状態）
   items/<領域>/<id>.md      # 1 項目 1 ファイル。front-matter に根拠と条件
@@ -130,7 +130,7 @@ generated-by: <生成器と版>
 
 - 解析対象のコードを送ってよいのは、**組織が契約・許可した提供元だけ**（例: Claude、GitHub Copilot、GCP の Vertex AI）。
 - **生成には Claude を既定で使い、GitHub Copilot CLI を補助に使う**（2026-12-18 決定）。
-- 調査リポジトリの `atlas.config.env` に許可リスト（例: `ALLOWED_MODEL_PROVIDERS=anthropic,github-copilot`）を持ち、
+- 調査の置き場の `atlas.config.env` に許可リスト（例: `ALLOWED_MODEL_PROVIDERS=anthropic,github-copilot`）を持ち、
   走行の記録（進捗ノート）に実際に使った提供元とモデルを残す。許可リストに無い提供元を記録に見つけたら FAIL にする。
 - **LLM はクラウド SaaS 型の Claude を前提とする**（Claude Enterprise・Team・Pro プラン。2026-12-19 決定）。
   ローカル LLM での実行は必須にしない。手元の機械は LLM を動かさないので、GPU は要らない。
@@ -164,7 +164,7 @@ sequenceDiagram
   participant D as 差分の判定（決定的）
   participant W as 作業（AI）
   participant V as 検証役（GP-16）
-  participant R as 調査リポジトリ
+  participant R as 調査の置き場
   G->>D: 新しい断面のコミット
   D->>D: 変わったファイル → 構成ビューの差 → 影響するノード（コードグラフ・索引）
   D->>W: 作り直す単位の一覧（作業リスト）
@@ -210,7 +210,7 @@ flowchart LR
 | 段階 | 内容 | 状態 |
 |------|------|------|
 | 1 | 解析用コンテナ（clang 一式・pp-trace・bear・TypeScript・graphify）と CI でのビルド確認 | **この PR で実装** |
-| 1b | 調査リポジトリの雛形と入口（解析ランナー #18 を広げる）、調査用のゲートの枠（[investigation-workflow.md](investigation-workflow.md)） | 未着手 |
+| 1b | 調査の置き場の雛形と入口（解析ランナー #18 を広げる）、調査用のゲートの枠（[investigation-workflow.md](investigation-workflow.md)） | 未着手 |
 | 2 | 構成ビューの生成器（`tools/`、Python 標準ライブラリ）と C/C++ の Playbook | 未着手 |
 | 3 | AI 用バンドルのテンプレートと `G-AIK-*` ゲート | 未着手 |
 | 4 | 差分更新（影響範囲の判定と作業リストの生成） | 未着手 |
@@ -222,9 +222,9 @@ flowchart LR
 1. ~~スコープ境界を動かすか~~ → 2026-12-19 の決定（独立したワークフロー）で、`pipeline.md` のスコープ境界は動かさない。
    調査ワークフローは自分の境界（常駐サービスや DB を持たず、1 回の走行はローカルのコマンドとファイルで完結する）を持つ。
    CLAUDE.md に 2 つ目の入口を書き足すのは #49 で行う（2026-12-19 決定）。
-2. ~~AI 用バンドルの置き場~~ → **決定済み**（2026-12-19。#12 D21）: 正本は調査リポジトリ（`ai-knowledge/`）にだけ置き、
-   解析対象の入口ファイル（AGENTS.md など）には、束の場所と使い方の数行（`atlas_run.py pointer`）だけを貼る。
-   束の中身は解析対象に写さない。入口の数行には断面を入れないので、走行のたびに解析対象を直す必要はない。
+2. ~~AI 用バンドルの置き場~~ → **決定済み**（2026-12-19。#12 D22 で D21 を見直し）: codebase-atlas を解析対象のリポジトリに
+   道具として導入し、正本は解析対象のリポジトリの `codebase-atlas/`（`ai-knowledge/` など）に置く。codebase-atlas のリポジトリには
+   解析対象に固有の情報を残さない。解析対象の入口ファイル（AGENTS.md など）には、束の場所と使い方の数行（`atlas_run.py pointer`）だけを貼る。
 3. ~~対象のビルドの仕組みと構成の数~~ → **決定済み**（2026-12-18）: 事前には決めず、対象のセットアップ時に
    機構が調べて候補を出し、人が確認して確定・記録する（[configuration-views.md](configuration-views.md#セットアップ時の調査と確定)）。
 4. ~~送り先の許可リスト~~ → **決定済み**（2026-12-18）: 生成は Claude を既定、GitHub Copilot CLI を補助とする。

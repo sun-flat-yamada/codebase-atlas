@@ -71,10 +71,10 @@ class DevcontainerTest(unittest.TestCase):
         self.assertIn(f"  {config['service']}:", COMPOSE.read_text(encoding="utf-8"))
 
     def test_target_is_mounted_read_only(self) -> None:
-        # SB-5: 解析対象を変更しない。
+        # SB-5: 解析対象を変更しない。既定は読み取り専用。調査ワークフローだけが ATLAS_TARGET_MODE=rw で開く（#65）。
         target = [v for v in self._volumes() if ":/workspaces/work/target" in v]
         self.assertEqual(len(target), 1)
-        self.assertTrue(target[0].endswith(":ro"))
+        self.assertTrue(target[0].endswith(":${ATLAS_TARGET_MODE:-ro}"))
 
     def test_target_is_inside_work_folder(self) -> None:
         # init.sh は解析対象の隣に <名前>-spec を作る。隣が書き込み可の作業フォルダでないと、
