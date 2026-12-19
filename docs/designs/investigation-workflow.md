@@ -188,11 +188,16 @@ LLM には判断の要る所（要約・主張・主張ごとの根拠の範囲�
   "prefix": ["01-plan/rules/conventions.md", "01-plan/glossary-frozen.md"],
   "prompt": "01-plan/prompts/module.md",
   "sources": [{"path": "src/net.c", "start": 1, "end": 400}],
-  "view_root": "/workspaces/work/views/cfg-a",
+  "view": "cfg-a",
   "presence": "cfg-a || cfg-b", "configs": ["cfg-a"],
   "depends_on": ["mod/core"], "review_units": ["UNIT-net-review"], "budget_tokens": 24000
 }
 ```
+
+`view` は構成ビュー（[configuration-views.md](configuration-views.md)）の構成の名前で、置き場はこの機械の
+`<git の共通ディレクトリ>/atlas-work/views/<構成>/`（作り直せる派生物なので git の管理の外）。事実の台帳にも名前だけを残し、
+ゲートはその機械の構成ビューで根拠を読み直す。構成ビューが無い機械では、根拠の捏造とは分けて「構成ビューが無い」と知らせる（#15）。
+前の書き方の `view_root`（絶対パス）も読めるが、台帳に機械のパスが残るので新しい定義では使わない。
 
 **文脈の順番と上限（#17）**
 
