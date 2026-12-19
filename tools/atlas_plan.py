@@ -103,9 +103,15 @@ def write_model(repo: Path, model: dict) -> None:
 def partitions_from_files(files: list[str], depth: int = 1) -> list[dict]:
     """区画の既定: 上位 depth 階層のディレクトリ（決定的。#23 の安定した区画の考え方）。"""
     tops = sorted({"/".join(f.split("/")[:depth]) if f.count("/") >= depth else "(root)" for f in files})
+    slugs = {top: re.sub(r"[^a-z0-9-]+", "-", top.lower()).strip("-") or "root" for top in tops}
+    taken = Counter(slugs.values())
     out = []
     for i, top in enumerate(tops):
-        pid = re.sub(r"[^a-z0-9-]+", "-", top.lower()).strip("-") or "root"
+        pid = slugs[top]
+        if (
+            taken[pid] > 1
+        ):  # foo_bar/ と foo-bar/、Net/ と net/ が同じ名前にならないように（#23）。決定的な短いハッシュを足す
+            pid = f"{pid}-{hashlib.sha256(top.encode('utf-8')).hexdigest()[:6]}"
         out.append({"id": pid, "paths": [] if top == "(root)" else [top + "/"], "order": i + 1, "summary": ""})
     return out
 
@@ -474,6 +480,9 @@ def plan_problems(repo: Path, rendered: dict[str, str] | None) -> list[str]:
     except PlanError as e:
         return [str(e)]
     problems = []
+    dup = sorted(pid for pid, c in Counter(p["id"] for p in model.get("partitions", [])).items() if c > 1)
+    if dup:  # 区画の名前は項目の ID と区画の作業木の名前になる（#23）
+        problems.append(f"区画の名前が重複しています: {dup}")
     on_disk = sorted(
         json.loads(p.read_text(encoding="utf-8")).get("unit", p.stem) for p in (repo / UNITS_DIR).glob("*.json")
     )
