@@ -254,6 +254,12 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   change, and a removed line starting with `-- ` is no longer taken for a file header. Renamed files are reported
   as "移動" for the units with evidence in them, and `--head` now detects renames instead of reporting a delete and a
   new file.
+- Source snapshot export (#84): the runner writes the snapshot from the commit's blobs (`git ls-tree` and
+  `git cat-file --batch`) instead of `git archive`, so the target's `.gitattributes` no longer drops files
+  (`export-ignore`) or rewrites them (`export-subst`), and filter drivers in the target's `.git/config` do not run.
+  The snapshot now has the same bytes as the evidence check reads with `git show`. Symbolic links that point
+  outside the snapshot (absolute, or out through other links) are left out and listed in
+  `<snapshot>.skipped-links.json` instead of stopping the run with an unhandled error.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.
