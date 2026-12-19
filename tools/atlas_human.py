@@ -68,6 +68,11 @@ def config_names(lock: object) -> list[str]:
     return []
 
 
+def is_conditional(presence: str) -> bool:
+    """構成で変わる事実か。presence: all は全構成で成り立つ（configuration-views.md。省略とは区別する）。"""
+    return bool(presence) and str(presence).strip().lower() != "all"
+
+
 def presence_mentions(presence: str, config: str) -> bool:
     return bool(re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(config)}(?![A-Za-z0-9_.-])", presence or ""))
 
@@ -216,7 +221,8 @@ def render(
     )
 
     # 構成の違い: 構成ごとに効く事実の数と、presence 条件ごとの事実。
-    conditional = [f for f in facts if f.get("presence")]
+    conditional = [f for f in facts if is_conditional(f.get("presence", ""))]
+    everywhere = sum(1 for f in facts if f.get("presence") and not is_conditional(f["presence"]))
     lines = chapter(make_id, CONFIGURATIONS, "all", "構成の違い", [f["id"] for f in conditional])
     lines += ["構成（00-setup/configurations.lock.json）ごとに、条件つきで効く事実の数。", ""]
     lines += ["| 構成 | 条件つきの事実 |", "|---|---|"]
@@ -231,6 +237,8 @@ def render(
         lines += [f"## 〔{cond}〕", ""] + [fact_line(f) for f in by_cond[cond]] + [""]
     if not conditional:
         lines += ["条件つきの事実はまだありません（すべての構成で同じ）。", ""]
+    if everywhere:
+        lines += [f"すべての構成で成り立つ事実（presence: all）: {everywhere} 件（区画の章に載せる）。", ""]
     out[CONFIGURATIONS] = finish(lines)
 
     # 入口
