@@ -155,7 +155,7 @@ Python 標準ライブラリだけで動く。解析対象のコードは読む�
 | `start setup\|plan\|explore\|update\|audit` | 本線から解析用ブランチを切る。最初のコミット（`runs/<走行>/run.json`）に断面・構成の lock・計画・道具の版・モデルを記録する。plan は構成の確定（`00-setup/configurations.lock.json`）の後、explore などは計画の承認の後でないと始めない |
 | `approve-plan --by <人>` | 初期化 2 段目: 人が `01-plan/plan.md` を承認した記録（`01-plan/plan-approval.json`。計画のハッシュつき）を書く。計画を書き換えると承認は外れる |
 | `milestone` / `finish` | 調査用のゲート（`ATLAS_GATE_CMD`。#37）に合格したら、本線へマージコミットで取り込む。`finish` は種類ごとの成果（lock・計画の承認）もそろっていることを確かめる |
-| `check-mainline` | 本線に、解析用ブランチからのマージ・`sync` のマージ・`codebase-atlas/` の `review/`・`queue/`・`tool/` だけの変更のほかのコミットが無いかを調べる（`atlas: init` より前は解析対象の履歴なので見ない）。`start`・`milestone`・`finish` も先にこれを確かめる |
+| `check-mainline` | 本線に、解析用ブランチからのマージ・`sync` のマージ・`codebase-atlas/` の `review/`・`queue/`・`tool/` だけの変更のほかのコミットが無いかを調べる（`atlas: init` より前は解析対象の履歴なので見ない）。本線のコミットが確認台帳を変えていれば、1 つ前の本線と比べて追記だけかも確かめる（本線で台帳を直接書き換えたものは、本線の上の HEAD との比較では見つからないため。#25）。`start`・`milestone`・`finish` も先にこれを確かめる |
 | `shard add` / `shard merge` | 区画ごとに `git worktree` を割り当てる。区画は `shards/<区画>/` だけに書き、統合のときに事実の台帳（`facts/ledger.jsonl`）と `ai-knowledge/index.json` を 1 か所で決定的に組み立てる |
 | `ask --prompt-file <ファイル> [--unit <単位>]` | Claude Code を非対話で呼ぶ。作業ディレクトリは毎回作る空のディレクトリで、断面の写し（`codebase-atlas/` を除く）と調査の置き場は `--add-dir` で読ませる。断面に `.claude/` か `.mcp.json` があれば呼ばない。道具は読み取りだけ（`ATLAS_ALLOWED_TOOLS`）。購読プランでは `--bare` を使わず `ANTHROPIC_API_KEY` も渡さない。`--unit` をつけると、利用量（費用の見積もり・トークン）・文脈のハッシュ・入力指紋を `runs/<走行>/units.jsonl` に追記し、終わった単位は二重に作らない（#19・#50） |
 | `resume` | 利用枠や中断で止まった走行を続ける。取り込み済み・取りやめた走行は選ばない。利用枠の戻る時刻（API の再試行イベントの `usage_limit.resets_at`）か、分からなければ決まった間隔の後に、ゲートを走らせてから再開し、終わっていない単位を示す（#51） |

@@ -86,6 +86,27 @@ class LedgerTest(ReviewCase):
         rc, out, _ = self.rv("check", "--base", "HEAD")
         self.assertIn("消えたか書き換わりました", out)
 
+    def test_rewriting_the_ledger_on_the_mainline_is_caught(self):
+        # 本線で台帳を直接書き換えると、本線の上の HEAD と比べても見つからない。本線の履歴で確かめる（#25）。
+        self.record()
+        path = self.repo / atlas_review.STATUS_FILE
+        text = path.read_text("utf-8")  # 正しい記録を 1 行作っておき、本線で人が書き足した形にする
+        sh(self.repo, "git", "stash", "-q", "-u")
+        self.assertEqual(run("abandon", "--repo", str(self.repo), "--reason", "test")[0], 0)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "review: confirm")
+        self.assertEqual(run("check-mainline", "--repo", str(self.repo))[0], 0)  # 追記は許す
+        line = json.loads(path.read_text("utf-8"))
+        line["status"] = "disputed"
+        path.write_text(json.dumps(line, ensure_ascii=False) + "\n", encoding="utf-8")
+        sh(self.repo, "git", "commit", "-q", "-am", "review: rewrite")
+        rc, out, _ = run("check-mainline", "--repo", str(self.repo))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("確認台帳", out)
+        self.assertIn("消えたか書き換わりました", out)
+
     def test_unreadable_base_fails_closed(self):
         self.record()
         rc, out, _ = self.rv("check", "--base", "0" * 40)

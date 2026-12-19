@@ -390,6 +390,7 @@ def mainline_violations(repo: Path, cfg: dict[str, str]) -> list[str]:
         subject = git(repo, "log", "-1", "--format=%s", sha)
         if subject == f"atlas: init {cfg['ATLAS_NAME']}" or not parents:
             break  # 導入のコミット（ここより前は解析対象の元の履歴）
+        problems += ledger_change_problems(repo, sha, parents[0])
         if len(parents) >= 2:
             if not MERGE_MESSAGE_RE.match(subject):
                 problems.append(f"{sha[:7]} 解析用ブランチ以外からのマージ: {subject}")
@@ -399,6 +400,20 @@ def mainline_violations(repo: Path, cfg: dict[str, str]) -> list[str]:
         if bad:
             problems.append(f"{sha[:7]} 本線への直接のコミット（{', '.join(bad[:5])}）: {subject}")
     return problems
+
+
+def ledger_change_problems(repo: Path, sha: str, parent: str) -> list[str]:
+    """本線のコミットが確認台帳を変えたなら、1 つ前の本線と比べて追記だけかを確かめる（#25）。
+
+    本線で台帳を直接書き換えたコミットは、本線の上で HEAD と比べても見つからないので、本線の履歴を 1 つずつ見る。
+    """
+    rel = f"./{atlas_review.STATUS_FILE}"
+    if not git(repo, "diff", "--name-only", parent, sha, "--", rel):
+        return []
+    now = review_base_text(repo, sha) or ""
+    before = review_base_text(repo, parent)
+    found = atlas_review.ledger_problems(now, before, None)
+    return [f"{sha[:7]} 確認台帳: {x}" for x in found]
 
 
 def require_mainline_intact(repo: Path, cfg: dict[str, str]) -> None:
