@@ -78,6 +78,7 @@ flowchart LR
   ai-knowledge/                  # AI 用（入口・項目・Skills・index.json）
   human-knowledge/               # 人間用（章立て・図・統合ビュー）
   review/                        # 確認台帳（追記だけ）
+  queue/                         # 判断待ち・未検証のキュー（追記だけ）
   shards/<区画>/                 # 並列中だけ使う。統合したら消す
   runs/                          # 実行記録（断面・道具の版・計画の版・モデル・利用量）
 ```
@@ -117,10 +118,18 @@ Python 標準ライブラリだけで動く。解析対象は読むだけで、�
 | `milestone` / `finish` | 調査用のゲート（`ATLAS_GATE_CMD`。#37）に合格したら、本線へマージコミットで取り込む。`finish` は種類ごとの成果（lock・計画の承認）もそろっていることを確かめる |
 | `check-mainline` | 本線に、解析用ブランチからのマージと `review/` だけの変更のほかのコミットが無いかを調べる。`start`・`milestone`・`finish` も先にこれを確かめる |
 | `shard add` / `shard merge` | 区画ごとに `git worktree` を割り当てる。区画は `shards/<区画>/` だけに書き、統合のときに事実の台帳（`facts/ledger.jsonl`）と `ai-knowledge/index.json` を 1 か所で決定的に組み立てる |
-| `ask --prompt-file <ファイル>` | Claude Code を非対話で呼ぶ。作業ディレクトリは毎回作る空のディレクトリで、解析対象と調査リポジトリは `--add-dir` で読ませる。読ませる場所に `.claude/` か `.mcp.json` があれば呼ばない。道具は読み取りだけ（`ATLAS_ALLOWED_TOOLS`）。購読プランでは `--bare` を使わず `ANTHROPIC_API_KEY` も渡さない |
+| `ask --prompt-file <ファイル> [--unit <単位>]` | Claude Code を非対話で呼ぶ。作業ディレクトリは毎回作る空のディレクトリで、解析対象と調査リポジトリは `--add-dir` で読ませる。読ませる場所に `.claude/` か `.mcp.json` があれば呼ばない。道具は読み取りだけ（`ATLAS_ALLOWED_TOOLS`）。購読プランでは `--bare` を使わず `ANTHROPIC_API_KEY` も渡さない。`--unit` をつけると、利用量（費用の見積もり・トークン）・文脈のハッシュ・入力指紋を `runs/<走行>/units.jsonl` に追記し、終わった単位は二重に作らない（#19・#50） |
+| `resume` | 利用枠や中断で止まった走行を続ける。取り込み済み・取りやめた走行は選ばない。利用枠の戻る時刻（API の再試行イベントの `usage_limit.resets_at`）か、分からなければ決まった間隔の後に、ゲートを走らせてから再開し、終わっていない単位を示す（#51） |
+| `units pending --plan <ファイル>` / `units report` | 計画した単位のうち終わっていないもの / 単位の数と利用量の集計（判断条件の測定 #20 の入力） |
+| `queue add\|resolve\|list` | 判断待ち（候補・おすすめ・根拠・決めること）と未検証のキュー。`queue/*.jsonl` に追記だけで持ち、人が読む一覧（`queue/README.md`）はそこから同じ形に作る（#50） |
 
-走行の状態（進行中・取り込み済み・取りやめ）は、版管理しない状態ファイル（git の共通ディレクトリの `atlas-state.json`）に持つ。
-判断待ちのキューと実行記録の詳細は #50、利用枠からの再開は #51 で足す。
+走行の状態（進行中・一時停止・取り込み済み・取りやめ）は、版管理しない状態ファイル（git の共通ディレクトリの `atlas-state.json`）に持つ。
+
+利用枠の扱い（#19・#51）: `ask` は Claude Code の再試行の見張り（`CLAUDE_CODE_RETRY_WATCHDOG`）を有効にし、
+待つ上限（`ATLAS_USAGE_LIMIT_WAIT_MS`・`ATLAS_CAPACITY_WAIT_MS`）より先まで戻らないときは一時停止する。
+一時停止のときは単位の書きかけを捨て、止まった記録だけをコミットして終了コード 75 で抜ける。認証や請求の拒否のように
+待っても直らないものは終了コード 3 で抜け、再開を待たない。区画のブランチでは、単位の記録もキューも `shards/<区画>/` に書き、
+統合のときに走行の記録とキューへ足す。
 
 ## ゲート（2 層）
 

@@ -259,34 +259,69 @@ class ShardTest(RunnerCase):
         self.assertIn("ぶつかりました: F-1", err)
 
 
-class AskTest(RunnerCase):
+FAKE_CLAUDE = """
+import json, os, sys
+mode = os.environ.get("FAKE_MODE", "ok")
+info = {"argv": sys.argv[1:], "cwd": os.getcwd(), "key": "ANTHROPIC_API_KEY" in os.environ,
+        "stdin": sys.stdin.read(), "watchdog": os.environ.get("CLAUDE_CODE_RETRY_WATCHDOG")}
+def emit(obj):
+    print(json.dumps(obj))
+emit({"type": "system", "subtype": "init", "session_id": "s1"})
+usage = {"input_tokens": 100, "output_tokens": 20}
+if mode == "ok":
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(info),
+          "total_cost_usd": 0.01, "usage": usage, "num_turns": 2, "duration_ms": 5, "session_id": "s1"})
+    sys.exit(0)
+if mode == "usage_limit":
+    emit({"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10, "retry_delay_ms": 1000,
+          "error_status": 429, "error": "rate_limit", "usage_limit": {"resets_at": 1800000000}})
+    emit({"type": "result", "subtype": "success", "is_error": True, "result": "limit", "session_id": "s1"})
+elif mode == "session_limit_text":
+    emit({"type": "result", "subtype": "success", "is_error": True,
+          "result": "You've hit your session limit · resets 3:45pm", "session_id": "s1"})
+elif mode == "auth":
+    emit({"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10, "retry_delay_ms": 1000,
+          "error_status": 401, "error": "authentication_failed"})
+    emit({"type": "result", "subtype": "success", "is_error": True, "result": "auth", "session_id": "s1"})
+sys.exit(1)
+"""
+
+
+class AskCase(RunnerCase):
     def setUp(self) -> None:
         super().setUp()
         self.init()
         self.prompt = self.tmp / "prompt.txt"
         self.prompt.write_text("要約して", encoding="utf-8")
-        # claude の代わり: 受け取った引数・作業ディレクトリ・API キーの有無を JSON で返す
         fake = self.tmp / "fake_claude.py"
-        fake.write_text(
-            "import json, os, sys\n"
-            "print(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd(), "
-            "'key': 'ANTHROPIC_API_KEY' in os.environ, 'stdin': sys.stdin.read()}))\n",
-            encoding="utf-8",
-        )
+        fake.write_text(FAKE_CLAUDE, encoding="utf-8")
         os.environ["ATLAS_CLAUDE_CMD"] = f'"{sys.executable}" "{fake}"'
         os.environ["ANTHROPIC_API_KEY"] = "sk-test"
+        os.environ.pop("CLAUDE_CODE_RETRY_WATCHDOG", None)
+        os.environ["FAKE_MODE"] = "ok"
 
-    def ask(self) -> tuple[int, dict, str]:
-        rc, out, err = self.r("ask", "--prompt-file", str(self.prompt))
-        return rc, (json.loads(out) if rc == 0 else {}), err
+    def ask(self, *extra: str) -> tuple[int, dict, str]:
+        rc, out, err = self.r("ask", "--prompt-file", str(self.prompt), *extra)
+        return rc, (json.loads(json.loads(out)["result"]) if rc == 0 else {}), err
 
+    def units(self) -> list[dict]:
+        path = self.repo / "runs" / f"setup-20261219-{self.sha7}" / "units.jsonl"
+        return [json.loads(x) for x in path.read_text("utf-8").splitlines()] if path.is_file() else []
+
+    def state(self) -> dict:
+        return json.loads((self.repo / ".git" / atlas_run.STATE_FILE).read_text("utf-8"))
+
+
+class AskTest(AskCase):
     def test_subscription_call(self):
         rc, got, err = self.ask()
         self.assertEqual(rc, 0, err)
         self.assertNotIn("--bare", got["argv"])
         self.assertFalse(got["key"])
+        self.assertEqual(got["watchdog"], "1")
         self.assertEqual(got["stdin"], "要約して")
         self.assertIn("--permission-mode", got["argv"])
+        self.assertIn("stream-json", got["argv"])
         self.assertEqual(got["argv"][-2:], ["--allowedTools", "Read,Grep,Glob"])
         # 作業ディレクトリは解析対象でも調査リポジトリでもない
         cwd = Path(got["cwd"]).resolve()
@@ -320,6 +355,168 @@ class AskTest(RunnerCase):
         rc, _, err = self.ask()
         self.assertEqual(rc, 2)
         self.assertIn("本線では作業しません", err)
+
+
+class UsageTest(AskCase):
+    def test_unit_usage_is_recorded_and_not_redone(self):
+        rc, _, err = self.ask("--unit", "mod/net", "--context-sha256", "abc", "--input-fingerprint", "fp1")
+        self.assertEqual(rc, 0, err)
+        [rec] = self.units()
+        self.assertEqual((rec["unit"], rec["status"], rec["cost_usd"]), ("mod/net", "done", 0.01))
+        self.assertEqual(rec["usage"]["input_tokens"], 100)
+        self.assertEqual((rec["context_sha256"], rec["input_fingerprint"]), ("abc", "fp1"))
+        rc, _, err = self.ask("--unit", "mod/net")
+        self.assertEqual(rc, 2)
+        self.assertIn("もう終わっています", err)
+        self.assertEqual(self.ask("--unit", "mod/net", "--redo")[0], 0)
+        rc, out, _ = run("units", "report", "--repo", str(self.repo))
+        report = json.loads(out)
+        self.assertEqual(report["calls"], 2)
+        self.assertEqual(report["tokens"]["input_tokens"], 200)
+
+    def test_pending_units_from_plan(self):
+        self.assertEqual(self.ask("--unit", "a")[0], 0)
+        plan = self.tmp / "units.txt"
+        plan.write_text("# 単位\na\nb\nc\nb\n", encoding="utf-8")
+        rc, out, _ = run("units", "pending", "--repo", str(self.repo), "--plan", str(plan))
+        self.assertEqual((rc, out.split()), (0, ["b", "c"]))
+
+
+class ResumeTest(AskCase):
+    def test_usage_limit_pauses_discards_partial_and_resumes(self):
+        os.environ["FAKE_MODE"] = "usage_limit"
+        (self.repo / "facts" / "partial.jsonl").write_text('{"id":"half"}\n', encoding="utf-8")
+        rc, _, err = self.ask("--unit", "u1")
+        self.assertEqual(rc, atlas_run.EXIT_PAUSED, err)
+        self.assertFalse((self.repo / "facts" / "partial.jsonl").exists())  # 書きかけは捨てる
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
+        self.assertEqual(self.units()[-1]["status"], "paused")
+        run_state = self.state()["runs"][self.branch()]
+        self.assertEqual((run_state["status"], run_state["resets_at"]), ("paused", 1800000000))
+        # 戻る時刻の前は再開しない
+        os.environ["ATLAS_NOW"] = "2027-01-15T00:00:00+00:00"
+        rc, _, err = self.r("resume")
+        self.assertEqual(rc, atlas_run.EXIT_PAUSED)
+        self.assertIn("以降に続けます", err)
+        os.environ["ATLAS_NOW"] = "2027-01-15T08:00:01+00:00"
+        rc, out, err = self.r("resume")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("pending u1", out)
+        self.assertEqual(self.state()["runs"][self.branch()]["status"], "active")
+        os.environ["FAKE_MODE"] = "ok"
+        self.assertEqual(self.ask("--unit", "u1")[0], 0)
+        self.assertEqual([u["status"] for u in self.units()], ["paused", "done"])
+
+    def test_limit_without_reset_time_uses_fixed_interval(self):
+        os.environ["FAKE_MODE"] = "session_limit_text"
+        self.assertEqual(self.ask("--unit", "u1")[0], atlas_run.EXIT_PAUSED)
+        paused_at = self.state()["runs"][self.branch()]["paused_at"]
+        later = atlas_run._dt.datetime.fromisoformat(paused_at) + atlas_run._dt.timedelta(seconds=1799)
+        os.environ["ATLAS_NOW"] = later.isoformat()
+        self.assertEqual(self.r("resume")[0], atlas_run.EXIT_PAUSED)
+        self.assertEqual(self.r("resume", "--now")[0], 0)
+
+    def test_authentication_failure_is_not_resumable(self):
+        os.environ["FAKE_MODE"] = "auth"
+        rc, _, err = self.ask("--unit", "u1")
+        self.assertEqual(rc, atlas_run.EXIT_REFUSED)
+        self.assertIn("authentication_failed", err)
+        self.assertEqual(self.state()["runs"][self.branch()]["status"], "active")
+        self.assertEqual(self.units()[-1]["status"], "failed")
+
+    def test_resume_skips_merged_and_abandoned_runs(self):
+        self.commit(atlas_run.LOCK_FILE, "{}")
+        self.assertEqual(self.r("finish")[0], 0)
+        rc, _, err = self.r("resume")
+        self.assertEqual(rc, 2)
+        self.assertIn("続きから走らせる走行がありません", err)
+
+    def test_resume_returns_to_paused_branch_from_mainline(self):
+        os.environ["FAKE_MODE"] = "usage_limit"
+        branch = self.branch()
+        self.assertEqual(self.ask("--unit", "u1")[0], atlas_run.EXIT_PAUSED)
+        sh(self.repo, "git", "switch", "-q", "atlas/legacy")
+        self.assertEqual(self.r("resume", "--now")[0], 0)
+        self.assertEqual(self.branch(), branch)
+
+
+class QueueTest(AskCase):
+    def add(self, *argv: str) -> str:
+        rc, out, err = run("queue", "add", "--repo", str(self.repo), *argv)
+        self.assertEqual(rc, 0, err)
+        return out.strip()
+
+    def test_add_resolve_and_list_are_deterministic(self):
+        qid = self.add(
+            "decision",
+            "--subject",
+            "ネットワーク層を分母に入れるか",
+            "--candidate",
+            "入れる",
+            "--candidate",
+            "外す",
+            "--recommend",
+            "入れる",
+            "--evidence",
+            "src/net.c:10",
+            "--unit",
+            "mod/net",
+        )
+        self.assertTrue(qid.startswith("DQ-"))
+        self.assertEqual(
+            self.add(
+                "decision", "--subject", "ネットワーク層を分母に入れるか", "--candidate", "入れる", "--unit", "mod/net"
+            ),
+            f"exists {qid}",
+        )
+        vid = self.add("verification", "--subject", "F-1 の根拠が実在するか")
+        self.assertTrue(vid.startswith("VQ-"))
+        rc, _, err = run("queue", "resolve", "--repo", str(self.repo), qid, "--choice", "入れる", "--by", "reviewer")
+        self.assertEqual(rc, 0, err)
+        rc, _, err = run("queue", "resolve", "--repo", str(self.repo), qid, "--choice", "外す", "--by", "reviewer")
+        self.assertEqual(rc, 2)
+        self.assertEqual(run("queue", "list", "--repo", str(self.repo))[0], 0)
+        first = (self.repo / "queue" / "README.md").read_text("utf-8")
+        self.assertIn("判断待ち（Decision Queue）: 未決 0 件 / 決着 1 件", first)
+        self.assertIn("未検証（Verification Queue）: 未決 1 件 / 決着 0 件", first)
+        self.assertEqual(run("queue", "list", "--repo", str(self.repo))[0], 0)
+        self.assertEqual((self.repo / "queue" / "README.md").read_text("utf-8"), first)
+
+    def test_order_of_lines_does_not_change_the_list(self):
+        qid = self.add("decision", "--subject", "s", "--candidate", "a")
+        run("queue", "resolve", "--repo", str(self.repo), qid, "--choice", "a", "--by", "r")
+        path = self.repo / atlas_run.QUEUE_FILES["decision"]
+        events = atlas_run.queue_events(self.repo, "decision")
+        before = atlas_run.queue_items(events)
+        path.write_text("".join(atlas_run.dumps_line(e) + "\n" for e in reversed(events)), encoding="utf-8")
+        self.assertEqual(atlas_run.queue_items(atlas_run.queue_events(self.repo, "decision")), before)
+
+    def test_decision_needs_candidates(self):
+        rc, _, err = run("queue", "add", "--repo", str(self.repo), "decision", "--subject", "s")
+        self.assertEqual(rc, 2)
+        self.assertIn("候補", err)
+
+
+class ShardWorkTest(AskCase):
+    def test_shard_records_stay_in_its_folder_and_are_assembled(self):
+        self.finish_setup_and_plan()
+        self.assertEqual(self.r("start", "explore")[0], 0)
+        branch = self.branch()
+        self.assertEqual(run("shard", "add", "--repo", str(self.repo), "net")[0], 0)
+        wt = self.repo / atlas_run.SHARD_DIR / "net"
+        rc, _, err = run("ask", "--repo", str(wt), "--prompt-file", str(self.prompt), "--unit", "mod/net")
+        self.assertEqual(rc, 0, err)
+        rc, qid, err = run("queue", "add", "--repo", str(wt), "decision", "--subject", "s", "--candidate", "a")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue((wt / "shards" / "net" / "units.jsonl").is_file())
+        self.assertTrue((wt / "shards" / "net" / "queue" / "decisions.jsonl").is_file())
+        sh(wt, "git", "add", "-A")
+        sh(wt, "git", "commit", "-q", "-m", "net unit")
+        rc, _, err = run("shard", "merge", "--repo", str(self.repo))
+        self.assertEqual(rc, 0, err)
+        units = (self.repo / "runs" / branch.rsplit("/", 1)[-1] / "units.jsonl").read_text("utf-8")
+        self.assertIn('"unit":"mod/net"', units)
+        self.assertIn(qid.strip(), (self.repo / "queue" / "decisions.jsonl").read_text("utf-8"))
 
 
 if __name__ == "__main__":
