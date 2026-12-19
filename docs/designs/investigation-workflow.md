@@ -257,6 +257,9 @@ ADR は `00-setup/decisions.md` に置く（`init` が書き方の説明つき�
 `gate-snippets.sh` は仕様生成ワークフローと同じ呼び方（`bash gate-snippets.sh <ep|bnd|mod|list-ep|list-bnd> <解析対象>`）で呼び、
 Playbook の中身も呼び方も変えない。走行の始めに、Playbook の名前・中身のハッシュ・`ep`・`bnd`・`mod` の数を `run.json` に、
 `finish` で同じ数を `denominator.json` に残す。観点サンプリングの入口の候補は `list-ep` を使う。
+`list-ep` がタブ区切り（種類・名前・`path:行` など）の Playbook でも、行ごとに解析対象に実在するファイルを指す最初の列を取る。
+Playbook が仕様生成ワークフローの `00-ingestion/gate-config.env` から読む値（`SCAN_EXCLUDE` など）は、調査の置き場には
+その置き場が無いので、`atlas.config.env` に `PLAYBOOK_<名前>` で書いて環境変数で渡す（#21）。
 
 ## 計画（`plan`。#41・#21・#22・#20）
 

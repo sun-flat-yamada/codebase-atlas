@@ -144,6 +144,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Playbooks in the investigation workflow (#21): `list-ep` output that is tab-separated (kind, name,
+  `path:line`, as in 9 of the 11 Playbooks) now yields the entry files for sampling; each line takes its first
+  field that points to an existing file. Values that Playbooks read from the spec workflow's
+  `00-ingestion/gate-config.env` (such as `SCAN_EXCLUDE`) are passed from `atlas.config.env` as
+  `PLAYBOOK_<NAME>` environment variables, since the investigation folder has no such file.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.

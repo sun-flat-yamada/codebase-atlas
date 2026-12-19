@@ -211,6 +211,29 @@ class PlaybookTest(RunnerCase):
         )
         self.assertEqual(den["playbook_counts"], playbook["counts"])
 
+    def test_tab_separated_lists_and_settings_reach_the_playbook(self):
+        # 一覧が「種類<TAB>名前<TAB>path:行」の Playbook でも入口のパスが取れ、除外の設定が渡る（#21）
+        pb = self.tmp / "pb"
+        pb.mkdir()
+        (pb / "gate-snippets.sh").write_text(
+            "#!/bin/bash\n"
+            'case "$1" in\n'
+            '  list-ep) printf "screen\\tLogin\\t%s:12\\n" "$(cd "$2" && find . -name "*.java" | sort | head -1)";'
+            ' printf "note\\tno path here\\n" ;;\n'
+            '  ep) echo "${SCAN_EXCLUDE:-none}" ;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(run("init", str(self.source), "legacy")[0], 0)
+        config = self.repo / "atlas.config.env"
+        text = config.read_text("utf-8").replace("ATLAS_PLAYBOOK=", f"ATLAS_PLAYBOOK={pb}")
+        config.write_text(text + "PLAYBOOK_SCAN_EXCLUDE='/generated/'\n", encoding="utf-8")
+        cfg = atlas_run.load_config(self.repo)
+        listed = atlas_run.playbook_list(cfg, "list-ep")
+        self.assertEqual(len(listed), 1)
+        self.assertTrue(listed[0].endswith(".java") and not listed[0].startswith("./") and ":" not in listed[0])
+        self.assertEqual(atlas_run.playbook_count(cfg, "ep"), "/generated/")
+
     def test_unknown_playbook_is_refused(self):
         rc, _, err = run("init", str(self.source), "legacy", "--playbook", "no-such-playbook")
         self.assertEqual(rc, 2)
