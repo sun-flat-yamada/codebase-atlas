@@ -144,6 +144,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Domain diagram syntax (#22): the `classDiagram` for the domain model no longer uses flowchart character references
+  (`#quot;` and similar), which class diagrams do not expand; quotes, brackets, colons and similar characters in
+  names and relation labels are replaced with full-width ones. A relation without a label no longer leaves a
+  dangling ` : `, and the "not decided yet" placeholder is a labelled class like the others.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.

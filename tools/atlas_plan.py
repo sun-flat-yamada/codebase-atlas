@@ -288,16 +288,34 @@ def context_diagram(boundaries: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def class_label(text: str) -> str:
+    """classDiagram のラベル（#22）。flowchart の文字参照（#quot; など）は展開されないので、全角に置き換える。"""
+    table = {
+        '"': "”",
+        "<": "＜",
+        ">": "＞",
+        "[": "［",
+        "]": "］",
+        "|": "｜",
+        ":": "：",
+        "{": "｛",
+        "}": "｝",
+        "\n": " ",
+    }
+    return "".join(table.get(c, c) for c in text).strip()
+
+
 def domain_diagram(domain: dict) -> str:
     lines = ["classDiagram", "  direction LR"]
     concepts = sorted(domain.get("concepts", []), key=lambda c: c["name"])
     if not concepts:
-        lines.append("  class 未確定")
+        lines.append(f'  class {mermaid_id("未確定")}["未確定"]')
     for c in concepts:
-        lines.append(f'  class {mermaid_id(c["name"])}["{mermaid_label(c["name"])}"]')
+        lines.append(f'  class {mermaid_id(c["name"])}["{class_label(c["name"])}"]')
     for r in sorted(domain.get("relations", []), key=lambda r: (r["from"], r["to"], r.get("label", ""))):
-        label = mermaid_label(r.get("label", ""))
-        lines.append(f"  {mermaid_id(r['from'])} --> {mermaid_id(r['to'])} : {label}")
+        label = class_label(r.get("label", ""))
+        edge = f"  {mermaid_id(r['from'])} --> {mermaid_id(r['to'])}"
+        lines.append(f"{edge} : {label}" if label else edge)  # 空のラベルで「 : 」だけを残すと構文が壊れる
     return "\n".join(lines)
 
 
