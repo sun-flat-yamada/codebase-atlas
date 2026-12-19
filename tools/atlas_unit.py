@@ -444,7 +444,8 @@ def build_facts(output: dict, spec: dict, source_root: Path, source_commit: str,
             "refs": refs,
             "presence": spec.get("presence", ""),
             "source_commit": source_commit,
-            "view": spec.get("view_root", ""),  # 空なら解析対象そのもの。ゲートが根拠を読み直す場所
+            # 空なら解析対象そのもの。構成の名前ならこの機械の構成ビュー（#15）。ゲートが根拠を読み直す場所
+            "view": spec.get("view") or spec.get("view_root", ""),
         }
         impact = claim_impact(claim)
         if impact:  # 高影響の宣言は検証範囲を持ち、独立検証（検証役の合格）までは候補として扱う（#47）

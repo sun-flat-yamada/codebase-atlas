@@ -1525,6 +1525,29 @@ def find_output(repo: Path, branch: str, unit: str) -> dict | None:
     return None
 
 
+def views_root(repo: Path) -> Path:
+    """構成ビューの置き場（機械ごと。作り直せる派生物なので、git の管理の外に置く）。"""
+    return state_path(repo).parent / "atlas-work" / "views"
+
+
+def unit_view_root(repo: Path, spec: dict, source: Path) -> Path:
+    """単位が読む構成ビュー。view は構成の名前で、置き場はこの機械の views_root（#15。台帳に機械のパスを残さない）。
+
+    view_root（絶対パス）は前の書き方で、読むことはできるが、記録には残る（新しい定義では view を使う）。
+    """
+    name = str(spec.get("view", "") or "")
+    if name:
+        if not NAME_RE.match(name):
+            raise InputError(f"view は構成の名前（英小文字・数字・ハイフン）にしてください: {name}")
+        path = views_root(repo) / name
+        if not path.is_dir():
+            raise InputError(f"構成ビュー {name} がこの機械にありません: {path}（構成ビューを作ってから進める）")
+        return path
+    if spec.get("view_root"):
+        return Path(native_path(spec["view_root"])).resolve()
+    return source
+
+
 def prepare_unit(repo: Path, branch: str, spec: dict, view_root: Path, model: str, cfg: dict[str, str]) -> dict:
     """単位の文脈（前置きと本文）と入力指紋を決定的に作り、.atlas-work/ に置く（#17・#14）。秘密は伏せる（#27）。"""
     prefix = atlas_unit.build_prefix(repo, spec)
@@ -1633,7 +1656,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
         raise InputError(f"単位 {unit} は保留です（キューで決めてから --redo で作り直す）")
     require_snapshot(repo, branch)
     source = source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
-    view_root = Path(native_path(spec["view_root"])).resolve() if spec and spec.get("view_root") else source
+    view_root = unit_view_root(repo, spec, source) if spec else source
     add_dirs = list(dict.fromkeys([source, view_root, repo, *(Path(d).resolve() for d in args.add_dir)]))
     for d in add_dirs:
         reason = unsafe_reason(d)
@@ -1876,7 +1899,7 @@ def cmd_check_unit(args: argparse.Namespace) -> int:
     except (atlas_unit.UnitError, json.JSONDecodeError) as e:
         raise InputError(str(e)) from e
     source = source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
-    view_root = Path(native_path(spec["view_root"])).resolve() if spec.get("view_root") else source
+    view_root = unit_view_root(repo, spec, source)
     output = (
         json.loads(Path(args.output).read_text(encoding="utf-8"))
         if args.output
@@ -1933,7 +1956,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if item is None:
         raise InputError(f"単位 {unit} の項目がありません: {item_id}")
     source = source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
-    view_root = Path(native_path(spec["view_root"])).resolve() if spec.get("view_root") else source
+    view_root = unit_view_root(repo, spec, source)
     add_dirs = list(dict.fromkeys([source, view_root]))  # 調査の置き場（生成役の文脈と記録）は読ませない
     for d in add_dirs:
         reason = unsafe_reason(d)
@@ -2341,10 +2364,18 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
         else []
     )
     presence_by_fact = {f["id"]: f.get("presence", "") for f in facts}
+    missing_views: set[str] = set()
     for f in facts:
         for ref in f.get("refs", []):
-            if f.get("view"):
-                path = Path(f["view"]) / ref["path"]
+            view = str(f.get("view", "") or "")
+            if view and NAME_RE.match(view):  # 構成の名前: この機械の構成ビューで読む（#15）
+                if not (views_root(repo) / view).is_dir():
+                    missing_views.add(view)
+                    continue
+                path = views_root(repo) / view / ref["path"]
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else None
+            elif view:  # 前の書き方（機械のパス）
+                path = Path(view) / ref["path"]
                 lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else None
             else:
                 lines = source_lines_at(source, snapshot, ref["path"], cache) if snapshot else None
@@ -2356,6 +2387,10 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
                 and atlas_unit.sha256_text("\n".join(lines[ref["start"] - 1 : ref["end"]])) != ref["sha256"]
             ):
                 problems.append(f"根拠の中身が変わりました（作り直す）: {where}")
+    for view in sorted(missing_views):  # 根拠の捏造とは分けて知らせる（機械を変えたら作り直せばよい）
+        problems.append(
+            f"構成ビュー {view} がこの機械にありません（構成ビューを作ってから根拠を確かめる）: {views_root(repo)}"
+        )
     # 高影響の宣言（#47・IV-1）: 検証範囲の記録欄が空なら止める。完了までに独立検証（検証役の合格）が要る。
     for f in facts:
         if not f.get("impact"):

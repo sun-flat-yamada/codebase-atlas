@@ -144,6 +144,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Configuration views by name (#15): a unit definition names its configuration view with `view` (a
+  configuration name), resolved to `<git common dir>/atlas-work/views/<name>/` on the machine that runs it. The
+  fact ledger records only the name, so no machine path is committed, and the gate reports a missing view on
+  another machine separately from fabricated evidence. The older absolute `view_root` still works.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.

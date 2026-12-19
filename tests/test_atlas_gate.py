@@ -194,6 +194,33 @@ class VerifierTest(GateCase):
 
 
 class GateTest(GateCase):
+    def test_configuration_view_is_named_not_a_machine_path(self):
+        spec = self.plan_with_unit()
+        data = json.loads(spec.read_text("utf-8"))
+        rc, _, err = self.ask(self.spec(view="cfg-a"))
+        self.assertEqual(rc, 2)
+        self.assertIn("構成ビュー cfg-a がこの機械にありません", err)
+        view = atlas_run.views_root(self.repo) / "cfg-a"
+        (view / "src").mkdir(parents=True)
+        (view / "src" / "net.c").write_text((self.source / "src" / "net.c").read_text("utf-8"), encoding="utf-8")
+        data["view"] = "cfg-a"
+        spec.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        self.commit_all("view")
+        rc, _, err = self.ask(spec)
+        self.assertEqual(rc, 0, err)
+        self.commit_all("unit")
+        facts = (self.repo / "facts" / "ledger.jsonl").read_text("utf-8")
+        self.assertIn('"view":"cfg-a"', facts)
+        self.assertNotIn(str(view), facts)  # 台帳に機械のパスを残さない
+        self.assertEqual(self.r("gate", "milestone")[0], 0)
+        # 別の機械（構成ビューを作っていない）では、根拠の捏造ではなく、ビューが無いと知らせる
+        view.rename(view.with_name("moved"))
+        rc, out, _ = self.r("gate", "milestone")
+        self.assertEqual(rc, 1)
+        self.assertIn("構成ビュー cfg-a がこの機械にありません", out)
+        self.assertNotIn("根拠が実在しません", out)
+        self.assertEqual(self.ask(self.spec(view="../x"))[0], 2)
+
     def test_milestone_and_finish_layers(self):
         spec = self.plan_with_unit()
         rc, out, _ = self.r("gate", "finish")
