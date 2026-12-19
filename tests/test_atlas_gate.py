@@ -47,9 +47,9 @@ class GateCase(UnitPipelineCase):
         """setup を終え、計画（単位の定義つき）を承認して、explore を始める。"""
         self.assertEqual(self.r("finish")[0], 0)
         self.assertEqual(self.r("start", "plan")[0], 0)
-        self.commit(atlas_run.PLAN_FILE, "# 計画\n")
         spec = self.spec()
         self.commit("01-plan/units/mod__net.json", spec.read_text("utf-8"))
+        self.write_plan()
         self.assertEqual(self.r("approve-plan", "--by", "reviewer")[0], 0)
         self.assertEqual(self.r("finish")[0], 0)
         self.assertEqual(self.r("start", "explore")[0], 0)
