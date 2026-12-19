@@ -2,6 +2,7 @@
 
 **状態**: 提案（未実装）
 **関連する規約**: GP-2（コードグラフ）・GP-14（図）・GP-16（敵対的検証）・GP-17（work-plan）・GP-18（ロードマップ）・GP-101（進捗の正本）・GP-106（Tier と HOLD）・SB-11（分母消化）
+**ワークフロー**: 既存の仕様生成パイプライン（`init.sh`・Phase 0〜4・`gates.sh`）とは独立したコードベース調査ワークフローとして動かす（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。ここに出てくる GP・SB は考え方を借りる元で、既存のゲートや規約をこのために書き換えない。
 **全体の設計**: [knowledge-atlas-method.md](knowledge-atlas-method.md)
 **関連**: [scale-and-autonomous-run.md](scale-and-autonomous-run.md)（規模と止まらない走行）・[review-status-and-audit.md](review-status-and-audit.md)（確認状態）・[configuration-views.md](configuration-views.md)（構成の確定）
 
@@ -101,7 +102,7 @@ STORM のように、読む前に観点を決め、観点ごとに答えるべ�
 
 ## 初回計画
 
-初回計画は、既存の分析作業計画書（`work-plan.md`、`GP-17`）とロードマップ（`roadmap.md`、`GP-18`）を広げたものとする。新しい正本は作らない（`GP-101`）。足すのは次の 4 つ。
+初回計画は、調査リポジトリの `01-plan/` に、既存の分析作業計画書（`work-plan.md`、`GP-17`）とロードマップ（`roadmap.md`、`GP-18`）の形を借りて作る。既存のテンプレートは書き換えない。計画の正本は 1 つにする（`GP-101` の考え方）。形に足すのは次の 4 つ。
 
 1. **仮の全体像**: 構成図（C4 のコンテキストとコンテナ）・ドメインモデルの概観・区画の依存の地図。すべて「仮説」と明記し、根拠のファイルを添える。
 2. **マイルストーン**: 何ができたら次へ進むかを数値で決める（下の表）。
@@ -218,9 +219,9 @@ classDiagram
 ### 置き場
 
 ```text
-01-code-graph/
-  work-plan.md          # 既存（GP-17）。マイルストーン・判断条件・予算配分の節を足す
-  roadmap.md            # 既存（GP-18）。区画の順番
+01-plan/
+  work-plan.md          # GP-17 の形を借りる。マイルストーン・判断条件・予算配分の節を持つ
+  roadmap.md            # GP-18 の形を借りる。区画の順番
   plan/
     overview.md         # 計画レビューの資料（図 6 種・サンプルの一覧・決めてほしいこと）
     samples.tsv         # 読んだサンプル（層・選び方・ファイル・結果）
@@ -260,7 +261,7 @@ sequenceDiagram
 | 段階 | やること |
 |------|---------|
 | A | 観点の表と層別サンプリングを手順書に足す。サンプルの結果から仮の全体像（図 1〜4）を作る |
-| B | `work-plan.md` にマイルストーン・判断条件・予算配分の節を足し、計画レビューの資料（`plan/overview.md`）を作る |
+| B | `01-plan/work-plan.md` にマイルストーン・判断条件・予算配分の節を持たせ、計画レビューの資料（`plan/overview.md`）を作る |
 | C | 判断条件の測定（`checkpoints.jsonl`）と、小さな直しの自動化 |
 | D | 俯瞰と個別の突き合わせ（一致・食い違い・欠落）をゲートにする |
 | E | 区画ごとの並列実行と、関係する区画だけを動かす配分 |

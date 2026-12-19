@@ -25,8 +25,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   audits find stale knowledge and regenerate it) and `docs/designs/planned-exploration.md` (sample the code by
   viewpoint and partition, draft a research plan with overview diagrams for a person to review, then run with
   milestones and checkpoints that re-plan, keeping the overall structure and the individual units in step).
-  Each analysis run starts on its own branch in the spec repository; generation uses cloud Claude plans
-  (Enterprise, Team or Pro) and needs no local LLM.
+  Codebase investigation is a separate workflow (`docs/designs/investigation-workflow.md`) with its own entry
+  point, repository, rules and two-layer gates, so the existing spec-generation pipeline, `gates.sh` and the
+  GP/SB rules stay unchanged. Each analysis run starts on its own branch in that investigation repository;
+  generation uses cloud Claude plans (Enterprise, Team or Pro) and needs no local LLM, and confidential code
+  only goes to Team, Enterprise or the commercial API.
 - Playbook `angular-typescript` for Angular SPAs (Angular CLI 6+ and Nx, NgModule and standalone): screens from
   the route definitions (`component`, `loadComponent`, `loadChildren`) cross-checked against components no
   template embeds, REST calls (`HttpClient`, URL-taking wrappers, `httpResource`) by two paths, workspace

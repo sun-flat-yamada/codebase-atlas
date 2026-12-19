@@ -1,8 +1,9 @@
 # Proposal: 既存コードから AI 用と人間用の 2 系統のナレッジを自律で作り、進化させ続ける
 
 **状態**: 提案（解析用コンテナは実装済み。ほかは段階的に実装する）
-**関連する規約**: GP-1〜GP-5（段階パイプライン・コードグラフ・分析・トレーサビリティ・UNKNOWN）・GP-6（監査）・GP-9（機械可読）・GP-14（図）・GP-16（敵対的検証）・GP-105（Playbook）・GP-106（Tier と HOLD）・GP-108（graphify）・SB-1（裏取り）・SB-5（非破壊）
-**詳細**: [configuration-views.md](configuration-views.md)（条件コンパイル）・[review-status-and-audit.md](review-status-and-audit.md)（自動の取り込み・確認状態・定期監査）・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)（100 万〜800 万行と自律走行）・[planned-exploration.md](planned-exploration.md)（計画してから調べ、途中で軌道修正する）・[../analysis-devcontainer.md](../analysis-devcontainer.md)（解析用コンテナ）
+**考え方を借りる既存の規約**: GP-1〜GP-5（段階パイプライン・コードグラフ・分析・トレーサビリティ・UNKNOWN）・GP-6（監査）・GP-9（機械可読）・GP-14（図）・GP-16（敵対的検証）・GP-105（Playbook）・GP-106（Tier と HOLD）・GP-108（graphify）・SB-1（裏取り）・SB-5（非破壊）
+**ワークフロー**: 既存の仕様生成パイプライン（`init.sh`・Phase 0〜4・`gates.sh`）とは独立したコードベース調査ワークフローとして動かす（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。ここに出てくる GP・SB は考え方を借りる元で、既存のゲートや規約をこのために書き換えない。
+**詳細**: [investigation-workflow.md](investigation-workflow.md)（独立したワークフロー・置き場・ゲート）・[configuration-views.md](configuration-views.md)（条件コンパイル）・[review-status-and-audit.md](review-status-and-audit.md)（自動の取り込み・確認状態・定期監査）・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)（100 万〜800 万行と自律走行）・[planned-exploration.md](planned-exploration.md)（計画してから調べ、途中で軌道修正する）・[../analysis-devcontainer.md](../analysis-devcontainer.md)（解析用コンテナ）
 **調査記録**: [../research/2026-12-knowledge-from-code.md](../research/2026-12-knowledge-from-code.md)（この提案の根拠になった調査。出典の全体もここにある）
 
 ---
@@ -25,6 +26,7 @@ codebase-atlas は、既存のソースコードから根拠付きの仕様（`s
 | 12 | 場当たりに順に読まず、**観点にもとづくサンプリングで調査計画を先に立て**、途中の判断条件とマイルストーンで軌道修正する。俯瞰（依存・構造）と個別要素の両方を押さえる | 観点 × 区画の層別サンプリング、俯瞰と個別の 2 本の流れ、判断条件（[planned-exploration.md](planned-exploration.md)） |
 | 13 | 調査計画は**人にレビューを求める**。全体を俯瞰できる図（ドメインモデルなど）を多めにする | 計画レビューの資料（図 6 種）。初期化は 2 段（構成の確定、計画のレビュー）で、承認後は止まらない（同上） |
 | 14 | 解析を始めるときは、**その解析用のブランチを作って**始める | 解析用ブランチ（[scale-and-autonomous-run.md](scale-and-autonomous-run.md#解析用ブランチ)） |
+| 15 | コードベース調査は**独立したワークフロー**にする | 自分の入口・リポジトリ・規約・ゲートを持ち、既存の仕様生成パイプラインは変えない（[investigation-workflow.md](investigation-workflow.md)。2026-12-19 決定） |
 | 8 | 文書には要所に**図解**を入れる | Mermaid（`GP-14`） |
 | 9 | 解析用の **DevContainer**。環境によらず即時に解析できる | 解析用コンテナ（[../analysis-devcontainer.md](../analysis-devcontainer.md)） |
 
@@ -34,19 +36,19 @@ codebase-atlas は、既存のソースコードから根拠付きの仕様（`s
 flowchart TB
   T["解析対象<br/>読み取り専用（SB-5）"] --> P0
   subgraph local["手元で決定的に（コードは外に出ない）"]
-    P0["Phase 0 断面と構成を固定<br/>構成は調査 → 人の確認 → 記録<br/>scope.md・configurations.md"]
+    P0["初期化 1 段目 断面と構成を固定<br/>構成は調査 → 人の確認 → 記録<br/>00-setup/"]
     CV["構成ビュー<br/>pp-trace"]
     IX1["広い索引<br/>graphify（GP-108）"]
     IX2["精密な索引<br/>clangd・tsserver"]
     P0 --> CV --> IX1
     CV --> IX2
   end
-  IX1 --> P1["Phase 1 コードグラフ<br/>分母・作業リスト（GP-2・GP-17）<br/>観点サンプリング → 調査計画 → 人のレビュー"]
+  IX1 --> P1["コードグラフと初期化 2 段目<br/>分母・作業リスト<br/>観点サンプリング → 調査計画 → 人のレビュー"]
   IX2 --> P2
-  P1 --> P2["Phase 2 分析物<br/>根拠 path:line・構成の条件"]
-  P2 --> H["人間用<br/>specs/（29148 章立て・図・統合ビュー）"]
+  P1 --> P2["事実の台帳 facts/<br/>根拠 path:line・構成の条件"]
+  P2 --> H["人間用<br/>human-knowledge/（章立て・図・統合ビュー）"]
   P2 --> A["AI 用<br/>ai-knowledge/（入口・項目・手順・索引）"]
-  H --> P4["Phase 4 監査<br/>引用の実在・網羅・2 系統の一致"]
+  H --> P4["調査用のゲート（節目・完了）<br/>引用の実在・網羅・2 系統の一致"]
   A --> P4
   P4 --> B["束に自動で入れる<br/>確認状態は「未確認」"]
   B --> RV["人が単位ごとに確認<br/>変更開発の PR・キャンペーン"]
@@ -54,18 +56,19 @@ flowchart TB
   AU --> P2
 ```
 
-- LLM が関わるのは Phase 1〜4 の読解と記述だけで、送り先は許可リストの提供元に限る。LLM はクラウドの Claude を使い、手元では動かさない。
-- 解析は毎回その解析用のブランチで行い、検査に合格したら仕様リポジトリの本線（`spec/<spec-name>`）に自動で取り込む。
+- すべて調査リポジトリ（`<source>-atlas/`）の中で完結し、既存の仕様生成パイプラインには載せない（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。
+- LLM が関わるのは調査計画・事実の台帳・2 系統の読解と記述だけで、送り先は許可リストの提供元に限る。LLM はクラウドの Claude を使い、手元では動かさない。
+- 解析は毎回その解析用のブランチで行い、検査に合格したら調査リポジトリの本線（`atlas/<名前>`）に自動で取り込む。
 - 構成ビューと索引は決定的なので、同じ断面・同じ道具の版から同じ結果が出る。道具の版は解析用コンテナで固定する。
 
 ## 2 系統のナレッジ
 
 ### 原則: 同じ根拠から 2 つを投影する
 
-AI 用と人間用で**別々に事実を作らない**。事実の正本は Phase 2 の分析物（根拠 `path:line` 付き。`GP-3`・`GP-4`）で、
+AI 用と人間用で**別々に事実を作らない**。事実の正本は事実の台帳（`facts/`。根拠 `path:line` 付きで、既存の分析物の考え方を借りる。`GP-3`・`GP-4`）で、
 2 系統はどちらもそこから作る投影である。こうすると、片方だけに誤りや古い記述が残ることを監査で見つけられる。
 
-| | 人間用（既存の `specs/`） | AI 用（新しく足す `ai-knowledge/`） |
+| | 人間用（`human-knowledge/`） | AI 用（`ai-knowledge/`） |
 |---|---|---|
 | 読み手 | 開発者・設計者・保守担当・業務担当 | コーディングエージェント（Claude Code・GitHub Copilot など） |
 | 目的 | 全体を理解し、判断する | 作業の前に必要な所だけを素早く引く |
@@ -73,7 +76,7 @@ AI 用と人間用で**別々に事実を作らない**。事実の正本は Pha
 | 粒度 | 章・節 | 1 項目 1 事実（モジュール・API・不変条件・手順） |
 | 量の方針 | 読み物として十分に | 入口は短く保ち、残りは必要なときに引かせる |
 | 構成の違い | 本文に条件を併記 | 各項目に `presence` を持たせる |
-| 根拠 | `[[分析物ID]]`・`path:line` | 同じ ID と `path:line` を front-matter に持つ |
+| 根拠 | `[[事実ID]]`・`path:line` | 同じ ID と `path:line` を front-matter に持つ |
 
 AI 用の入口を短く保つのは、リポジトリの指示ファイル（AGENTS.md など）を大きくしても成功率は上がらず、
 推論の費用が増えたという評価（arXiv 2602.11988。LLM に書かせたファイルは成功率が上がらず費用が約 20〜23% 増、
@@ -82,7 +85,7 @@ AI 用の入口を短く保つのは、リポジトリの指示ファイル（AG
 ### AI 用バンドルの形（案）
 
 ```
-<仕様リポジトリ>/ai-knowledge/
+<調査リポジトリ>/ai-knowledge/
   AGENTS.md                 # 入口。目次・用語・作業の約束だけ（目安 150 行以内）
   index.json                # 全項目の一覧（id・種類・対象パス・presence・source-commit・verified・単位と確認状態）
   items/<領域>/<id>.md      # 1 項目 1 ファイル。front-matter に根拠と条件
@@ -95,7 +98,7 @@ AI 用の入口を短く保つのは、リポジトリの指示ファイル（AG
 ---
 id: AIK-mod-payment-03             # 永続 ID（GP-9 ルール3）
 type: module|api|invariant|flow|howto|glossary
-derived-from: [ARCH-12, API-31]    # 元の分析物（正本）
+derived-from: [ARCH-12, API-31]    # 元の事実（正本は facts/）
 source-commit: <hash>
 source-paths: [src/pay/charge.c:120-188]
 presence: "cfg-standard || cfg-enterprise"   # 構成の条件（configuration-views.md）
@@ -110,16 +113,18 @@ generated-by: <生成器と版>
 - 形式は特定の製品に結び付けない。OKF（Open Knowledge Format）の `type`・`generated.at`・`verified` に
   対応付けられる項目名を選んでおき、必要になったら変換する。
 - コーディングエージェントからは、ファイルとして読ませるだけで使える。MCP サーバーとして配るかは後で決める
-  （常駐サービスを必須にしない。「スコープ境界」節）。
+  （常駐サービスを必須にしない）。
 
 ### 2 系統の一致を監査する（ゲート案）
 
 | ゲート（案） | 検査すること |
 |--------------|-------------|
-| `G-AIK-DERIVED` | AI 用の各項目の `derived-from` が実在する分析物を指す。分析物に無い事実を AI 用だけに書いていない |
-| `G-AIK-COVER` | 仕様（`specs/`）にあるモジュール・API が、AI 用の `index.json` にも 1 項目以上ある |
+| `G-AIK-DERIVED` | AI 用の各項目の `derived-from` が台帳に実在する事実を指す。台帳に無い事実を AI 用だけに書いていない |
+| `G-AIK-COVER` | 人間用（`human-knowledge/`）にあるモジュール・API が、AI 用の `index.json` にも 1 項目以上ある |
 | `G-AIK-SIZE` | 入口（`ai-knowledge/AGENTS.md`）が上限の行数を超えない |
 | `G-AIK-PRESENCE` | 構成で変わる根拠を持つ項目に `presence` がある |
+
+これらは調査ワークフローのゲート（節目・完了の 2 層。[investigation-workflow.md](investigation-workflow.md#ゲート2-層)）に入れ、`gates.sh` には足さない。
 
 ## モデルの利用条件（コードの送り先）
 
@@ -159,15 +164,15 @@ sequenceDiagram
   participant D as 差分の判定（決定的）
   participant W as 作業（AI）
   participant V as 検証役（GP-16）
-  participant R as 仕様リポジトリ
+  participant R as 調査リポジトリ
   G->>D: 新しい断面のコミット
   D->>D: 変わったファイル → 構成ビューの差 → 影響するノード（コードグラフ・索引）
   D->>W: 作り直す単位の一覧（作業リスト）
-  W->>W: 影響する分析物 → specs/ と ai-knowledge/ を更新
+  W->>W: 影響する事実 → human-knowledge/ と ai-knowledge/ を更新
   W->>V: 更新した単位
   V-->>W: 合否（不合格はやり直しか保留）
   W->>R: 1 単位ごとにコミット
-  R->>R: 監査ゲート（2 系統の一致を含む）
+  R->>R: 節目の取り込みゲート（2 系統の一致を含む）
   R->>R: 合格なら自動で束に入れる（確認済みの単位は要再確認に）
 ```
 
@@ -197,14 +202,15 @@ flowchart LR
 3. **今の方式（A）と候補（B）を同じ条件で走らせる。** B が A を基準以上に上回ったものだけを取り込む。
    費用だけ増えて成功率が変わらないもの（例: 入口の指示ファイルを大きくする）は取り込まない。
    運用で集まる人の確認（否認率など）も指標に加え、否認した単位は評価の題材に足す。
-4. **取り込みはフレームワークの規約として行う。** 取り込んだ知見は GP/SB の改訂として記録し
-   （採番はこのリポジトリだけ。CLAUDE.md の「採番権の所在」）、道具の版は解析用コンテナで上げる。
+4. **取り込みはフレームワークの規約として行う。** 取り込んだ知見は調査ワークフローの規約の改訂として記録し（既存の GP/SB に効くものは、仕様生成ワークフロー側の改訂として別に提案する。
+   採番はこのリポジトリだけ。CLAUDE.md の「採番権の所在」）、道具の版は解析用コンテナで上げる。
 
 ## 段階的な導入
 
 | 段階 | 内容 | 状態 |
 |------|------|------|
 | 1 | 解析用コンテナ（clang 一式・pp-trace・bear・TypeScript・graphify）と CI でのビルド確認 | **この PR で実装** |
+| 1b | 調査リポジトリの雛形と入口（解析ランナー #18 を広げる）、調査用のゲートの枠（[investigation-workflow.md](investigation-workflow.md)） | 未着手 |
 | 2 | 構成ビューの生成器（`tools/`、Python 標準ライブラリ）と C/C++ の Playbook | 未着手 |
 | 3 | AI 用バンドルのテンプレートと `G-AIK-*` ゲート | 未着手 |
 | 4 | 差分更新（影響範囲の判定と作業リストの生成） | 未着手 |
@@ -213,10 +219,10 @@ flowchart LR
 
 ## 決めてほしいこと
 
-1. **スコープ境界を動かすか。** `pipeline.md` の「スコープ境界」節は、無人の自動生成を別製品の領分としている。
-   段階 5 はこれを動かすので、採用するなら ADR で決め、CLAUDE.md の記述も合わせて変える。
-   この提案は「常駐サービスや DB を持ち込まず、1 回の走行はローカルのコマンドとファイルで完結する」形に留めている。
-2. **AI 用バンドルの置き場。** 仕様リポジトリの中（`ai-knowledge/`）か、解析対象のリポジトリに置く
+1. ~~スコープ境界を動かすか~~ → 2026-12-19 の決定（独立したワークフロー）で、`pipeline.md` のスコープ境界は動かさない。
+   調査ワークフローは自分の境界（常駐サービスや DB を持たず、1 回の走行はローカルのコマンドとファイルで完結する）を持つ。
+   CLAUDE.md に 2 つ目の入口を書き足すことは残る（[investigation-workflow.md](investigation-workflow.md#決めてほしいこと既定つき)）。
+2. **AI 用バンドルの置き場。** 調査リポジトリの中（`ai-knowledge/`）か、解析対象のリポジトリに置く
    AGENTS.md・Skills として配るか。
 3. ~~対象のビルドの仕組みと構成の数~~ → **決定済み**（2026-12-18）: 事前には決めず、対象のセットアップ時に
    機構が調べて候補を出し、人が確認して確定・記録する（[configuration-views.md](configuration-views.md#セットアップ時の調査と確定)）。

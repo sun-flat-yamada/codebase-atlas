@@ -2,6 +2,7 @@
 
 **状態**: 提案（未実装）
 **関連する規約**: GP-4（根拠 path:line）・GP-6（監査）・GP-9（機械可読）・GP-14（図）・GP-16（敵対的検証）・GP-106（Tier と HOLD）・SB-5（非破壊）
+**ワークフロー**: 既存の仕様生成パイプライン（`init.sh`・Phase 0〜4・`gates.sh`）とは独立したコードベース調査ワークフローとして動かす（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。ここに出てくる GP・SB は考え方を借りる元で、既存のゲートや規約をこのために書き換えない。
 **関連する文書**: [knowledge-atlas-method.md](knowledge-atlas-method.md)（2 系統のナレッジ）・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)（自律走行）・[configuration-views.md](configuration-views.md)（構成）
 **調査記録**: [../research/2026-12-knowledge-from-code.md](../research/2026-12-knowledge-from-code.md)
 
@@ -128,7 +129,7 @@ VEX と同じく、状態は「誰が・いつ・何を根拠に」と組で残�
 ### 置き場
 
 ```
-<仕様リポジトリ>/knowledge/_review/
+<調査リポジトリ>/review/
   units.json            # 単位の一覧（ID・種類・名前・属する項目・担当の目安・重要度）
   status.vex.jsonl      # 確認の記録。追記だけ（書き換えない）。単位ごとに最新の 1 件が今の状態
   campaigns/<id>.md     # キャンペーンの計画と結果
@@ -230,7 +231,7 @@ flowchart TB
 
 束は放っておくと古くなる（コードだけ直して文書を直さない変更の多くは、90 日以内に文書側が追いつかない。調査記録）。
 定期的に古さを検出し、直せるものは自動で作り直す。
-作り直しは、ほかの走行と同じく監査用の解析用ブランチ（`run/<spec-name>/audit-<日付>-<断面>`）で行い、
+作り直しは、ほかの走行と同じく監査用の解析用ブランチ（`run/<名前>/audit-<日付>-<断面>`）で行い、
 検査に合格した分を本線へ自動で取り込む（[scale-and-autonomous-run.md](scale-and-autonomous-run.md#解析用ブランチ)）。
 
 ```mermaid
