@@ -55,6 +55,12 @@ if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
 else
   say "ok  作業ユーザーは root になれない"
 fi
+# 外向き通信が許可した宛先だけに絞られているか（compose.yaml の egress を通るとき）。
+if [ -n "${HTTPS_PROXY:-${https_proxy:-}}" ]; then
+  if [ "$QUIET" -eq 1 ]; then atlas-check-egress --quiet || FAIL=1; else atlas-check-egress || FAIL=1; fi
+else
+  say "--  外向き通信は絞られていない（compose.yaml の atlas として開くと、許可した宛先だけになる）"
+fi
 # 解析対象に Claude Code の設定（hook・MCP）があれば知らせる。解析対象を作業ディレクトリにして
 # claude -p を呼ぶと、その hook と MCP が確認なしに走りうる（#18・#49）。
 target="${ATLAS_TARGET_DIR:-/workspaces/work/target}"

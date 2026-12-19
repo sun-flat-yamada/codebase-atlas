@@ -22,6 +22,8 @@ DOCKERFILE = DEVCONTAINER / "Dockerfile"
 CONFIG = DEVCONTAINER / "devcontainer.json"
 COMPOSE = DEVCONTAINER / "compose.yaml"
 VERIFY = DEVCONTAINER / "verify-tools.sh"
+EGRESS = DEVCONTAINER / "egress"
+CHECK_EGRESS = DEVCONTAINER / "check-egress.sh"
 
 
 def _arg(name: str) -> str:
@@ -121,12 +123,65 @@ class DevcontainerTest(unittest.TestCase):
         text = COMPOSE.read_text(encoding="utf-8")
         block = text.split("  atlas-build:", 1)
         self.assertEqual(len(block), 2, "compose.yaml に atlas-build が無い")
-        build = block[1]
+        build = block[1].split("  egress:", 1)[0]
         self.assertIn("network_mode: none", build)
         self.assertIn('profiles: ["build"]', build)
         self.assertIn("/workspaces/work/target:ro", build)
         self.assertNotIn("/workspaces/codebase-atlas", build)
         self.assertNotIn("environment:", build)
+
+    def _service(self, name: str) -> str:
+        # compose.yaml の services の 1 つ分（行頭が 2 文字下げの「name:」から次のサービスか networks: まで）。
+        text = COMPOSE.read_text(encoding="utf-8").split("\nnetworks:", 1)[0]
+        parts = re.split(r"^  (?=[a-z][a-z0-9-]*:\s*$)", text, flags=re.MULTILINE)
+        for part in parts:
+            if part.startswith(f"{name}:"):
+                return part
+        raise AssertionError(f"compose.yaml に {name} が無い")
+
+    def test_atlas_goes_out_only_through_egress(self) -> None:
+        # #39: 解析用コンテナは外へ直接出られないネットワークにだけつながり、外へは中継を通る。
+        atlas = self._service("atlas")
+        self.assertIn("networks: [atlas-internal]", atlas)
+        self.assertIn("HTTPS_PROXY: http://egress:3128", atlas)
+        self.assertIn("depends_on: [egress]", atlas)
+        networks = COMPOSE.read_text(encoding="utf-8").split("\nnetworks:", 1)[1]
+        self.assertRegex(networks, r"atlas-internal:\s*\n\s*internal: true")
+        egress = self._service("egress")
+        self.assertIn("networks: [atlas-internal, atlas-outside]", egress)
+        self.assertIn("./egress/allowed-hosts.txt:/etc/squid/allowed-hosts.txt:ro", egress)
+
+    def test_egress_allows_only_listed_https(self) -> None:
+        # #39: 中継は一覧にある宛先への HTTPS（443 への CONNECT）だけを通し、ほかは断る。
+        conf = [
+            ln.strip()
+            for ln in (EGRESS / "squid.conf").read_text(encoding="utf-8").splitlines()
+            if ln.strip().startswith("http_access")
+        ]
+        self.assertEqual(
+            conf,
+            [
+                "http_access deny !CONNECT",
+                "http_access deny CONNECT !SSL_ports",
+                "http_access allow CONNECT allowed_hosts",
+                "http_access deny all",
+            ],
+        )
+        hosts = [
+            ln.strip()
+            for ln in (EGRESS / "allowed-hosts.txt").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        self.assertIn("api.anthropic.com", hosts)
+        for host in hosts:
+            with self.subTest(host=host):
+                # 「.」だけや「.com」のような広すぎる指定を入れない。
+                self.assertRegex(host, r"^\.?[a-z0-9-]+(\.[a-z0-9-]+)+$")
+
+    def test_egress_check_is_copied_and_run(self) -> None:
+        self.assertTrue(CHECK_EGRESS.is_file())
+        self.assertIn("COPY check-egress.sh /usr/local/bin/atlas-check-egress", DOCKERFILE.read_text(encoding="utf-8"))
+        self.assertIn("atlas-check-egress", VERIFY.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

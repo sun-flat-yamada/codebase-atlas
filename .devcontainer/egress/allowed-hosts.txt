@@ -1,0 +1,23 @@
+# 解析用コンテナから外へ出てよい宛先（#39）。1 行に 1 つ。先頭が . の行はその下のサブドメインも含む。
+# 解析対象のコードを送ってよいのは契約・承認した提供元だけ（Claude・GitHub Copilot・GCP など）。
+# 足すときは、そこへコードが出てよいかを確かめてから。直したら `docker compose restart egress` で効く。
+
+# --- Claude（Claude Code）。購読プランでは claude.ai・platform.claude.com でトークンを交換・更新する。
+api.anthropic.com
+claude.ai
+platform.claude.com
+
+# --- VS Code の Dev Containers で開くときに要る（VS Code のサーバーと拡張機能の取得）。
+# コマンドラインだけで使うなら消してよい。
+update.code.visualstudio.com
+.vscode-cdn.net
+vscode.download.prss.microsoft.com
+marketplace.visualstudio.com
+.gallery.vsassets.io
+.gallerycdn.vsassets.io
+
+# --- GitHub Copilot CLI（補助）を使うときだけ、行頭の # を外す。
+# github.com
+# api.github.com
+# copilot-proxy.githubusercontent.com
+# .githubcopilot.com
