@@ -1,0 +1,221 @@
+"""人間用ナレッジの投影と検査（#42）・分母を縮める判断の ADR（#44）・Playbook の呼び方（#45）の単体テスト。
+
+合成の題材で、台帳から human-knowledge/ が作られて G-AIK-COVER と人間用の検査が通ること、
+壊した題材（章の欠落・台帳に無い事実・AI 用が使っていない事実・空の図）で FAIL すること、
+構成を外したのに ADR が無いと完了のゲートが FAIL し、ADR を足すと通ること、
+Playbook の数え方が仕様生成ワークフローと同じ呼び方で数えた値と一致することを確かめる。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+from collections import Counter
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+
+import atlas_human  # noqa: E402
+import atlas_run  # noqa: E402
+from test_atlas_run import ROOT, RunnerCase, run, sh  # noqa: E402
+from test_atlas_unit import UnitPipelineCase  # noqa: E402
+
+
+def gate(repo: Path, layer: str = "milestone") -> list[str]:
+    return atlas_run.gate_problems(repo, atlas_run.load_config(repo), layer)
+
+
+class HumanProjectionTest(UnitPipelineCase):
+    def setUp(self) -> None:
+        super().setUp()
+        rc, _, err = self.ask(self.spec())
+        self.assertEqual(rc, 0, err)
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "unit")
+        self.item_id = atlas_run.make_id("aik", "net", "module:mod/net")
+        self.fact_id = atlas_run.read_ledger(self.repo)[0]["id"]
+
+    def chapter(self, rel: str) -> Path:
+        return self.repo / rel
+
+    def test_chapters_are_projected_from_the_ledger(self):
+        for rel in (
+            atlas_human.ENTRY,
+            atlas_human.OVERVIEW,
+            f"{atlas_human.PARTITIONS_DIR}/net.md",
+            atlas_human.DOMAIN,
+            atlas_human.BEHAVIOR,
+            atlas_human.BOUNDARIES,
+            atlas_human.CONFIGURATIONS,
+        ):
+            self.assertTrue(self.chapter(rel).is_file(), rel)
+        part = self.chapter(f"{atlas_human.PARTITIONS_DIR}/net.md").read_text("utf-8")
+        self.assertIn(f"[[{self.item_id}]]", part)
+        self.assertIn(f"[[{self.fact_id}]]", part)
+        self.assertIn("src/net.c:3-5", part)
+        configs = self.chapter(atlas_human.CONFIGURATIONS).read_text("utf-8")
+        self.assertIn("| cfg-a | 1 |", configs)
+        self.assertIn("〔cfg-a || cfg-b〕", configs)
+        self.assertEqual(gate(self.repo), [])
+        # 同じ台帳から同じ章（作り直しても差分が出ない）
+        rc, _, err = run("human", "render", "--repo", str(self.repo))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
+
+    def test_missing_chapter_fails(self):
+        self.chapter(atlas_human.BEHAVIOR).unlink()
+        self.assertIn(f"章がありません: {atlas_human.BEHAVIOR}（G-HK-CHAPTER）", gate(self.repo))
+
+    def test_fact_not_in_ledger_fails(self):
+        path = self.chapter(f"{atlas_human.PARTITIONS_DIR}/net.md")
+        ghost = atlas_run.make_id("fact", "net", "誰も書いていない主張")
+        path.write_text(path.read_text("utf-8") + f"- 台帳に無い主張 [[{ghost}]]\n", encoding="utf-8")
+        problems = gate(self.repo)
+        self.assertTrue(any("台帳に無い事実を載せています" in p and ghost in p for p in problems), problems)
+        self.assertTrue(any("台帳からの投影と合いません" in p for p in problems), problems)
+
+    def test_fact_without_ai_item_fails_even_when_rendered(self):
+        ledger = self.repo / "facts" / "ledger.jsonl"
+        orphan = {
+            "id": atlas_run.make_id("fact", "net", "AI 用に無い主張"),
+            "kind": "note",
+            "claim": "孤立",
+            "refs": [],
+        }
+        ledger.write_text(ledger.read_text("utf-8") + json.dumps(orphan, ensure_ascii=False) + "\n", "utf-8")
+        atlas_run.rebuild_human(self.repo)  # 人間用には載る。AI 用が使っていないことを見つける（逆向き）
+        self.assertIn(f"AI 用の項目が使っていない事実: {orphan['id']}（G-AIK-COVER）", gate(self.repo))
+
+    def test_ai_item_missing_from_human_side_fails(self):
+        path = self.chapter(f"{atlas_human.PARTITIONS_DIR}/net.md")
+        path.write_text(path.read_text("utf-8").replace(f"[[{self.item_id}]]", ""), encoding="utf-8")
+        self.assertIn(f"人間用に載っていない AI 用の項目: {self.item_id}（G-AIK-COVER）", gate(self.repo))
+
+    def test_hand_written_chapter_outside_notes_fails_but_notes_pass(self):
+        self.commit("human-knowledge/notes/memo.md", "# 注記\n\n人が足した説明。\n")
+        self.assertEqual(gate(self.repo), [])
+        self.commit("human-knowledge/extra.md", "# 片方だけの説明\n")
+        self.assertTrue(any("台帳から作っていない章" in p for p in gate(self.repo)))
+
+    def test_empty_diagram_fails(self):
+        rendered = {atlas_human.ENTRY: "# 入口\n\n```mermaid\nflowchart LR\n```\n"}
+        problems = atlas_human.human_problems(rendered, rendered, [], [{"id": "AIK-a-0000000000"}])
+        self.assertTrue(any("図が空です" in p for p in problems), problems)
+
+    def test_domain_and_dependency_diagrams_come_from_the_plan(self):
+        facts = atlas_run.read_ledger(self.repo)
+        items = atlas_run.read_items(self.repo)
+        model = {
+            "partitions": [{"id": "net", "summary": "通信"}],
+            "domain": {"concepts": [{"name": "接続"}], "relations": []},
+            "boundaries": [{"id": "peer", "kind": "tcp"}],
+        }
+        out = atlas_human.render(facts, items, model, ["cfg-a"], Counter({("net", "core"): 3}), atlas_run.make_id)
+        self.assertIn("classDiagram", out[atlas_human.DOMAIN])
+        self.assertIn("-->|3|", out[atlas_human.OVERVIEW])
+        self.assertIn("peer（tcp）", out[atlas_human.BOUNDARIES])
+        self.assertEqual(
+            out, atlas_human.render(facts, items, model, ["cfg-a"], Counter({("net", "core"): 3}), atlas_run.make_id)
+        )
+
+
+class DenominatorAdrTest(RunnerCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.init()
+
+    def test_dropping_a_configuration_needs_an_adr(self):
+        self.assertTrue((self.repo / atlas_run.DECISIONS_FILE).is_file())
+        self.commit(atlas_run.LOCK_FILE, json.dumps({"configurations": ["a", "b"]}))
+        self.assertEqual(self.r("finish")[0], 0)
+        first = json.loads(
+            (self.repo / "runs" / f"setup-20261219-{self.sha7}" / atlas_run.DENOMINATOR_FILE).read_text("utf-8")
+        )
+        self.assertEqual(first["configurations"], ["a", "b"])
+        with mock.patch.dict(os.environ, {"ATLAS_TODAY": "20261220"}):
+            self.assertEqual(self.r("start", "setup")[0], 0)
+            self.commit(atlas_run.LOCK_FILE, json.dumps({"configurations": ["a"]}))
+            rc, _, err = self.r("finish")
+            self.assertEqual(rc, 2)
+            self.assertIn("config:b", err)
+            adr = (
+                "\n## ADR-1: 構成 b を外す\n\n- **判断日**: 2026-12-20\n- **背景**: 出荷していない\n"
+                "- **選択肢**: (1) 残す (2) 外す\n- **決定**: (2)\n- **理由**: 使われていない\n"
+                "- **影響**: b だけの知識は作らない\n- **分母から外す**: config:b\n"
+            )
+            decisions = self.repo / atlas_run.DECISIONS_FILE
+            self.commit(atlas_run.DECISIONS_FILE, decisions.read_text("utf-8") + adr)
+            rc, _, err = self.r("finish")
+            self.assertEqual(rc, 0, err)
+
+    def test_example_inside_the_comment_does_not_count(self):
+        drops, problems = atlas_run.adr_drops(atlas_run.DECISIONS_TEMPLATE)
+        self.assertEqual((drops, problems), (set(), []))
+
+    def test_duplicate_adr_numbers_are_reported(self):
+        text = "## ADR-1: a\n- **分母から外す**: unit:x\n## ADR-1: b\n- **分母から外す**: partition:y、config:z\n"
+        drops, problems = atlas_run.adr_drops(text)
+        self.assertEqual(drops, {"unit:x", "partition:y", "config:z"})
+        self.assertTrue(any("重複" in p for p in problems))
+
+
+JAVA = {
+    "pom.xml": "<project><modules>\n<module>api</module>\n<module>core</module>\n</modules></project>\n",
+    "api/src/main/java/shop/OrderResource.java": '@Path("/orders")\npublic class OrderResource {}\n',
+    "api/src/main/java/shop/ItemResource.java": '@Path("/items")\npublic class ItemResource {}\n',
+    "core/src/main/java/shop/Order.java": '@Entity\n@Table(name = "ORDERS")\npublic class Order {}\n',
+    "core/src/test/java/shop/FakeResource.java": '@Path("/fake")\npublic class FakeResource {}\n',
+}
+
+
+class PlaybookTest(RunnerCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for rel, text in JAVA.items():
+            path = self.source / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        sh(self.source, "git", "add", "-A")
+        sh(self.source, "git", "commit", "-q", "-m", "java")
+        self.sha7 = sh(self.source, "git", "rev-parse", "--short=7", "HEAD")
+
+    def direct(self, sub: str) -> str:
+        script = ROOT / "playbooks" / "java-jaxrs-jpa" / "gate-snippets.sh"
+        return subprocess.run(
+            ["bash", str(script), sub, str(self.source)], capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    def test_counts_match_the_spec_workflow_call(self):
+        rc, _, err = run("init", str(self.source), "legacy", "--playbook", "java-jaxrs-jpa")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("ATLAS_PLAYBOOK=java-jaxrs-jpa", (self.repo / "atlas.config.env").read_text("utf-8"))
+        record = json.loads((self.repo / "runs" / f"setup-20261219-{self.sha7}" / "run.json").read_text("utf-8"))
+        playbook = record["playbook"]
+        self.assertEqual(playbook["name"], "java-jaxrs-jpa")
+        self.assertEqual(len(playbook["sha256"]), 64)
+        self.assertEqual(playbook["counts"], {sub: self.direct(sub) for sub in ("ep", "bnd", "mod")})
+        self.assertEqual(playbook["counts"], {"ep": "2", "bnd": "1", "mod": "2"})  # テストコードは数えない
+        listed = atlas_run.playbook_list(atlas_run.load_config(self.repo), "list-ep")
+        self.assertEqual(listed, sorted(listed))
+        self.assertEqual(len(listed), 2)
+        self.commit(atlas_run.LOCK_FILE, json.dumps({"configurations": ["default"]}))
+        self.assertEqual(self.r("finish")[0], 0)
+        den = json.loads(
+            (self.repo / "runs" / f"setup-20261219-{self.sha7}" / atlas_run.DENOMINATOR_FILE).read_text("utf-8")
+        )
+        self.assertEqual(den["playbook_counts"], playbook["counts"])
+
+    def test_unknown_playbook_is_refused(self):
+        rc, _, err = run("init", str(self.source), "legacy", "--playbook", "no-such-playbook")
+        self.assertEqual(rc, 2)
+        self.assertIn("java-jaxrs-jpa", err)
+        self.assertFalse(self.repo.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

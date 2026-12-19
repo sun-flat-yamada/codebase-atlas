@@ -32,6 +32,7 @@ Python 標準ライブラリだけで動く。解析対象は読むだけで、�
   verify        検証役: 1 段目に合格した単位だけを、生成役とは別に確かめる（解析対象と構成ビューだけを読む。#37）
   gate          調査用のゲート（milestone・finish・resume の 2 層。milestone・finish・resume も先に走らせる。#37）
   plan          調査計画（init・sync-units・sample・render・measure。正本は 01-plan/plan/model.json。#41 ほか）
+  human         人間用ナレッジ（render: 台帳から章を作り直す。項目を書くたびにも作る。#42）
 
 終了コード: 0 = 成功 / 1 = 検出あり（check-mainline） / 2 = 入力の不備・前提を満たさない
            3 = 解析の提供元が断った（認証・請求など。待っても直らない） / 4 = 出力が検査に合わない（その単位をやり直す）
@@ -58,6 +59,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import atlas_graph  # noqa: E402
+import atlas_human  # noqa: E402
 import atlas_plan  # noqa: E402
 import atlas_unit  # noqa: E402
 from atlas_graph import native_path, read_gate_config  # noqa: E402
@@ -68,9 +70,16 @@ KINDS = ("setup", "plan", "explore", "update", "audit")
 LOCK_FILE = "00-setup/configurations.lock.json"
 PLAN_FILE = atlas_plan.PLAN_MODEL  # 計画の正本（#41）。承認はこのファイルのハッシュに付く
 APPROVAL_FILE = "01-plan/plan-approval.json"
+DECISIONS_FILE = "00-setup/decisions.md"  # 分母を縮める判断の記録（ADR。#44）
+DENOMINATOR_FILE = "denominator.json"  # runs/<走行>/ に置く。完了のゲートが前の走行と比べる
+DENOMINATOR_KINDS = {"configurations": "config", "partitions": "partition", "units": "unit"}
+ADR_HEAD_RE = re.compile(r"^## ADR-(\d+):")
+ADR_DROP_RE = re.compile(r"(config|partition|unit):([^\s,、，]+)")
+PLAYBOOK_COUNTS = ("ep", "bnd", "mod")
 SKELETON_DIRS = ("00-setup", "01-plan", "facts", "ai-knowledge", "human-knowledge", "review", "queue", "runs")
 SHARD_DIR = ".atlas-shards"
 STATE_FILE = "atlas-state.json"
+PLAYBOOKS_ROOT = Path(__file__).resolve().parent.parent / "playbooks"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHARD_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 DEFAULT_MAINLINE_PATHS = "review/ queue/"
@@ -381,6 +390,34 @@ ATLAS_MAX_TRIES=3
 ATLAS_VERIFY=required
 # AI 用の入口（ai-knowledge/AGENTS.md）の行数の上限（G-AIK-SIZE）。
 ATLAS_ENTRY_MAX_LINES=150
+# 使う Playbook（playbooks/<名前>/ か、そのディレクトリのパス。空なら使わない。#45）。
+# gate-snippets.sh を仕様生成ワークフローと同じ呼び方（bash gate-snippets.sh <ep|bnd|mod|list-ep|…> <解析対象>）で呼ぶ。
+ATLAS_PLAYBOOK={playbook}
+"""
+
+DECISIONS_TEMPLATE = """# 調査の判断の記録（ADR）
+
+構成を外す・区画を外す・単位を外すなど、調査の分母を縮める判断はここに残す（#44）。
+完了のゲート（finish）は、前の走行より減った分母の項目が、どれかの ADR の「分母から外す」に書いてあるかを調べ、
+書いていなければ本線へ取り込まない。形は仕様生成ワークフローの ADR（templates/decisions.md.template）にならう。
+
+## 追記のしかた
+
+1. 末尾に `## ADR-N: <題>` を足す（N は連番。過去の ADR は書き換えず、覆すときは新しい ADR で `Supersedes: ADR-N`）。
+2. 節は 判断日・背景・選択肢・決定・理由・影響 と、外す項目を機械で読める形で書く 1 行
+   `- **分母から外す**: config:<構成> partition:<区画> unit:<単位>`（種類:名前 を空白か読点で区切る）。
+
+<!-- 記載例:
+## ADR-1: 構成 legacy-x を調査の対象から外す
+
+- **判断日**: YYYY-MM-DD
+- **背景**: <なぜ外すか。件数・path:行 を添える>
+- **選択肢**: (1) 残す (2) 外す
+- **決定**: (2)
+- **理由**: <なぜ>
+- **影響**: <外した分の知識は作らない。presence の条件から消える>
+- **分母から外す**: config:legacy-x
+-->
 """
 
 
@@ -423,6 +460,8 @@ def begin_run(repo: Path, cfg: dict[str, str], kind: str, model: str) -> str:
         "tools": tool_versions(),
         "started_at": now_iso(),
     }
+    if cfg.get("ATLAS_PLAYBOOK"):
+        record["playbook"] = playbook_record(cfg)
     write_json(repo / "runs" / run_id(branch) / "run.json", record)
     git(repo, "add", "runs")
     git(repo, "commit", "-q", "-m", f"atlas: start {branch}")
@@ -448,12 +487,19 @@ def cmd_init(args: argparse.Namespace) -> int:
             pass
     if repo.exists() and any(repo.iterdir()):
         raise InputError(f"置き場が空ではありません: {repo}")
+    if args.playbook and not (playbook_dir({"ATLAS_PLAYBOOK": args.playbook}) / "gate-snippets.sh").is_file():
+        known = sorted(p.parent.name for p in PLAYBOOKS_ROOT.glob("*/gate-snippets.sh"))
+        raise InputError(f"Playbook がありません: {args.playbook}（ある Playbook: {', '.join(known)}）")
     repo.mkdir(parents=True, exist_ok=True)
     name = args.name
     git(repo, "init", "-q", "-b", f"atlas/{name}")
     (repo / CONFIG_FILE).write_text(
         CONFIG_TEMPLATE.format(
-            name=name, source=source, tools=DEFAULT_ALLOWED_TOOLS, mainline_paths=DEFAULT_MAINLINE_PATHS
+            name=name,
+            source=source,
+            tools=DEFAULT_ALLOWED_TOOLS,
+            mainline_paths=DEFAULT_MAINLINE_PATHS,
+            playbook=args.playbook or "",
         ),
         encoding="utf-8",
         newline="\n",
@@ -466,6 +512,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     for d in SKELETON_DIRS:
         (repo / d).mkdir(exist_ok=True)
         (repo / d / ".gitkeep").write_text("", encoding="utf-8")
+    (repo / DECISIONS_FILE).write_text(DECISIONS_TEMPLATE, encoding="utf-8", newline="\n")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", f"atlas: init {name}")
     print(f"created {repo} (mainline atlas/{name})")
@@ -543,6 +590,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
     require_clean(repo)
     require_mainline_intact(repo, cfg)
     check_completion(repo, run["kind"])
+    record_denominator(repo, cfg, branch)
     run_gate(repo, cfg, "finish")
     merge_into_mainline(repo, cfg, branch, "finish")
     run["status"] = "merged"
@@ -696,6 +744,7 @@ def assemble(repo: Path, branch: str) -> list[str]:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(f, dest)
     rebuild_index(repo)
+    rebuild_human(repo)
     shutil.rmtree(shards_root)
     return shards
 
@@ -715,6 +764,96 @@ def rebuild_index(repo: Path) -> None:
                     entry[key] = meta[key]
         index.append(entry)
     write_json(ai_root / "index.json", index)
+
+
+# ---- 人間用ナレッジ（#42） ---------------------------------------------------------------------
+
+
+def read_ledger(repo: Path) -> list[dict]:
+    ledger = repo / "facts" / "ledger.jsonl"
+    if not ledger.is_file():
+        return []
+    return [json.loads(x) for x in ledger.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+
+def read_items(repo: Path) -> list[dict]:
+    """AI 用の項目（ai-knowledge/items/<区画>/<ID>.md）を、人間用の投影に要る欄だけ読む。"""
+    items = []
+    for path in sorted((repo / "ai-knowledge" / "items").glob("*/*.md")):
+        text = path.read_text(encoding="utf-8")
+        meta, end = front_matter(text)
+        body = [x.strip() for x in text.splitlines()[end:] if x.strip()]
+        title = next((x[2:].strip() for x in body if x.startswith("# ")), str(meta.get("title", "")))
+        summary = next((x for x in body if not x.startswith("#")), "")
+        items.append(
+            {
+                "id": str(meta.get("id", path.stem)),
+                "part": path.parent.name,
+                "title": title,
+                "summary": summary,
+                "type": str(meta.get("type", "")),
+                "presence": str(meta.get("presence", "") or ""),
+                "derived_from": as_list(meta.get("derived-from")),
+                "path": path.relative_to(repo).as_posix(),
+            }
+        )
+    return items
+
+
+def lock_configs(repo: Path) -> list[str]:
+    lock = repo / LOCK_FILE
+    try:
+        return atlas_human.config_names(json.loads(lock.read_text(encoding="utf-8"))) if lock.is_file() else []
+    except json.JSONDecodeError:
+        return []
+
+
+def rendered_human(repo: Path) -> dict[str, str]:
+    model = None
+    if (repo / atlas_plan.PLAN_MODEL).is_file():
+        try:
+            model = atlas_plan.load_model(repo)
+        except atlas_plan.PlanError:
+            model = None
+    _, part_edges = read_graph_summary(repo)
+    return atlas_human.render(read_ledger(repo), read_items(repo), model, lock_configs(repo), part_edges, make_id)
+
+
+def human_on_disk(repo: Path) -> dict[str, str]:
+    root = repo / atlas_human.HUMAN_DIR
+    return {
+        p.relative_to(repo).as_posix(): p.read_text(encoding="utf-8")
+        for p in sorted(root.rglob("*.md"))
+        if not p.relative_to(repo).as_posix().startswith(atlas_human.NOTES_DIR)
+    }
+
+
+def rebuild_human(repo: Path) -> None:
+    """human-knowledge/ の章を台帳から作り直す（notes/ は残す）。事実も項目も無ければ何もしない。"""
+    facts, items = read_ledger(repo), read_items(repo)
+    if not facts and not items:
+        return
+    for rel in human_on_disk(repo):
+        (repo / rel).unlink()
+    for rel, text in rendered_human(repo).items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def human_problems(repo: Path) -> list[str]:
+    facts, items = read_ledger(repo), read_items(repo)
+    if not facts and not items:
+        return []
+    return atlas_human.human_problems(human_on_disk(repo), rendered_human(repo), facts, items)
+
+
+def cmd_human_render(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    working_run(repo, load_state(repo))
+    rebuild_human(repo)
+    print(f"wrote {atlas_human.HUMAN_DIR}/（{len(human_on_disk(repo))} 章）")
+    return 0
 
 
 def cmd_shard_merge(args: argparse.Namespace) -> int:
@@ -737,7 +876,7 @@ def cmd_shard_merge(args: argparse.Namespace) -> int:
         sb = shard_branch(cfg, branch, shard)
         git(repo, "merge", "--no-ff", "-q", "-m", f"atlas: merge shard {shard}", sb)
     merged = assemble(repo, branch)
-    git(repo, "add", "-A", "facts", "ai-knowledge", "queue", "runs", "shards")
+    git(repo, "add", "-A", "facts", "ai-knowledge", "human-knowledge", "queue", "runs", "shards")
     git(repo, "commit", "-q", "-m", f"atlas: assemble shards ({', '.join(merged)})")
     for shard in names:
         git(repo, "worktree", "remove", "--force", str(repo / SHARD_DIR / shard), check=False)
@@ -962,6 +1101,7 @@ def write_unit_outputs(repo: Path, branch: str, spec: dict, output: dict, view_r
     item.write_text(md, encoding="utf-8", newline="\n")
     if not in_shard:
         rebuild_index(repo)
+        rebuild_human(repo)
     return item_id
 
 
@@ -1547,7 +1687,121 @@ def playbook_dir(cfg: dict[str, str]) -> Path:
     if not name:
         return Path("/nonexistent")
     path = Path(native_path(name))
-    return path if path.is_dir() else Path(__file__).resolve().parent.parent / "playbooks" / name
+    return path if path.is_dir() else PLAYBOOKS_ROOT / name
+
+
+def playbook_count(cfg: dict[str, str], sub: str) -> str:
+    """分母の数え方（ep・bnd・mod）を Playbook の gate-snippets.sh で数える（数値か unknown の 1 行）。"""
+    script = playbook_dir(cfg) / "gate-snippets.sh"
+    if not script.is_file():
+        return "unknown"
+    out = subprocess.run(
+        ["bash", str(script), sub, native_path(cfg["SOURCE_PATH"])], capture_output=True, text=True, encoding="utf-8"
+    ).stdout.split()
+    return out[0] if out else "unknown"
+
+
+def playbook_record(cfg: dict[str, str]) -> dict:
+    """使った Playbook の名前・中身のハッシュ・分母の数（実行記録に残す。#45）。"""
+    root = playbook_dir(cfg)
+    digest = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0" + path.read_bytes() + b"\0")
+    return {
+        "name": cfg.get("ATLAS_PLAYBOOK", ""),
+        "sha256": digest.hexdigest(),
+        "counts": {sub: playbook_count(cfg, sub) for sub in PLAYBOOK_COUNTS},
+    }
+
+
+# ---- 分母と ADR（#44） --------------------------------------------------------------------------
+
+
+def denominator(repo: Path, cfg: dict[str, str]) -> dict:
+    """走行の分母: 構成・区画・単位の名前（減ったら ADR を求める）と、Playbook の数（記録だけ）。"""
+    partitions: list[str] = []
+    if (repo / atlas_plan.PLAN_MODEL).is_file():
+        try:
+            partitions = sorted(p["id"] for p in atlas_plan.load_model(repo).get("partitions", []))
+        except atlas_plan.PlanError:
+            partitions = []
+    record: dict[str, object] = {
+        "configurations": lock_configs(repo),
+        "partitions": partitions,
+        "units": planned_units(repo),
+    }
+    if cfg.get("ATLAS_PLAYBOOK"):
+        record["playbook_counts"] = {sub: playbook_count(cfg, sub) for sub in PLAYBOOK_COUNTS}
+    return record
+
+
+def record_denominator(repo: Path, cfg: dict[str, str], branch: str) -> None:
+    path = repo / "runs" / run_id(branch) / DENOMINATOR_FILE
+    write_json(path, denominator(repo, cfg))
+    rel = path.relative_to(repo).as_posix()
+    if git(repo, "status", "--porcelain", "--", rel):
+        git(repo, "add", rel)
+        git(repo, "commit", "-q", "-m", f"atlas: denominator of {branch}")
+
+
+def previous_denominator(repo: Path, branch: str) -> tuple[str, dict] | None:
+    """本線に取り込んだ走行のうち、いちばん新しい分母（いまの走行を除く）。"""
+    found = []
+    for path in repo.glob(f"runs/*/{DENOMINATOR_FILE}"):
+        rid = path.parent.name
+        if rid == run_id(branch):
+            continue
+        run_json = path.parent / "run.json"
+        started = json.loads(run_json.read_text(encoding="utf-8")).get("started_at", "") if run_json.is_file() else ""
+        found.append((started, rid, path))
+    if not found:
+        return None
+    _, rid, path = max(found)
+    return rid, json.loads(path.read_text(encoding="utf-8"))
+
+
+def adr_drops(text: str) -> tuple[set[str], list[str]]:
+    """ADR の「分母から外す」に書いた項目（種類:名前）と、ADR の形の問題。"""
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    drops: set[str] = set()
+    problems: list[str] = []
+    numbers: list[int] = []
+    in_adr = False
+    for n, line in enumerate(text.splitlines(), 1):
+        if line.startswith("## "):
+            m = ADR_HEAD_RE.match(line)
+            in_adr = bool(m)
+            if m:
+                numbers.append(int(m.group(1)))
+            continue
+        if in_adr and "分母から外す" in line:
+            found = ADR_DROP_RE.findall(line.split("分母から外す", 1)[1])
+            if not found:
+                problems.append(f"{DECISIONS_FILE}:{n}: 分母から外す項目を 種類:名前 で書いてください")
+            drops |= {f"{k}:{v}" for k, v in found}
+    dup = sorted(x for x, c in Counter(numbers).items() if c > 1)
+    if dup:
+        problems.append(f"{DECISIONS_FILE}: ADR の番号が重複しています: {dup}")
+    return drops, problems
+
+
+def adr_problems(repo: Path, cfg: dict[str, str], branch: str) -> list[str]:
+    """前の走行より減った分母の項目に、ADR があるか（G-HOLD-ADR の調査版）。"""
+    prev = previous_denominator(repo, branch)
+    if prev is None:
+        return []
+    prev_id, before = prev
+    path = repo / "runs" / run_id(branch) / DENOMINATOR_FILE
+    now = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else denominator(repo, cfg)
+    decisions = repo / DECISIONS_FILE
+    drops, problems = adr_drops(decisions.read_text(encoding="utf-8") if decisions.is_file() else "")
+    for key, kind in DENOMINATOR_KINDS.items():
+        for name in sorted(set(before.get(key, [])) - set(now.get(key, []))):
+            if f"{kind}:{name}" not in drops:
+                problems.append(
+                    f"分母から {kind}:{name} が減りましたが ADR がありません（前の走行 {prev_id}。{DECISIONS_FILE}）"
+                )
+    return problems
 
 
 # ---- 調査用のゲート（#37） -------------------------------------------------------------------
@@ -1574,6 +1828,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
     run = state["runs"].get(branch, {})
     problems = list(check_ids(repo))  # ID の形・重複・参照の解決（G-AIK-DERIVED を広げたもの。#43）
     problems += atlas_plan.plan_problems(repo, rendered_plan(repo))  # 計画の正本は 1 つ（#41）
+    problems += human_problems(repo)  # 人間用は台帳からの投影で、AI 用と一致する（#42・G-AIK-COVER）
     run_json = repo / "runs" / run_id(branch) / "run.json"
     snapshot = json.loads(run_json.read_text(encoding="utf-8")).get("source_commit", "") if run_json.is_file() else ""
     source = Path(native_path(cfg["SOURCE_PATH"]))
@@ -1633,6 +1888,8 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
         open_ = [i for i in queue_items(queue_events(repo, "decision")).values() if i["resolution"] is None]
         if open_:
             problems.append(f"判断待ちが {len(open_)} 件残っています（queue list で確かめる）")
+    if layer == "finish":
+        problems += adr_problems(repo, cfg, branch)  # 分母を黙って縮めない（#44）
     return problems
 
 
@@ -2002,6 +2259,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("name", help="名前（英小文字・数字・ハイフン）")
     i.add_argument("--repo", help="調査リポジトリの置き場（既定: 解析対象の隣の <source>-atlas）")
     i.add_argument("--model", help="使うモデル（実行記録に残す）")
+    i.add_argument("--playbook", help="使う Playbook（playbooks/<名前>。分母の数え方を仕様生成ワークフローと共有する）")
     i.set_defaults(func=cmd_init)
 
     s = with_repo(sub.add_parser("start", help="本線から解析用ブランチを切って走行を始める"))
@@ -2123,6 +2381,12 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--graph")
     pm.add_argument("--milestone", default="M1", choices=["M0", "M1", "M2", "M3", "M4"])
     pm.set_defaults(func=cmd_plan_measure)
+
+    hu = sub.add_parser("human", help="人間用ナレッジ（human-knowledge/。台帳からの投影）")
+    hus = hu.add_subparsers(dest="human_command", required=True)
+    with_repo(hus.add_parser("render", help="章を台帳から作り直す（notes/ は残す）")).set_defaults(
+        func=cmd_human_render
+    )
 
     gt = with_repo(sub.add_parser("gate", help="調査用のゲート（2 層）"))
     gt.add_argument("layer", choices=["milestone", "finish", "resume"])
