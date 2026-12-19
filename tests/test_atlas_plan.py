@@ -122,6 +122,20 @@ class MeasureTest(unittest.TestCase):
         bad = [{"unit": f"x{i}", "status": "held"} for i in range(10)]
         self.assertTrue(atlas_plan.measure(m, code, bad, {}, [], "M3")["stop"])
 
+    def test_progress_counts_earlier_runs_and_breaker_sees_the_verifier(self):
+        m = self.model()
+        code = Counter()
+        earlier = [{"unit": f"u{i}", "status": "done", "cost_usd": 1} for i in (1, 2, 3)]
+        now = [{"unit": "u4", "status": "done", "cost_usd": 1}]
+        r = atlas_plan.measure(m, code, now, {"u4": "net"}, [], "M2", earlier + now)
+        self.assertEqual((r["progress"], r["spent"]), (1.0, 0.4))
+        self.assertNotIn("budget", r["triggers"])  # この走行だけで数えると 25% の進みに 10% の消化
+        recovered = [{"unit": "u1", "status": "invalid"}, {"unit": "u1", "status": "done"}]
+        r = atlas_plan.measure(m, code, recovered, {"u1": "net"}, [], "M2")
+        self.assertEqual((r["fail_rates"], r["stuck_rates"]), ({"net": 0.5}, {"net": 0.0}))
+        rejected = [{"unit": f"x{i}", "phase": "verify", "status": "rejected"} for i in range(10)]
+        self.assertTrue(atlas_plan.measure(m, code, rejected, {}, [], "M3")["stop"])
+
     def test_stall_only_in_early_milestones(self):
         m = self.model()
         code = Counter({("a", "b"): 1})

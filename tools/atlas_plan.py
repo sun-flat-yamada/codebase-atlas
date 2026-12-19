@@ -498,8 +498,14 @@ def measure(
     unit_parts: dict[str, str],
     previous: list[dict],
     milestone: str,
+    history: list[dict] | None = None,
 ) -> dict:
-    """しきい値を超えたかを決める。同じ記録からは同じ判定（時刻は呼び出し側が足す）。"""
+    """しきい値を超えたかを決める。同じ記録からは同じ判定（時刻は呼び出し側が足す）。
+
+    records はこの走行の記録（不合格率・全体の停止）、history はこれまでの走行すべての記録（時刻の順）で、
+    進み具合と消化に使う（#20。再開や差分の走行で、前の走行で終えた単位を数え落とさない）。
+    """
+    history = records if history is None else history
     c = model["conditions"]
     refl = reflexion(model["model"].get("edges", []), code_edges)
     triggers: list[str] = []
@@ -516,16 +522,24 @@ def measure(
         if r["status"] in ("invalid", "rejected", "held"):
             failed[part] += 1
     fail_rates = {p: round(failed[p] / tried[p], 6) for p in sorted(tried)}
+    # 参考: 単位で数えた「この走行の最後が不合格のまま」の割合（やり直しで回復した単位は数えない。#20）
+    last: dict[str, str] = {}
+    for r in records:
+        if unit_parts.get(r.get("unit", "")) and r.get("status") not in ("paused", "failed"):
+            last[r["unit"]] = r["status"]
+    units_by_part: Counter = Counter(unit_parts[u] for u in last)
+    stuck: Counter = Counter(unit_parts[u] for u, s in last.items() if s in ("invalid", "rejected", "held"))
+    stuck_rates = {p: round(stuck[p] / units_by_part[p], 6) for p in sorted(units_by_part)}
     over = sorted(p for p, rate in fail_rates.items() if rate > c["fail_rate"])
     if over:
         triggers.append("fail_rate")
     # 予算の比: 消化（見積もり費用 / 予算）と進み具合（終えた単位 / 計画した単位）
     planned = set(model["units"])
     finished = {
-        r["unit"] for r in records if r.get("status") in ("done", "verified", "held") and r.get("unit") in planned
+        r["unit"] for r in history if r.get("status") in ("done", "verified", "held") and r.get("unit") in planned
     }
     progress = len(finished) / len(planned) if planned else 0.0
-    cost = sum(float(r.get("cost_usd") or 0) for r in records)
+    cost = sum(float(r.get("cost_usd") or 0) for r in history)
     total = float(model["budget"].get("total_usd") or 0)
     spent = cost / total if total else 0.0
     ratio = round(spent / progress, 6) if progress else (float("inf") if spent else 0.0)
@@ -539,10 +553,10 @@ def measure(
         if len(last) == int(c["stall_checkpoints"]) and all(g == growth for g in last):
             stalled = len(last)
             triggers.append("stall")
-    # 全体の停止: 直近の単位の失敗・保留の率
-    gen = [r for r in records if r.get("phase", "generate") == "generate" and r.get("status") not in ("paused",)]
+    # 全体の停止: 直近の生成と検証の結果のうち、失敗・保留・検証役の不合格の率（#20。根拠が全面的にずれたときも止める）
+    gen = [r for r in records if r.get("status") not in ("paused",)]
     window = gen[-int(c["breaker_window"]) :]
-    bad = sum(1 for r in window if r["status"] in ("invalid", "held", "failed"))
+    bad = sum(1 for r in window if r["status"] in ("invalid", "held", "failed", "rejected"))
     breaker = round(bad / len(window), 6) if window else 0.0
     stop = len(window) >= int(c["breaker_window"]) and breaker > c["breaker_rate"]
     if stop:
@@ -552,6 +566,7 @@ def measure(
         "reflexion": refl,
         "fail_rates": fail_rates,
         "fail_rate_over": over,
+        "stuck_rates": stuck_rates,
         "progress": round(progress, 6),
         "spent": round(spent, 6),
         "budget_ratio": ratio if ratio != float("inf") else "inf",

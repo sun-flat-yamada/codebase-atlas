@@ -562,6 +562,21 @@ class ResumeTest(AskCase):
         self.assertEqual(self.branch(), branch)
 
 
+class RecordOrderTest(RunnerCase):
+    def test_records_across_runs_are_read_in_time_order(self):
+        self.init()
+        for run_name, status, at in (
+            ("update-20261220-aaaaaaa", "done", "2026-12-20T00:00:00+00:00"),
+            ("explore-20261225-bbbbbbb", "invalid", "2026-12-25T00:00:00+00:00"),
+        ):
+            path = self.repo / "runs" / run_name / "units.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"unit": "mod/a", "status": status, "at": at}) + "\n", encoding="utf-8")
+        records = atlas_run.all_unit_records(self.repo, "mod/a")
+        self.assertEqual([r["status"] for r in records], ["done", "invalid"])  # 名前の順なら逆になる
+        self.assertEqual(atlas_run.unit_state(records)["gen"], "invalid")
+
+
 class QueueTest(AskCase):
     def add(self, *argv: str) -> str:
         rc, out, err = run("queue", "add", "--repo", str(self.repo), *argv)
