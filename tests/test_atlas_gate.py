@@ -57,7 +57,7 @@ class GateCase(UnitPipelineCase):
 
     def commit_all(self, message: str) -> None:
         sh(self.repo, "git", "add", "-A")
-        sh(self.repo, "git", "commit", "-q", "-m", message)
+        sh(self.repo, "git", "commit", "-q", "--allow-empty", "-m", message)
 
     def unit_records(self) -> list[dict]:
         branch = self.branch().rsplit("/", 1)[-1]
