@@ -8,6 +8,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Bundle placement (#12 D21): the AI bundle stays only in the investigation repository. `ai-knowledge/AGENTS.md`
+  (snapshot, item count, how to use review states, partition table of contents) is generated whenever items
+  are written. `atlas_run.py pointer` prints the few lines to paste into the target's entry file (bundle location
+  from `ATLAS_BUNDLE_LOCATION` and how to use it, no snapshot, so it is pasted once); `pointer --check` reads a
+  target entry file and fails when the lines are missing or outdated, without writing.
 - High-impact claims and investigation rules (#47, #48): claims may carry `impact` (universal, unique,
   absence, boundary) and `scope`; claims that match fixed words are treated as high-impact even without it.
   The first-stage check sends back a high-impact claim without a scope, items and human chapters show it,

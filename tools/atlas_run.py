@@ -33,6 +33,7 @@ Python 標準ライブラリだけで動く。解析対象は読むだけで、�
   gate          調査用のゲート（milestone・finish・resume の 2 層。milestone・finish・resume も先に走らせる。#37）
   plan          調査計画（init・sync-units・sample・render・measure。正本は 01-plan/plan/model.json。#41 ほか）
   human         人間用ナレッジ（render: 台帳から章を作り直す。項目を書くたびにも作る。#42）
+  pointer       解析対象の入口に貼る数行（束の場所と使い方だけ。正本は写さない。#12 D21）を出す・確かめる
   review        人の確認状態（record・audit・check・states・map。正本は review/status.review.jsonl。#38・#25・#24・#26）
 
 終了コード: 0 = 成功 / 1 = 検出あり（check-mainline） / 2 = 入力の不備・前提を満たさない
@@ -393,6 +394,9 @@ ATLAS_MAX_TRIES=3
 ATLAS_VERIFY=required
 # AI 用の入口（ai-knowledge/AGENTS.md）の行数の上限（G-AIK-SIZE）。
 ATLAS_ENTRY_MAX_LINES=150
+# AI 用の束の置き場を、解析対象の開発者から見た場所で書く（git の URL か相対パス。空ならこのリポジトリのパス）。
+# 解析対象の入口ファイルに貼る数行（pointer）に入る。束の正本はこのリポジトリだけに置く（#12 D21）。
+ATLAS_BUNDLE_LOCATION=
 # 使う Playbook（playbooks/<名前>/ か、そのディレクトリのパス。空なら使わない。#45）。
 # gate-snippets.sh を仕様生成ワークフローと同じ呼び方（bash gate-snippets.sh <ep|bnd|mod|list-ep|…> <解析対象>）で呼ぶ。
 ATLAS_PLAYBOOK={playbook}
@@ -761,12 +765,41 @@ def assemble(repo: Path, branch: str) -> list[str]:
     return shards
 
 
+AI_ENTRY_MAX_PARTS = 100  # 入口に並べる区画の上限（入口を小さく保つ。超えた分は数だけ書く）
+
+
+def render_ai_entry(repo: Path) -> str:
+    """ai-knowledge/AGENTS.md（束の入口）。目次と使い方だけを書き、項目の中身は写さない（G-AIK-SIZE）。"""
+    commits = sorted({f.get("source_commit", "")[:12] for f in read_ledger(repo)} - {""})
+    parts = Counter(p.parent.name for p in (repo / "ai-knowledge" / "items").glob("*/*.md"))
+    lines = [
+        "# AI 用ナレッジの入口（codebase-atlas。atlas_run.py が作る。手で直さない）",
+        "",
+        f"- 断面: {', '.join(commits) or '（まだありません）'}。これより新しいコードとは食い違うことがある。",
+        f"- 項目: {sum(parts.values())}。一覧は index.json（id・種類・presence・パス）。本体は items/<区画>/ にある。",
+        "- 確認状態は ../review/states.json。withheld（否認）の項目は使わない。",
+        "- 未確認・要再確認の項目は、根拠（path:行）のコードで裏を取ってから使い、使った単位を PR の説明に書く。",
+        "- presence（構成の条件）がある項目は、その構成でだけ成り立つ。〔高影響〕は検証範囲の外では言い切らない。",
+        "",
+        "## 区画",
+        "",
+    ]
+    shown = sorted(parts)[:AI_ENTRY_MAX_PARTS]
+    lines += [f"- {part}: items/{part}/（{parts[part]} 項目）" for part in shown]
+    if len(parts) > len(shown):
+        lines.append(f"- ほか {len(parts) - len(shown)} 区画（index.json を見る）")
+    if not parts:
+        lines.append("- まだありません")
+    return "\n".join(lines) + "\n"
+
+
 def rebuild_index(repo: Path) -> None:
-    """ai-knowledge/index.json を、置いてある項目から決定的に作る。"""
+    """ai-knowledge/index.json と入口（AGENTS.md）を、置いてある項目から決定的に作る。"""
     ai_root = repo / "ai-knowledge"
+    (ai_root / "AGENTS.md").write_text(render_ai_entry(repo), encoding="utf-8", newline="\n")
     index = []
     for p in sorted(ai_root.rglob("*")):
-        if not p.is_file() or p.name in ("index.json", ".gitkeep"):
+        if not p.is_file() or p.name in ("index.json", ".gitkeep", "AGENTS.md"):
             continue
         entry: dict[str, object] = {"path": p.relative_to(ai_root).as_posix(), "sha256": sha256_file(p)}
         if p.suffix == ".md":
@@ -1091,6 +1124,56 @@ def cmd_review_map(args: argparse.Namespace) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     else:
         print(atlas_review.render_map(result), end="")
+    return 0
+
+
+# ---- 解析対象の入口に貼る数行（#12 D21） ------------------------------------------------------------
+
+POINTER_BEGIN = "<!-- codebase-atlas:begin（atlas_run.py pointer で作る。手で直さない） -->"
+POINTER_END = "<!-- codebase-atlas:end -->"
+
+
+def render_pointer(location: str) -> str:
+    """解析対象の入口ファイル（AGENTS.md など）に貼る数行。束の正本は調査リポジトリにだけ置き、ここは場所と使い方だけ。
+
+    断面のコミットは入れない（走行のたびに解析対象への変更が要らないように。断面は束の入口が持つ）。
+    """
+    return "\n".join(
+        [
+            POINTER_BEGIN,
+            "## このリポジトリのナレッジ（codebase-atlas）",
+            f"- 正本は {location} にある（入口は ai-knowledge/AGENTS.md、一覧は ai-knowledge/index.json）。"
+            "ここには写さない。",
+            f"- 確認状態は {location} の review/states.json。withheld（否認）の項目は使わない。",
+            "- 未確認・要再確認の項目は、根拠（path:行）のコードで裏を取ってから使い、使った単位を PR の説明に書く。",
+            POINTER_END,
+        ]
+    )
+
+
+def pointer_location(repo: Path, cfg: dict[str, str], given: str | None) -> str:
+    return given or cfg.get("ATLAS_BUNDLE_LOCATION", "") or str(repo)
+
+
+def cmd_pointer(args: argparse.Namespace) -> int:
+    """解析対象の入口に貼る数行を出す。--check では、入口ファイルにいまの数行が入っているかを調べる（書かない）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    want = render_pointer(pointer_location(repo, load_config(repo), args.location))
+    if not args.check:
+        print(want)
+        return 0
+    path = Path(native_path(args.check))
+    if not path.is_file():
+        raise InputError(f"入口ファイルがありません: {path}")
+    text = path.read_text(encoding="utf-8")
+    start, end = text.find(POINTER_BEGIN), text.find(POINTER_END)
+    if start < 0 or end < start:
+        print(f"入口に codebase-atlas の数行がありません: {path}（atlas_run.py pointer の出力を貼る）")
+        return 1
+    if text[start : end + len(POINTER_END)] != want:
+        print(f"入口の数行が古いか、手で直されています: {path}（atlas_run.py pointer の出力で置き換える）")
+        return 1
+    print(f"ok {path} の入口は束を指している")
     return 0
 
 
@@ -2642,6 +2725,11 @@ def build_parser() -> argparse.ArgumentParser:
     with_repo(hus.add_parser("render", help="章を台帳から作り直す（notes/ は残す）")).set_defaults(
         func=cmd_human_render
     )
+
+    pt = with_repo(sub.add_parser("pointer", help="解析対象の入口（AGENTS.md など）に貼る数行を出す・確かめる"))
+    pt.add_argument("--location", help="束の場所（既定: ATLAS_BUNDLE_LOCATION、空ならこのリポジトリのパス）")
+    pt.add_argument("--check", help="解析対象の入口ファイル。いまの数行が入っているかを調べる（書かない）")
+    pt.set_defaults(func=cmd_pointer)
 
     rv = sub.add_parser("review", help="人の確認状態（正本は review/status.review.jsonl）")
     rvs = rv.add_subparsers(dest="review_command", required=True)
