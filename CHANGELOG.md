@@ -144,6 +144,13 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Investigation runner safety and caching (#15, #16, #17, #19, #27, #37, #50, #51): with `--unit-file`, the
+  generator answers from the assembled, redacted context only, with no tools (`--tools ""`) and no `--add-dir`, so
+  it can no longer read unredacted source. A unit that finishes is committed at once, so a later unit that stops
+  and discards its partial work no longer erases earlier finished units. `claude -p` now runs in the same empty
+  directory every time (under the git common directory) with `--exclude-dynamic-system-prompt-sections` and with
+  CLAUDE.md, auto memory, git instructions and bundled skills turned off, so the prompt prefix stays the same and
+  prompt caching works.
 - `automerge.py finish` no longer treats "no check run yet" as passed, updates a branch that is behind `main`
   (required by the strict branch protection) before waiting for CI again, and stops on requested changes or
   unresolved review threads, as `docs/development-workflow.md` already stated. The whole flow is now unit-tested.

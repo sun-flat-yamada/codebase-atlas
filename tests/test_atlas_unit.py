@@ -24,7 +24,8 @@ import json, os, sys
 argv = sys.argv[1:]
 stdin = sys.stdin.read()
 with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as log:
-    log.write(json.dumps({"argv": argv, "stdin": stdin}) + "\\n")
+    log.write(json.dumps({"argv": argv, "stdin": stdin, "cwd": os.getcwd(),
+                          "no_mds": os.environ.get("CLAUDE_CODE_DISABLE_CLAUDE_MDS")}) + "\\n")
 out = os.environ.get("FAKE_OUTPUT")
 print(json.dumps({"type": "system", "subtype": "init"}))
 result = {"type": "result", "subtype": "success", "is_error": False, "result": "",
@@ -164,6 +165,12 @@ class StructuredOutputTest(UnitPipelineCase):
         [call] = self.calls()
         self.assertIn("--append-system-prompt-file", call["argv"])
         self.assertIn("--json-schema", call["argv"])
+        # 生成役は組み立てた文脈だけで答える: 道具も読ませる場所も渡さない（#15・#27・#37）
+        self.assertEqual(call["argv"][call["argv"].index("--tools") + 1], "")
+        self.assertNotIn("--add-dir", call["argv"])
+        self.assertNotIn("--allowedTools", call["argv"])
+        self.assertEqual(call["no_mds"], "1")
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")  # 終わった単位はすぐコミットする
         item_id = atlas_run.make_id("aik", "net", "module:mod/net")
         md = (self.repo / "ai-knowledge" / "items" / "net" / f"{item_id}.md").read_text("utf-8")
         meta, _ = atlas_run.front_matter(md)
@@ -264,7 +271,7 @@ class ShardUnitTest(UnitPipelineCase):
         rc, _, err = run("ask", "--repo", str(wt), "--unit-file", str(self.spec()))
         self.assertEqual(rc, 0, err)
         sh(wt, "git", "add", "-A")
-        sh(wt, "git", "commit", "-q", "-m", "unit")
+        sh(wt, "git", "commit", "-q", "--allow-empty", "-m", "unit")
         rc, _, err = run("shard", "merge", "--repo", str(self.repo))
         self.assertEqual(rc, 0, err)
         self.assertTrue((self.repo / "runs" / branch.rsplit("/", 1)[-1] / "outputs" / "mod__net.json").is_file())

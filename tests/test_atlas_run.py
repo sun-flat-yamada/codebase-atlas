@@ -433,7 +433,10 @@ class AskTest(AskCase):
         cwd = Path(got["cwd"]).resolve()
         self.assertNotEqual(cwd, self.source.resolve())
         self.assertNotEqual(cwd, self.repo.resolve())
-        self.assertTrue(cwd.name.startswith("atlas-session-"))
+        # 毎回同じ空のディレクトリ（パスが前置きに入るので、変わるとキャッシュが効かない。#17）
+        self.assertEqual(cwd, (self.source / ".git" / "atlas-work" / "cwd").resolve())
+        self.assertEqual(Path(self.ask()[1]["cwd"]).resolve(), cwd)
+        self.assertIn("--exclude-dynamic-system-prompt-sections", got["argv"])
 
     def test_api_call_uses_bare(self):
         cfg = self.repo / "atlas.config.env"

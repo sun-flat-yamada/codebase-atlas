@@ -36,7 +36,7 @@ class HumanProjectionTest(UnitPipelineCase):
         rc, _, err = self.ask(self.spec())
         self.assertEqual(rc, 0, err)
         sh(self.repo, "git", "add", "-A")
-        sh(self.repo, "git", "commit", "-q", "-m", "unit")
+        sh(self.repo, "git", "commit", "-q", "--allow-empty", "-m", "unit")
         self.item_id = atlas_run.make_id("aik", "net", "module:mod/net")
         self.fact_id = atlas_run.read_ledger(self.repo)[0]["id"]
 
