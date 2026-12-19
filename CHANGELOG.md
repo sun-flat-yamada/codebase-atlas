@@ -8,6 +8,16 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Human knowledge, ADR and Playbook for the investigation workflow (#42, #44, #45): `human-knowledge/` is
+  projected from the fact ledger by `tools/atlas_human.py` (entry, overview, one chapter per partition,
+  domain, behaviour, boundaries, configuration differences) every time items are written or shards are merged,
+  and by `atlas_run.py human render`; hand notes go in `human-knowledge/notes/`. The gate fails on a missing or
+  hand-edited chapter, an empty diagram, a fact that is not in the ledger, and on G-AIK-COVER in both
+  directions. `init` writes `00-setup/decisions.md`; `finish` records the denominator (configurations,
+  partitions, units) in `runs/<run>/denominator.json` and the finish gate fails when an item dropped since the
+  previous merged run is not named in an ADR's "分母から外す" line. `init --playbook` selects a Playbook; its
+  `gate-snippets.sh` is called the same way as in the spec workflow and the run records its name, content hash
+  and `ep`/`bnd`/`mod` counts.
 - Investigation plan (#41, #21, #22, #20): `atlas_run.py plan` keeps one machine-readable plan
   (`01-plan/plan/model.json`: partitions, hypothesised partition edges, milestones M0-M4, thresholds, budget
   shares, viewpoint priorities, units) and generates `work-plan.md`, `roadmap.md` and the plan-review
