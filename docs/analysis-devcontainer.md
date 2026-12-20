@@ -185,7 +185,9 @@ cmake -S /workspaces/work/target -B /workspaces/work/build/<構成名> -G Ninja 
 # /workspaces/work/build/<構成名>/compile_commands.json ができる
 ```
 
-Make など、ソースの中にビルドするもの（解析対象を書き換えないよう、作業フォルダに clone してからビルドする）:
+Make など、ソースの中にビルドするもの（解析対象を書き換えないよう、作業フォルダに clone してからビルドする）。
+まずドライラン（`make -n`）の出力を `compiledb` などで変換する方法を試し、足りないときだけ bear を使う
+（bear は実際にコンパイルした翻訳単位しか記録しないので、フルビルドが要る。#35）:
 
 ```bash
 git clone /workspaces/work/target /workspaces/work/checkout/<構成名>    # 解析対象からの読み取りだけ
@@ -195,6 +197,17 @@ bear --output /workspaces/work/build/<構成名>/compile_commands.json -- make <
 ```
 
 clone したものの中のパスは解析対象のパスと違うので、構成ビューでは**リポジトリからの相対パス**で突き合わせます。
+
+生成ヘッダ（CMake の生成ターゲット、Kconfig の `make prepare` などで作るもの）は、構成ビューを作る前に作っておきます。
+無いと `#include` の解決に失敗し、その翻訳単位は確定できない（UNKNOWN）として扱われます。
+
+構成ビューの正本を作る（構成ごと。[designs/configuration-views.md](designs/configuration-views.md)）:
+
+```bash
+python3 tools/atlas_view.py build --compile-commands /workspaces/work/build/<構成名> --source <断面の写し> \
+        --config <構成名> --out /workspaces/work/views      # exit 1 なら確定できない翻訳単位がある（unknown.json）
+python3 tools/atlas_view.py presence --out /workspaces/work/views --configs <構成名>... > presence.json
+```
 
 ## clangd の静的索引を作る（構成ごとに 1 回。#36）
 
