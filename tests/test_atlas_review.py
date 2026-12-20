@@ -185,6 +185,76 @@ class EvidenceTest(ReviewCase):
         self.assertEqual(atlas_review.token_hash(new, 1), atlas_review.token_hash(old, 1))
 
 
+class SymbolEvidenceTest(unittest.TestCase):
+    """記号（clangd の SymbolID）を鍵に根拠を探す（#24）。同じ宣言の行が 2 つある static 関数で確かめる。"""
+
+    OLD = [
+        "#ifdef A",
+        "static int helper(void) {",
+        "  return 1;",
+        "}",
+        "#else",
+        "static int helper(void) {",
+        "  return 2;",
+        "}",
+        "#endif",
+    ]
+    TABLE = [
+        {"id": "AAAA", "name": "helper", "def": {"path": "h.c", "line": 2}},
+        {"id": "BBBB", "name": "helper", "def": {"path": "h.c", "line": 6}},
+    ]
+
+    def facts(self) -> list[dict]:
+        refs = atlas_review.attach_symbols([{"path": "h.c", "start": 6, "end": 8}], self.TABLE)
+        return [{"id": "f1", "refs": refs, "source_commit": "old", "presence": "!A"}]
+
+    def run_hash(self, new: list[str] | None, symbols: list[dict] | None):
+        files = {"old": self.OLD, "new": new}
+        table = None if symbols is None else {s["id"]: s for s in symbols}
+        return atlas_review.evidence_hash(self.facts(), lambda c, _p: files[c], "new", table)
+
+    def test_attach_picks_the_symbol_defined_in_the_range(self):
+        self.assertEqual(
+            self.facts()[0]["refs"], [{"path": "h.c", "start": 6, "end": 8, "symbol": "BBBB", "symbol_line": 6}]
+        )
+        self.assertEqual(
+            atlas_review.attach_symbols([{"path": "h.c", "start": 3, "end": 4}], self.TABLE)[0].keys(),
+            {"path", "start", "end"},
+        )
+
+    def test_line_shift_keeps_the_hash(self):
+        new = ["// note", ""] + self.OLD
+        moved = [
+            dict(self.TABLE[0], **{"def": {"path": "h.c", "line": 4}}),
+            dict(self.TABLE[1], **{"def": {"path": "h.c", "line": 8}}),
+        ]
+        digest, trace = self.run_hash(new, moved)
+        self.assertEqual((trace[0]["state"], trace[0]["start"]), ("moved", 8))
+        self.assertEqual(digest, self.run_hash(self.OLD, self.TABLE)[0])
+
+    def test_whitespace_only_change_keeps_the_hash(self):
+        new = [ln.replace("  return 2;", "    return 2;  ") for ln in self.OLD]
+        self.assertEqual(self.run_hash(new, self.TABLE)[0], self.run_hash(self.OLD, self.TABLE)[0])
+
+    def test_body_change_is_found_by_symbol_even_with_a_twin_declaration(self):
+        new = [ln.replace("return 2;", "return 3;") for ln in self.OLD]
+        _, without = self.run_hash(new, None)
+        self.assertEqual(without[0]["state"], atlas_review.GONE)  # 宣言の行が 2 つあるので、行だけでは決められない
+        digest, trace = self.run_hash(new, self.TABLE)
+        self.assertEqual((trace[0]["state"], trace[0]["start"], trace[0]["end"]), ("changed", 6, 8))
+        self.assertNotEqual(digest, self.run_hash(self.OLD, self.TABLE)[0])
+
+    def test_removed_symbol_is_gone(self):
+        new = self.OLD[:4] + ["#else", "static int helper2(void) {", "  return 3;", "}", "#endif"]
+        _, trace = self.run_hash(new, self.TABLE[:1])
+        self.assertEqual(trace[0]["state"], atlas_review.GONE)
+
+    def test_unchanged_content_wins_over_a_stale_index(self):
+        stale = [dict(self.TABLE[1], **{"def": {"path": "h.c", "line": 1}})]
+        _, trace = self.run_hash(self.OLD, stale)
+        self.assertEqual(trace[0]["state"], "same")
+
+
 class TokenStyleTest(unittest.TestCase):
     """コメントの書き方を言語で分ける（#24）。"""
 

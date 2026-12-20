@@ -1316,13 +1316,33 @@ def latest_basis(repo: Path) -> str:
     return max(found)[1]
 
 
+SYMBOLS_ENV = "ATLAS_SYMBOLS"
+
+
+def symbol_table() -> dict[str, dict] | None:
+    """いまの断面の clangd の索引の記号（ATLAS_SYMBOLS に atlas_clangd.py symbols の出力のパス）。無ければ None。
+
+    索引は作り直せる派生物で機械ごとのパスなので、設定ファイルではなく環境変数で渡す（#24・#36）。
+    """
+    path = os.environ.get(SYMBOLS_ENV, "")
+    if not path:
+        return None
+    try:
+        lines = Path(native_path(path)).read_text(encoding="utf-8").splitlines()
+        return {s["id"]: s for s in (json.loads(x) for x in lines if x.strip())}
+    except (OSError, json.JSONDecodeError, KeyError, TypeError) as e:
+        raise InputError(f"{SYMBOLS_ENV} の記号の一覧が読めません: {path}: {e}") from e
+
+
 def unit_current(repo: Path, cfg: dict[str, str], commit: str) -> dict[str, dict]:
     facts, items = read_ledger(repo), read_items(repo)
     read = source_reader(cfg)
+    symbols = symbol_table()
     out = {}
     for u in review_units(repo):
         fs, versions = unit_facts(repo, u["id"], facts, items)
-        out[u["id"]] = {"evidence_hash": atlas_review.evidence_hash(fs, read, commit)[0], "item_versions": versions}
+        digest = atlas_review.evidence_hash(fs, read, commit, symbols)[0]
+        out[u["id"]] = {"evidence_hash": digest, "item_versions": versions}
     return out
 
 
@@ -1929,6 +1949,10 @@ def write_unit_outputs(repo: Path, branch: str, spec: dict, output: dict, view_r
     out_path = (base / "outputs" if in_shard else run_dir / "outputs") / f"{name}.json"
     write_json(out_path, output)
     facts = atlas_unit.build_facts(output, spec, view_root, source_commit, make_id)
+    table = symbol_table()
+    if table is not None:  # 根拠に記号の ID を添える（行がずれた先を記号で探せるように。#24）
+        for f in facts:
+            atlas_review.attach_symbols(f["refs"], list(table.values()))
     if in_shard:
         f = base / "facts" / f"{name}.jsonl"
         f.parent.mkdir(parents=True, exist_ok=True)

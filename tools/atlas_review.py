@@ -349,13 +349,63 @@ def locate(
     return GONE, 0, 0
 
 
+def attach_symbols(refs: list[dict], table: list[dict]) -> list[dict]:
+    """根拠の範囲に、その中で定義される最初の記号の ID（clangd の SymbolID。USR から作る）を添える（#24）。
+
+    table は tools/atlas_clangd.py symbols の出力（事実を作った断面の索引）。範囲の中に定義が無ければ添えない。
+    同じ名前のオーバーロードやファイルごとの static も ID が違うので、行がずれた先を名前でなく記号で探せる。
+    """
+    by_path: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    for sym in table:
+        where = sym.get("def")
+        if where:
+            by_path[where["path"]].append((where["line"], sym["id"]))
+    for defs in by_path.values():
+        defs.sort()
+    for ref in refs:
+        hit = next(((ln, sid) for ln, sid in by_path.get(ref["path"], []) if ref["start"] <= ln <= ref["end"]), None)
+        if hit:
+            ref["symbol"], ref["symbol_line"] = hit[1], hit[0]
+    return refs
+
+
+def locate_by_symbol(
+    old: list[str], start: int, new: list[str] | None, path: str, ref: dict, symbols: dict[str, dict]
+) -> tuple[str, int, int] | None:
+    """記号の ID で範囲を探す。記号の無い根拠なら None（ほかの探し方に任せる）。
+
+    記号がいまの索引に無い・別のファイルへ移ったときは gone（根拠が消えた）。
+    あれば、定義の行のずれだけ範囲をずらして比べる。
+    """
+    sid = ref.get("symbol")
+    if not sid or new is None:
+        return None
+    sym = symbols.get(sid)
+    where = (sym or {}).get("def")
+    if not where or where["path"] != path:
+        return GONE, 0, 0
+    s = start + where["line"] - int(ref.get("symbol_line", start))
+    n = len(old)
+    if s < 1 or s + n - 1 > len(new):
+        return GONE, 0, 0
+    if token_hash(new[s - 1 : s - 1 + n], s, path) == token_hash(old, start, path):
+        return ("same" if s == start else "moved"), s, s + n - 1
+    return "changed", s, s + n - 1
+
+
 def evidence_hash(
-    facts: list[dict], read: Callable[[str, str], list[str] | None], commit: str
+    facts: list[dict],
+    read: Callable[[str, str], list[str] | None],
+    commit: str,
+    symbols: dict[str, dict] | None = None,
 ) -> tuple[str, list[dict]]:
     """単位の根拠のハッシュ（コード側）。read(commit, path) は解析対象のある断面のファイルの行（無ければ None）。
 
     事実ごとに、事実を作った断面（source_commit）の範囲を、commit の断面で探してトークンのハッシュを取る。
     行がずれただけならハッシュは変わらない。presence の条件も入れる。
+    symbols（commit の断面の索引の記号。ID → 記号）があり、根拠に記号の ID が添えてあれば、中身が同じ範囲を
+    見つけられなかったときに、宣言の行ではなく記号で探す（宣言の行が同じ範囲が複数ある・宣言の行そのものが
+    変わったとき。#24）。中身が同じ範囲が見つかれば、記号は使わない（索引が古くても誤らない）。
     """
     rows, trace = [], []
     current: dict[
@@ -371,6 +421,8 @@ def evidence_hash(
                 current[path] = (lines, line_tokens(lines, path) if lines is not None else None)
             new, new_lines = current[path]
             state, s, e = locate(old, ref["start"], new, path, new_lines)
+            if state not in ("same", "moved") and symbols is not None:
+                state, s, e = locate_by_symbol(old, ref["start"], new, path, ref, symbols) or (state, s, e)
             if state == GONE:
                 digest = GONE
             else:
