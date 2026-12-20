@@ -19,6 +19,10 @@ ARG TS_LANGUAGE_SERVER_VERSION=6.1.0
 ARG UV_VERSION=0.14.0
 # gitleaks: 調査ランナーが送る文脈と束に入れる成果物の秘密情報の検査（#27）。無いと送らずに止まる。
 ARG GITLEAKS_VERSION=8.28.0
+# clangd-indexer: 構成ごとに 1 回だけ静的索引を作る（#36）。Ubuntu の clang-tools には入っていないので、
+# clangd の公式リリースの配布物を、LLVM と同じ版・チェックサムを固定して入れる。配布物は x86-64 だけ。
+ARG CLANGD_INDEXER_VERSION=18.1.3
+ARG CLANGD_INDEXER_SHA256=b590fcda6d3c377e083034ef594b738e0398bc5769d4c647e8790c807c50551d
 # graphify は tools/atlas_graph.py の GRAPHIFY_TESTED_REF と同じコミット（tests/test_devcontainer.py が突き合わせる）。
 ARG GRAPHIFY_REF=14f35e381cab8d0ae10824a336114a907c288146
 ARG USERNAME=atlas
@@ -96,6 +100,21 @@ RUN set -eu; \
     grep " ${file}\$" "gitleaks_${GITLEAKS_VERSION}_checksums.txt" | sha256sum -c -; \
     tar -xzf "${file}" gitleaks; \
     install -m 0755 gitleaks /usr/local/bin/gitleaks; \
+    cd /; rm -rf "$tmp"
+
+# ---- clangd-indexer（静的索引。#36）----------------------------------------------
+# 入れるのは clangd-indexer だけ。常駐の clangd-index-server は入れない（常駐サービスを持ち込まない。
+# 1 台の中では、索引のファイルを tools/atlas_clangd.py query が clangd --index-file で読む）。
+# 配布物が x86-64 だけなので、arm64 では入れず、atlas-verify-tools が「この機械では使えない」と表示する。
+RUN set -eu; \
+    if [ "$(dpkg --print-architecture)" != amd64 ]; then echo "clangd-indexer: x86-64 only, skipped"; exit 0; fi; \
+    file="clangd_indexing_tools-linux-${CLANGD_INDEXER_VERSION}.zip"; \
+    tmp="$(mktemp -d)"; cd "$tmp"; \
+    curl -fsSLO "https://github.com/clangd/clangd/releases/download/${CLANGD_INDEXER_VERSION}/${file}"; \
+    echo "${CLANGD_INDEXER_SHA256}  ${file}" | sha256sum -c -; \
+    python3 -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract(sys.argv[2], '.')" \
+      "${file}" "clangd_${CLANGD_INDEXER_VERSION}/bin/clangd-indexer"; \
+    install -m 0755 "clangd_${CLANGD_INDEXER_VERSION}/bin/clangd-indexer" /usr/local/bin/clangd-indexer; \
     cd /; rm -rf "$tmp"
 
 # ---- 作業ユーザー -----------------------------------------------------------
