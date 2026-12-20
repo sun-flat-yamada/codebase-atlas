@@ -55,10 +55,22 @@ class DevcontainerTest(unittest.TestCase):
             "TS_LANGUAGE_SERVER_VERSION",
             "UV_VERSION",
             "GITLEAKS_VERSION",
+            "CLANGD_INDEXER_VERSION",
         ):
             with self.subTest(name=name):
                 value = _arg(name)
                 self.assertRegex(value, r"^\d+(\.\d+)*$", f"{name} は版番号で固定する（latest などにしない）")
+
+    def test_clangd_indexer_matches_llvm_and_is_checked(self) -> None:
+        # #36: 索引の形式は clangd の版に依る。clangd と同じ主版の clangd-indexer を、チェックサムで固定する。
+        self.assertEqual(_arg("CLANGD_INDEXER_VERSION").split(".")[0], _arg("LLVM_VERSION"))
+        self.assertRegex(_arg("CLANGD_INDEXER_SHA256"), r"^[0-9a-f]{64}$")
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        self.assertIn("sha256sum -c -", text.split("CLANGD_INDEXER_SHA256}", 1)[1].split("\n\n", 1)[0])
+        self.assertNotIn("/usr/local/bin/clangd-index-server", text)  # 常駐サーバーは入れない
+        verify = VERIFY.read_text(encoding="utf-8")
+        self.assertIn("clangd-indexer", verify)
+        self.assertIn("--index-file=", verify)
 
     def test_remote_user_matches_image_user(self) -> None:
         config = _load_jsonc(CONFIG)
