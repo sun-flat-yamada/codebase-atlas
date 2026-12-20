@@ -27,6 +27,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
 
+import atlas_c4
 import atlas_plan
 import atlas_review
 import atlas_unit
@@ -43,7 +44,7 @@ BOUNDARIES = f"{HUMAN_DIR}/05-boundaries.md"
 CONFIGURATIONS = f"{HUMAN_DIR}/06-configurations.md"
 REF_RE = re.compile(r"\[\[([A-Z]+-[a-z0-9][a-z0-9.-]*)\]\]")
 MERMAID_RE = re.compile(r"```mermaid\n(.*?)```", re.S)
-ID_HASH_LEN = 10
+ID_HASH_LEN = atlas_c4.ID_HASH_LEN
 
 # 章ごとに載せる事実の種類（atlas_unit.CLAIM_KINDS）
 DOMAIN_KINDS = ("responsibility", "invariant")
@@ -51,10 +52,7 @@ BEHAVIOR_KINDS = ("flow",)
 BOUNDARY_KINDS = ("api", "dependency")
 
 
-def id_part(ident: str) -> str:
-    """ID（<種類>-<区画>-<ハッシュ 10 桁>）から区画を取り出す。"""
-    head, _, rest = ident.partition("-")
-    return rest[: -(ID_HASH_LEN + 1)] if len(rest) > ID_HASH_LEN + 1 else "all"
+id_part = atlas_c4.id_part  # 区画の取り出し方は 1 か所（atlas_c4）
 
 
 def config_names(lock: object) -> list[str]:
@@ -161,11 +159,13 @@ def render(
     part_edges: Counter,
     make_id: Callable[[str, str, str], str],
     states: dict[str, str] | None = None,
+    units: list[dict] | None = None,
 ) -> dict[str, str]:
     """台帳の事実・AI 用の項目・計画の正本から、人間用の章を決定的に作る（パス → 中身）。
 
     items: ``{"id", "part", "title", "summary", "type", "presence", "derived_from", "path"}`` の list。
     states: 項目 ID → 人の確認状態（review/states.json の items）。None なら確認状態を出さない。
+    units: 確認の単位（review/units.jsonl）。``c4`` を持つ単位を C4 のモデルの要素に結ぶ。
     """
     # 古い記録や手で足した事実にも欄をそろえる（種類が無ければ note）。
     fstates = atlas_review.fact_states(items, states) if states is not None else {}
@@ -180,6 +180,7 @@ def render(
     )
     items = sorted(items, key=lambda i: (i["part"], i["id"]))
     parts = sorted({i["part"] for i in items} | {id_part(f["id"]) for f in facts})
+    c4 = atlas_c4.build(model, facts, items, part_edges, units)  # 全体像と外部境界の図の正本（#118）
     planned = {p["id"]: p for p in (model or {}).get("partitions", [])}
     facts_of = {p: [f for f in facts if id_part(f["id"]) == p] for p in parts}
     items_of = {p: [i for i in items if i["part"] == p] for p in parts}
@@ -209,7 +210,7 @@ def render(
     lines = chapter(make_id, OVERVIEW, "all", "全体像", [])
     lines += ["区画ごとの項目と事実の数。各区画の章に、根拠（path:行）つきの事実がある。", ""]
     container = ["flowchart TB", '  sys["対象システム"]']
-    for part in sorted(set(parts) | set(planned)):
+    for part in atlas_c4.partitions_of(c4):
         label = f"{part}（項目 {len(items_of.get(part, []))}・事実 {len(facts_of.get(part, []))}）"
         container.append(f'  sys --- {atlas_plan.mermaid_id(part)}["{atlas_plan.mermaid_label(label)}"]')
     lines += mermaid("\n".join(container))
@@ -235,7 +236,7 @@ def render(
         atlas_plan.domain_diagram(domain) if domain.get("concepts") else "",
     )
     out[BEHAVIOR] = thematic(make_id, BEHAVIOR, "振る舞い", "処理の流れについての事実。", facts, BEHAVIOR_KINDS)
-    boundaries = (model or {}).get("boundaries", [])
+    boundaries = atlas_c4.boundaries_of(c4)
     out[BOUNDARIES] = thematic(
         make_id,
         BOUNDARIES,
@@ -287,6 +288,13 @@ def render(
         "5. [外部境界](05-boundaries.md)",
         "6. [構成の違い](06-configurations.md)",
         "",
+        "全体像と外部境界の図は C4 のモデル（c4/model.json・Structurizr DSL の c4/workspace.dsl）から作る。"
+        + (
+            f"根拠の事実が無い要素: {', '.join(c4['unsupported'])}"
+            if c4["unsupported"]
+            else "どの要素にも根拠の事実がある。"
+        ),
+        "",
         "## 読み方",
         "",
         "- 各事実の末尾の [[F-…]] は台帳の ID、[[AIK-…]] は AI 用の項目の ID。根拠は（path:開始-終了）。",
@@ -302,6 +310,7 @@ def render(
         ),
     ]
     out[ENTRY] = finish(lines)
+    out.update(atlas_c4.render_files(c4))  # 図の正本も同じ投影として書く（手で直さない。#118）
     return out
 
 

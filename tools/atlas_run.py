@@ -68,6 +68,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import atlas_c4  # noqa: E402
 import atlas_campaign  # noqa: E402
 import atlas_deliver  # noqa: E402
 import atlas_graph  # noqa: E402
@@ -1290,7 +1291,9 @@ def rendered_human(repo: Path) -> dict[str, str]:
     _, part_edges = read_graph_summary(repo)
     facts = with_verify_state(repo, read_ledger(repo))
     states = json.loads(rendered_review_states(repo)[REVIEW_STATES_JSON])["items"]  # 確認状態を添える（#113）
-    return atlas_human.render(facts, read_items(repo), model, lock_configs(repo), part_edges, make_id, states)
+    return atlas_human.render(
+        facts, read_items(repo), model, lock_configs(repo), part_edges, make_id, states, review_units(repo)
+    )
 
 
 def with_verify_state(repo: Path, facts: list[dict]) -> list[dict]:
@@ -1330,8 +1333,10 @@ def human_on_disk(repo: Path) -> dict[str, str]:
     root = repo / atlas_human.HUMAN_DIR
     return {
         p.relative_to(repo).as_posix(): p.read_text(encoding="utf-8")
-        for p in sorted(root.rglob("*.md"))
-        if not p.relative_to(repo).as_posix().startswith(atlas_human.NOTES_DIR)
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+        and (p.suffix == ".md" or p.relative_to(repo).as_posix().startswith(atlas_c4.C4_DIR + "/"))
+        and not p.relative_to(repo).as_posix().startswith(atlas_human.NOTES_DIR)
     }
 
 

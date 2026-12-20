@@ -67,7 +67,7 @@ flowchart TB
 | 外部とのインターフェース | 他システムへの送信・公開 API | API の定義・通信の箇所 |
 | 設計の判断 | ADR 1 件 | ADR・設計判断の記録 |
 | 構成 | `cfg-standard` | `configurations.md` |
-| 構造のビュー | C4 のコンテナ・コンポーネント | アーキテクチャの節 |
+| 構造のビュー | C4 のコンテナ・コンポーネント | `human-knowledge/c4/model.json`（単位の `c4` に要素の ID。#118） |
 
 - 各単位は永続 ID（例: `UNIT-bc-payment`、`UNIT-term-credit-limit`）を持つ。
 - AI 用・人間用の各項目は、所属する単位を front-matter の `units:` に持つ（1 項目が複数の単位に属してもよい）。
