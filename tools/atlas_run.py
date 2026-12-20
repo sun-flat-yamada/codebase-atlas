@@ -37,6 +37,7 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
   gate          調査用のゲート（milestone・finish・resume の 2 層。milestone・finish・resume も先に走らせる。#37）
   plan          調査計画（init・sync-units・sample・render・measure。正本は 01-plan/plan/model.json。#41 ほか）
   human         人間用ナレッジ（render: 台帳から章を作り直す。項目を書くたびにも作る。#42）
+  skills        区画ごとの Agent Skills を項目から作り直す（ATLAS_SKILLS=on のとき。既定は off。#117）
   pointer       解析対象の入口に貼る数行（束の場所と使い方だけ。正本は写さない。#12 D21）を出す・確かめる
   review        人の確認状態（record・audit・check・states・map。正本は review/status.review.jsonl。#38・#25・#24・#26）
 
@@ -69,6 +70,7 @@ import atlas_graph  # noqa: E402
 import atlas_human  # noqa: E402
 import atlas_plan  # noqa: E402
 import atlas_review  # noqa: E402
+import atlas_skills  # noqa: E402
 import atlas_unit  # noqa: E402
 from atlas_graph import native_path, read_gate_config  # noqa: E402
 
@@ -640,6 +642,11 @@ ATLAS_MAX_TRIES=3
 ATLAS_VERIFY=required
 # AI 用の入口（ai-knowledge/AGENTS.md）の行数の上限（G-AIK-SIZE）。
 ATLAS_ENTRY_MAX_LINES=150
+# 区画ごとの Agent Skills（ai-knowledge/skills/<名前>/SKILL.md）も作るか（on か off。#117・D25）。
+# 既定は off。効果は固定の題材の A/B（tools/atlas_ab.py）で確かめてから on にする。
+ATLAS_SKILLS=off
+# 1 つの SKILL.md の行数の上限（G-AIK-SKILLS）。超えたら区画を分ける。
+ATLAS_SKILL_MAX_LINES=200
 # 解析対象の入口ファイル（AGENTS.md など）に貼る数行（pointer）に書く束の場所（空なら codebase-atlas。#65）。
 ATLAS_BUNDLE_LOCATION=
 # 使う Playbook（playbooks/<名前>/ か、そのディレクトリのパス。空なら使わない。#45）。
@@ -1129,6 +1136,11 @@ def render_ai_entry(repo: Path) -> str:
         "- 確認状態は ../review/states.json。withheld（否認）の項目は使わない。",
         "- 未確認・要再確認の項目は、根拠（path:行）のコードで裏を取ってから使い、使った単位を PR の説明に書く。",
         "- presence（構成の条件）がある項目は、その構成でだけ成り立つ。〔高影響〕は検証範囲の外では言い切らない。",
+        *(
+            ["- 区画ごとの Agent Skills は skills/<名前>/SKILL.md（作業に合う区画だけを読む）。"]
+            if skills_on(repo)
+            else []
+        ),
         "",
         "## 区画",
         "",
@@ -1150,6 +1162,8 @@ def rebuild_index(repo: Path) -> None:
     for p in sorted(ai_root.rglob("*")):
         if not p.is_file() or p.name in ("index.json", ".gitkeep", "AGENTS.md"):
             continue
+        if p.relative_to(repo).as_posix().startswith(atlas_skills.SKILLS_DIR + "/"):
+            continue  # Skills は項目からの投影で、一覧には入れない
         entry: dict[str, object] = {"path": p.relative_to(ai_root).as_posix(), "sha256": sha256_file(p)}
         if p.suffix == ".md":
             meta, _ = front_matter(p.read_text(encoding="utf-8"))
@@ -1158,6 +1172,54 @@ def rebuild_index(repo: Path) -> None:
                     entry[key] = meta[key]
         index.append(entry)
     write_json(ai_root / "index.json", index)
+    write_skills(repo)
+
+
+# ---- Agent Skills（#117・D25） --------------------------------------------------------------------
+
+
+def skills_on(repo: Path) -> bool:
+    cfg = read_gate_config(repo / CONFIG_FILE) if (repo / CONFIG_FILE).is_file() else {}
+    return cfg.get("ATLAS_SKILLS", "off") == "on"
+
+
+def rendered_skills(repo: Path) -> dict[str, str]:
+    cfg = read_gate_config(repo / CONFIG_FILE) if (repo / CONFIG_FILE).is_file() else {}
+    states = json.loads(rendered_review_states(repo)[REVIEW_STATES_JSON])["items"]
+    return atlas_skills.render(cfg.get("ATLAS_NAME", ""), read_items(repo), states)
+
+
+def skills_on_disk(repo: Path) -> dict[str, str]:
+    root = repo / atlas_skills.SKILLS_DIR
+    return {p.relative_to(repo).as_posix(): p.read_text(encoding="utf-8") for p in sorted(root.rglob("SKILL.md"))}
+
+
+def write_skills(repo: Path) -> None:
+    """ATLAS_SKILLS=on のとき、項目と確認状態から Skills を作り直す。off のときは触らない。"""
+    if not skills_on(repo):
+        return
+    root = repo / atlas_skills.SKILLS_DIR
+    if root.is_dir():
+        shutil.rmtree(root)
+    for rel, text in rendered_skills(repo).items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text, encoding="utf-8", newline="\n")
+
+
+def skills_problems(repo: Path, cfg: dict[str, str]) -> list[str]:
+    if cfg.get("ATLAS_SKILLS", "off") != "on":
+        return []
+    limit = int(cfg.get("ATLAS_SKILL_MAX_LINES", "200"))
+    return atlas_skills.problems(skills_on_disk(repo), rendered_skills(repo), limit)
+
+
+def cmd_skills(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    if not skills_on(repo):
+        raise InputError(f"{CONFIG_FILE} の ATLAS_SKILLS が on ではありません（既定は off。#117）")
+    write_skills(repo)
+    print(f"wrote {atlas_skills.SKILLS_DIR}/（{len(rendered_skills(repo))} 区画）")
+    return 0
 
 
 # ---- 人間用ナレッジ（#42） ---------------------------------------------------------------------
@@ -1385,6 +1447,7 @@ def write_review_states(repo: Path) -> None:
     for rel, text in rendered_review_states(repo).items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text, encoding="utf-8", newline="\n")
+    write_skills(repo)  # 確認状態が変わると Skills の表（否認を外す）も変わる
 
 
 def review_base_text(repo: Path, base: str) -> str | None:
@@ -3023,6 +3086,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
     problems += atlas_plan.plan_problems(repo, rendered_plan(repo))  # 計画の正本は 1 つ（#41）
     problems += human_problems(repo)  # 人間用は台帳からの投影で、AI 用と一致する（#42・G-AIK-COVER）
     problems += review_problems(repo, cfg)  # 確認の台帳は追記だけで、表示と合う（#25・#38）
+    problems += skills_problems(repo, cfg)  # Skills は項目からの投影で、形と大きさの上限に収まる（#117）
     run_json = repo / "runs" / run_id(branch) / "run.json"
     snapshot = json.loads(run_json.read_text(encoding="utf-8")).get("source_commit", "") if run_json.is_file() else ""
     source = Path(native_path(cfg["SOURCE_PATH"]))
@@ -3764,6 +3828,10 @@ def build_parser() -> argparse.ArgumentParser:
     sy = with_repo(sub.add_parser("sync", help="解析対象の新しいコードを元のブランチから本線へ取り込む"))
     sy.add_argument("--branch", help="取り込む元のブランチ（既定: ATLAS_SOURCE_BRANCH）")
     sy.set_defaults(func=cmd_sync)
+
+    with_repo(
+        sub.add_parser("skills", help="区画ごとの Agent Skills を作り直す（ATLAS_SKILLS=on のとき。#117）")
+    ).set_defaults(func=cmd_skills)
 
     pt = with_repo(sub.add_parser("pointer", help="解析対象の入口（AGENTS.md など）に貼る数行を出す・確かめる"))
     pt.add_argument("--location", help="束の場所（既定: ATLAS_BUNDLE_LOCATION、空ならこのリポジトリのパス）")
