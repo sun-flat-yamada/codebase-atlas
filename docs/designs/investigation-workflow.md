@@ -336,6 +336,7 @@ Playbook が仕様生成ワークフローの `00-ingestion/gate-config.env` か
 | 節目（続き） | 人間用の章が台帳からの投影と合い、AI 用と両向きで一致する（`G-AIK-COVER`。#42） |
 | 節目（続き） | 高影響の宣言（全称・唯一・不在・外部との境界）に検証範囲がある（`G-INDEP`。#47・[IV-1](../investigation/rules.md)） |
 | 完了（続き） | 高影響の宣言の単位が検証役に合格している（`ATLAS_VERIFY=optional` でも。#47） |
+| 節目（続き） | `ATLAS_SKILLS=on` のとき、区画ごとの Agent Skills（`ai-knowledge/skills/<名前>/SKILL.md`）が項目と確認状態からの投影と合い、name・description が Skills の形に、行数が `ATLAS_SKILL_MAX_LINES` に収まる（`G-AIK-SKILLS`。#117） |
 | 節目（続き） | 確認の台帳（`review/status.review.jsonl`）が検証に合い、表示（`review/states.*`）と合う（#25・#38。[review-status-and-audit.md](review-status-and-audit.md) の「実装」） |
 | 完了（`finish`。explore・update・audit） | 節目の検査に加えて、計画の単位（`01-plan/units/*.json`）がすべて終わっている（生成と検証役の合格。`ATLAS_VERIFY=optional` なら生成まで）か保留としてキューにあること、判断待ちが 0 件 |
 | 完了（`finish`。すべての種類） | 前の走行より減った分母（構成・区画・単位）に ADR がある（#44） |
@@ -359,6 +360,7 @@ Playbook が仕様生成ワークフローの `00-ingestion/gate-config.env` か
 |----------|----------|
 | `atlas_run.py pointer [--location <URL かパス>]` | 解析対象の入口に貼る数行を出す（場所の既定は `ATLAS_BUNDLE_LOCATION`、空なら同じリポジトリの `codebase-atlas`） |
 | `atlas_run.py pointer --check <解析対象の入口ファイル>` | いまの数行がそのまま入っているかを調べる（書かない。無いか古ければ exit 1。`--check` は何度でも指定できる）。`AGENTS.md` を調べるとき、同じ所に `CLAUDE.md`（か `.claude/CLAUDE.md`）があって数行も `@AGENTS.md` の取り込みも無ければ、Claude Code には届かないとして exit 1（Claude Code は `CLAUDE.md` があると既定で `AGENTS.md` を読まない。#13） |
+| `atlas_run.py skills` | 区画ごとの Agent Skills を、項目（ID・表題・presence）と確認状態から決定的に作り直す。否認の項目は載せず、項目の本体へのパスだけを書く。既定は作らない（`ATLAS_SKILLS=off`。#117・#12 D25）。on のときは項目や確認状態を書くたびにも作り直す。解析対象の `.claude/skills/` などへ置く（写す・リンクを張る）かは人が決める（走行は `codebase-atlas/` の外を変えない） |
 
 - 貼るのは解析対象のチームの PR で、機構はチームの入口ファイルを書き換えない。数行には断面を入れないので、初回の 1 回だけで済む。
 - 束の中身を解析対象に写さないのは、正本と確認状態を 1 か所に保つため、また大きな指示ファイルは費用を増やすだけという評価があるため
