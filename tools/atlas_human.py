@@ -28,6 +28,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 
 import atlas_c4
+import atlas_ops
 import atlas_plan
 import atlas_review
 import atlas_unit
@@ -160,12 +161,14 @@ def render(
     make_id: Callable[[str, str, str], str],
     states: dict[str, str] | None = None,
     units: list[dict] | None = None,
+    operations: dict[str, dict] | None = None,
 ) -> dict[str, str]:
     """台帳の事実・AI 用の項目・計画の正本から、人間用の章を決定的に作る（パス → 中身）。
 
     items: ``{"id", "part", "title", "summary", "type", "presence", "derived_from", "path"}`` の list。
     states: 項目 ID → 人の確認状態（review/states.json の items）。None なら確認状態を出さない。
     units: 確認の単位（review/units.jsonl）。``c4`` を持つ単位を C4 のモデルの要素に結ぶ。
+    operations: 人・運用由来の事実（atlas_ops.fold の結果）。あれば運用の章を作る（#119）。
     """
     # 古い記録や手で足した事実にも欄をそろえる（種類が無ければ note）。
     fstates = atlas_review.fact_states(items, states) if states is not None else {}
@@ -287,6 +290,7 @@ def render(
         "4. [振る舞い](04-behavior.md)",
         "5. [外部境界](05-boundaries.md)",
         "6. [構成の違い](06-configurations.md)",
+        *(["7. [運用](07-operations.md)（人・運用由来の根拠）"] if operations else []),
         "",
         "全体像と外部境界の図は C4 のモデル（c4/model.json・Structurizr DSL の c4/workspace.dsl）から作る。"
         + (
@@ -310,6 +314,10 @@ def render(
         ),
     ]
     out[ENTRY] = finish(lines)
+    if operations:
+        out[atlas_ops.CHAPTER] = atlas_ops.render_chapter(
+            operations, chapter(make_id, atlas_ops.CHAPTER, "all", "運用", [])
+        )
     out.update(atlas_c4.render_files(c4))  # 図の正本も同じ投影として書く（手で直さない。#118）
     return out
 
