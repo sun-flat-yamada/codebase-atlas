@@ -672,6 +672,67 @@ def map_changes(
     return {"units": units, "not_in_bundle": [p for p in added if p not in known and p not in moved_to]}
 
 
+def update_worklist(
+    changed: dict[str, set[int]],
+    added: list[str],
+    renames: list[tuple[str, str]],
+    facts: list[dict],
+    specs: list[dict],
+    referrers: dict[str, set[str]] | None = None,
+) -> dict:
+    """差分更新の作業リスト（#112）: 作り直す生成の単位と、その理由。同じ差分と同じ計画からは同じ一覧。
+
+    - 単位の定義の根拠の範囲（sources）が変わった行を含む、またはその名前が変わった
+    - 単位の事実の根拠が変わった（直接）・名前が変わった（移動）・根拠のファイルを参照するファイルが変わった（被参照）
+    - 下位の単位（depends_on）が作り直しになった（入力指紋が変わるので、上位もたどる）
+    まだどの単位の根拠にもなっていない新しいファイルは、別に出す（計画に足すかは人が決める）。
+    作業リストに入っても、入力指紋が前回と同じ単位は ask が呼ばずに通す（#14）。
+    """
+    moved = dict(renames or [])
+    near: set[str] = set()
+    for path in changed:
+        near |= (referrers or {}).get(path, set())
+    reasons: dict[str, set[str]] = defaultdict(set)
+    known = set()
+
+    def overlaps(ref: dict) -> bool:
+        return any(int(ref["start"]) <= n <= int(ref["end"]) for n in changed.get(ref["path"], set()))
+
+    for spec in specs:
+        for src in spec.get("sources", []):
+            known.add(src["path"])
+            if overlaps(src):
+                reasons[spec["unit"]].add(f"範囲が変わった: {src['path']}:{src['start']}-{src['end']}")
+            elif src["path"] in moved:
+                reasons[spec["unit"]].add(f"名前が変わった: {src['path']} → {moved[src['path']]}")
+    for f in facts:
+        for ref in f.get("refs", []):
+            known.add(ref["path"])
+            if not f.get("unit"):
+                continue
+            if overlaps(ref):
+                reasons[f["unit"]].add(f"根拠が変わった: {ref['path']}:{ref['start']}-{ref['end']}")
+            elif ref["path"] in moved:
+                reasons[f["unit"]].add(f"根拠の名前が変わった: {ref['path']} → {moved[ref['path']]}")
+            elif ref["path"] in near:
+                reasons[f["unit"]].add(f"根拠を参照するファイルが変わった: {ref['path']}")
+    planned = {s["unit"] for s in specs}
+    parents: dict[str, set[str]] = defaultdict(set)
+    for spec in specs:
+        for dep in spec.get("depends_on", []):
+            parents[dep].add(spec["unit"])
+    queue = sorted(reasons)
+    while queue:
+        unit = queue.pop(0)
+        for parent in sorted(parents.get(unit, set())):
+            if parent not in reasons:
+                queue.append(parent)
+            reasons[parent].add(f"下位の単位を作り直す: {unit}")
+    units = [{"unit": u, "planned": u in planned, "reasons": sorted(reasons[u])} for u in sorted(reasons)]
+    moved_to = set(moved.values())
+    return {"units": units, "not_in_bundle": sorted(p for p in added if p not in known and p not in moved_to)}
+
+
 def render_map(result: dict) -> str:
     lines = ["確認をお願いしたい単位（変更の行に根拠を持つもの）:", ""]
     if not result["units"]:
