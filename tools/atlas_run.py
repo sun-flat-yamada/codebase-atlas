@@ -105,6 +105,8 @@ FORMATS_ROOT = Path(__file__).resolve().parent.parent / "formats"  # 納品用�
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHARD_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 DEFAULT_MAINLINE_PATHS = "review/ queue/ tool/"  # codebase-atlas/ からの相対
+# 確認状態から作る投影。確認の記録（review/status.review.jsonl）と同じコミットでなら本線に直接積める（#113・#117）
+REVIEW_PROJECTIONS = ("human-knowledge/", "ai-knowledge/skills/")
 DEFAULT_ALLOWED_TOOLS = "Read Grep Glob"
 MERGE_MESSAGE_RE = re.compile(r"^atlas: ((milestone|finish) run/[a-z0-9-]+/|sync )")
 UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
@@ -548,7 +550,11 @@ def mainline_violations(repo: Path, cfg: dict[str, str]) -> list[str]:
                 problems.append(f"{sha[:7]} 解析用ブランチ以外からのマージ: {subject}")
             continue
         files = git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", sha).splitlines()
-        bad = [f for f in files if not any(f.startswith(p) for p in allowed)]
+        ok = list(allowed)
+        if f"{ATLAS_DIR}/{atlas_review.STATUS_FILE}" in files:
+            # 確認を記録したコミットは、確認状態から作る投影（人間用の印・Skills）の作り直しも持てる（#113・#117）
+            ok += [f"{ATLAS_DIR}/{p}" for p in REVIEW_PROJECTIONS]
+        bad = [f for f in files if not any(f.startswith(p) for p in ok)]
         if bad:
             problems.append(f"{sha[:7]} 本線への直接のコミット（{', '.join(bad[:5])}）: {subject}")
     return problems

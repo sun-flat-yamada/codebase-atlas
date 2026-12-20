@@ -139,6 +139,27 @@ class LedgerTest(ReviewCase):
         self.assertIn("確認台帳", out)
         self.assertIn("消えたか書き換わりました", out)
 
+    def test_review_projections_ride_with_a_review_on_the_mainline(self):
+        """確認の記録と同じコミットなら、人間用の印と Skills の作り直しを本線に積める（#113・#117）。"""
+        self.record()
+        path = self.repo / atlas_review.STATUS_FILE
+        text = path.read_text("utf-8")
+        sh(self.repo, "git", "stash", "-q", "-u")
+        self.assertEqual(run("abandon", "--repo", str(self.repo), "--reason", "test")[0], 0)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        chapter = self.repo / "human-knowledge" / "README.md"
+        chapter.parent.mkdir(parents=True, exist_ok=True)
+        chapter.write_text("確認状態の印\n", encoding="utf-8")
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "review: confirm")
+        self.assertEqual(run("check-mainline", "--repo", str(self.repo))[0], 0)
+        chapter.write_text("確認なしで直した\n", encoding="utf-8")
+        sh(self.repo, "git", "commit", "-q", "-am", "edit human")
+        rc, out, _ = run("check-mainline", "--repo", str(self.repo))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("human-knowledge/README.md", out)
+
     def test_unreadable_base_fails_closed(self):
         self.record()
         rc, out, _ = self.rv("check", "--base", "0" * 40)

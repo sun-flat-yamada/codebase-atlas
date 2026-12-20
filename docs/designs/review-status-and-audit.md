@@ -328,7 +328,7 @@ flowchart LR
 | `review states` | 台帳から表示（`review/states.json`・`review/states.md`）を作り直す |
 | `review map` | 変更の差分から、確認をお願いする単位を決定的に出す（PR のコメントの元） |
 
-台帳と表示は `review/` にあるので、人の確認は本線に直接積める（本線に許すパス）。
+台帳と表示は `review/` にあるので、人の確認は本線に直接積める（本線に許すパス）。確認状態から作る投影（人間用の章の印 `human-knowledge/`、Agent Skills `ai-knowledge/skills/`）も、確認の記録（`review/status.review.jsonl`）を変えたのと同じコミットでなら本線に積める（`check-mainline`。#113・#117）。
 
 - **検証器（#25）**: 1 行ごとの形（標準ライブラリで要る範囲だけ実装した検査）、`statement_id` が中身のハッシュと合う（書き換えの検出）、
   基準のコミット（解析用ブランチでは本線、本線では HEAD）にあった記録が `statement_id` の集合として変わらず残る（並行の追記で順番が
