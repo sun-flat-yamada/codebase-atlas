@@ -1,0 +1,123 @@
+# codebase-atlas: 変更開発での確認（#115）
+#
+# 写し方: 解析対象のリポジトリで
+#   python3 codebase-atlas/tool/tools/atlas_run.py ci-template atlas-pr-review > .github/workflows/atlas-pr-review.yml
+# を実行し、中身を読んでからコミットする（atlas_run.py は解析対象の CI に書き込まない）。
+#
+# すること:
+# - PR を開いた・更新したとき: その変更で確認をお願いしたい単位を、PR に 1 つのコメントで示す（更新のたびに置き換える）。
+# - PR をマージしたとき: レビュー担当が PR に書いた `/atlas-review <単位> <状態> ...` の行を、
+#   書いた人の名前（github:<login>）で確認の台帳に追記し、本線に積む。ボットと、リポジトリの権限
+#   （OWNER・MEMBER・COLLABORATOR）が無い人のコメントは読まない。
+# - 手動（workflow_dispatch）: マージ済みの PR の確認を記録し直す（コメントを直したとき。記録済みは重ねない）。
+#
+# pull_request_target で動くが、PR のコードは取り出さず実行もしない（git の差分を取るだけ）。
+# 動かすのは本線にある codebase-atlas のツールの写しだけ。LLM は呼ばない。
+name: codebase-atlas review
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, closed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 記録し直すマージ済みの PR の番号
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  ATLAS_MAINLINE: __ATLAS_MAINLINE__
+  ATLAS_TOOL: codebase-atlas/tool/tools/atlas_run.py
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  map:
+    if: github.event_name == 'pull_request_target' && github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: codebase-atlas-map-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    env:
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - name: 本線を取り出す
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.ATLAS_MAINLINE }}
+          fetch-depth: 0
+
+      - name: PR の差分の両端を取り込む（取り出さない）
+        run: git fetch --no-tags -q origin "$BASE_SHA" "+refs/pull/$PR/head:refs/atlas/pr-head"
+
+      - name: 確認をお願いしたい単位をコメントにする
+        run: python3 "$ATLAS_TOOL" review map --base "$BASE_SHA" --head "$HEAD_SHA" --comment > "$RUNNER_TEMP/atlas-comment.md"
+
+      - name: PR のコメントを置き換える
+        run: |
+          marker='<!-- codebase-atlas:review-map -->'
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            --jq ".[] | select(.user.type == \"Bot\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$RUNNER_TEMP/atlas-comment.md" > /dev/null
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F "body=@$RUNNER_TEMP/atlas-comment.md" > /dev/null
+          fi
+
+  record:
+    if: >-
+      (github.event_name == 'pull_request_target' && github.event.action == 'closed' && github.event.pull_request.merged)
+      || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: codebase-atlas-mainline # 本線へ積むジョブは 1 つずつ
+      cancel-in-progress: false
+    env:
+      PR: ${{ github.event.pull_request.number || inputs.pr }}
+    steps:
+      - name: 本線を取り出す
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.ATLAS_MAINLINE }}
+          fetch-depth: 0
+
+      - name: PR の head とコメントを取り込む
+        run: |
+          case "$PR" in ''|*[!0-9]*) echo "PR の番号が数字ではありません: $PR"; exit 2;; esac
+          merged=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .merged)
+          if [ "$merged" != "true" ]; then echo "PR #$PR はマージされていません"; exit 2; fi
+          git fetch --no-tags -q origin "+refs/pull/$PR/head:refs/atlas/pr-head"
+          echo "HEAD_SHA=$(git rev-parse refs/atlas/pr-head)" >> "$GITHUB_ENV"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" > "$RUNNER_TEMP/atlas-comments.json"
+
+      - name: 確認を台帳に追記して本線に積む
+        run: |
+          set +e
+          python3 "$ATLAS_TOOL" review from-comments --file "$RUNNER_TEMP/atlas-comments.json" --pr "$PR" --basis "$HEAD_SHA"
+          rc=$?
+          set -e
+          if [ "$rc" -ge 2 ]; then exit "$rc"; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add -A -- codebase-atlas/
+          if ! git diff --cached --quiet; then
+            git commit -q -m "atlas: review from PR #$PR"
+            python3 "$ATLAS_TOOL" check-mainline
+            pushed=0
+            for i in 1 2 3; do
+              if git push -q origin "HEAD:$ATLAS_MAINLINE"; then pushed=1; break; fi
+              sleep $((i * 5))
+              git pull --rebase -q origin "$ATLAS_MAINLINE"
+            done
+            [ "$pushed" -eq 1 ] || exit 1
+          fi
+          if [ "$rc" -eq 1 ]; then
+            echo "::warning::記録できない /atlas-review の行があります（ログを見て PR のコメントを直し、手動で記録し直す）"
+            exit 1
+          fi

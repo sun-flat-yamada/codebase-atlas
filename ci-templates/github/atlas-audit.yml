@@ -1,0 +1,81 @@
+# codebase-atlas: 定期監査（#114）
+#
+# 写し方: 解析対象のリポジトリで
+#   python3 codebase-atlas/tool/tools/atlas_run.py ci-template atlas-audit > .github/workflows/atlas-audit.yml
+# を実行し、中身を読んでからコミットする（atlas_run.py は解析対象の CI に書き込まない）。
+#
+# すること: 週次・リリースタグ・手動で、確認の台帳を監査する（作り直し・根拠の変化・期限・否認の連鎖）。
+# 監査の報告（review/）を本線に積み、作り直す単位の作業リストを成果物（artifact）として残す。
+# LLM は呼ばない。作り直す（生成する）かどうかは、作業リストと予算を見て人が決める。
+name: codebase-atlas audit
+
+on:
+  schedule:
+    - cron: "17 3 * * 1" # 毎週月曜 03:17 UTC
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: codebase-atlas-mainline # 本線へ積むジョブは 1 つずつ
+  cancel-in-progress: false
+
+env:
+  ATLAS_MAINLINE: __ATLAS_MAINLINE__
+  ATLAS_TOOL: codebase-atlas/tool/tools/atlas_run.py
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 本線を取り出す
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.ATLAS_MAINLINE }}
+          fetch-depth: 0
+
+      - name: 監査する断面を取り込む
+        run: git fetch --no-tags -q origin "$GITHUB_SHA"
+
+      - name: 監査（決定的な検出だけ）
+        run: python3 "$ATLAS_TOOL" review audit --commit "$GITHUB_SHA"
+
+      - name: 作り直す単位の作業リスト（予算は人が決める）
+        run: |
+          set +e
+          python3 "$ATLAS_TOOL" units worklist --head "$GITHUB_SHA" --out "$RUNNER_TEMP/atlas-worklist/worklist.txt"
+          rc=$?
+          if [ "$rc" -eq 1 ]; then
+            echo "::warning::作り直しの見積もりが残りの予算を超えます（作業リストを見て人が決める）"
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+
+      - name: 作業リストを残す
+        uses: actions/upload-artifact@v4
+        with:
+          name: atlas-worklist
+          path: ${{ runner.temp }}/atlas-worklist/
+          if-no-files-found: ignore
+
+      - name: 監査の報告を本線に積む
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add -A -- codebase-atlas/
+          if git diff --cached --quiet; then
+            echo "変化なし"
+            exit 0
+          fi
+          git commit -q -m "atlas: audit $(date -u +%F) ${GITHUB_SHA::7}"
+          python3 "$ATLAS_TOOL" check-mainline
+          for i in 1 2 3; do
+            git push -q origin "HEAD:$ATLAS_MAINLINE" && exit 0
+            sleep $((i * 5))
+            git pull --rebase -q origin "$ATLAS_MAINLINE"
+          done
+          exit 1

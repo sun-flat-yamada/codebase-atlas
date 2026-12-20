@@ -326,7 +326,10 @@ flowchart LR
 | `review audit` | 定期監査。生成器の名前（`generator:atlas_review`）で、未確認か要再確認だけを追記し、`review/audit/<日付>.md` に報告を書く |
 | `review check` | 台帳の検証。調査用のゲートも節目ごとに同じ検査をかける |
 | `review states` | 台帳から表示（`review/states.json`・`review/states.md`）を作り直す |
-| `review map` | 変更の差分から、確認をお願いする単位を決定的に出す（PR のコメントの元） |
+| `review map` | 変更の差分から、確認をお願いする単位を決定的に出す（`--comment` で PR に貼るコメントの形。#115） |
+| `review from-comments` | PR のコメントの `/atlas-review <単位> <状態> ...` 行を、書いた人の名前（`github:<login>`）・`via` は `pr:#<番号>` で追記する（#115） |
+| `review stats` | 人の確認を、どこで確認したか（PR・キャンペーン・個別）ごとに状態で数える（確認・否認の率。#115） |
+| `ci-template` | 解析対象の CI に写す雛形（`atlas-audit`・`atlas-pr-review`）を、解析の名前と本線で埋めて出す（書かない。#114・#115） |
 
 台帳と表示は `review/` にあるので、人の確認は本線に直接積める（本線に許すパス）。確認状態から作る投影（人間用の章の印 `human-knowledge/`、Agent Skills `ai-knowledge/skills/`）も、確認の記録（`review/status.review.jsonl`）を変えたのと同じコミットでなら本線に積める（`check-mainline`。#113・#117）。
 
@@ -358,6 +361,15 @@ flowchart LR
   `-U3` の差分を渡してもよい。名前を変えたファイル（`rename from`/`rename to`）に根拠を持つ単位は「移動」として出し、
   移動先は「まだ束にない」に入れない（`--head` は名前の変更を見つける設定で差分を取る）。
   同じ差分と同じ台帳からは同じ一覧になる。
+- **CI の雛形（#114・#115）**: 雛形はツールの写し（`codebase-atlas/tool/ci-templates/`）に入り、`atlas_run.py ci-template <名前>` が
+  名前を埋めて出す。解析対象の `.github/workflows/` に写すのは人（解析対象のコードは変えない。D22）。どちらも LLM を呼ばない。
+  - `atlas-audit`: 週次・リリースタグ・手動で `review audit` を走らせ、`codebase-atlas/` の変化を本線に積む（`check-mainline` を通してから push）。
+    作り直す単位の作業リスト（`units worklist`）は成果物として残し、予算を超えそうなら警告だけ出す（作り直すかは人が決める）。
+  - `atlas-pr-review`: PR を開く・更新するたびに `review map --comment` のコメントを置き換え、マージしたら `review from-comments` で記録して本線に積む。
+    `pull_request_target` で動くが、PR のコードは取り出さず実行もしない（git で差分を取るだけ）。ボットと、リポジトリの権限
+    （OWNER・MEMBER・COLLABORATOR）が無い人のコメントは読まない。コードブロックの中の行は読まない。同じ人・同じ PR・同じ時刻・同じ単位の
+    記録があれば重ねないので、コメントを直して手動で記録し直してよい。記録できない行（形が違う・単位が無い・遷移に合わない）は飛ばして
+    理由を出し、ジョブを失敗にする（記録できた分は積む）。
 
 ## 決めたこと（2026-12-19 に推奨どおり決定）
 
