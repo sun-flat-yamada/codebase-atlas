@@ -28,7 +28,7 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
   shard         並列の区画を git worktree で割り当てる（add）・統合する（merge）
   ask           Claude Code を非対話で呼ぶ（空の作業ディレクトリ・読み取りの道具だけ）。単位ごとの利用量を記録する
   resume        利用枠や中断で止まった走行を、止まった所から続ける（#51）
-  units         単位の進み具合（pending: 終わっていない単位 / report: 利用量 / order: 前置きの同じ単位を続ける）
+  units         単位の進み具合（pending・report・order・worklist: 差分から作り直す単位。#112）
   queue         判断待ち・未検証のキュー（add・resolve・list。#50）
   id            項目の ID を決定的に作る（同じ入力から同じ ID。#43）
   check-ids     ID の重複と、参照（derived-from・units・[[ID]]）の解決を調べる（あれば exit 1。#43）
@@ -1538,10 +1538,12 @@ def source_reader(cfg: dict[str, str]):
     return lambda commit, rel: source_lines_at(source, commit, rel, cache) if commit else None
 
 
-def latest_basis(repo: Path) -> str:
-    """いちばん新しい走行の断面（確認の根拠を測る断面の既定）。"""
+def latest_basis(repo: Path, exclude: str = "") -> str:
+    """いちばん新しい走行の断面（確認の根拠を測る断面の既定）。exclude の走行（いまの走行など）は除く。"""
     found = []
     for run_json in repo.glob("runs/*/run.json"):
+        if exclude and run_json.parent.name == exclude:
+            continue
         data = json.loads(run_json.read_text(encoding="utf-8"))
         found.append((data.get("started_at", ""), data.get("source_commit", "")))
     if not found:
@@ -1736,17 +1738,7 @@ def cmd_review_map(args: argparse.Namespace) -> int:
     """変更の差分から、確認をお願いしたい単位を決定的に出す（#26）。"""
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
-    if args.diff:
-        raw = sys.stdin.buffer.read() if args.diff == "-" else Path(args.diff).read_bytes()
-        text = raw.decode("utf-8", errors="replace")
-    elif args.head:
-        source = Path(native_path(cfg["SOURCE_PATH"]))
-        base = args.base or latest_basis(repo)
-        # --text: UTF-16 などは git が "Binary files ... differ" とだけ出し、変わった行が分からない（#93）
-        text = git(source, "diff", "--text", "--unified=0", "--no-color", "--find-renames", f"{base}...{args.head}")
-    else:
-        raise InputError("--diff か --head を指定してください")
-    changed, added, renames = atlas_review.parse_diff_full(text)
+    changed, added, renames = atlas_review.parse_diff_full(change_text(cfg, repo, args))
     referrers: dict[str, set[str]] = {}
     if args.graph:
         _, edges = graph_inputs(args.graph, cfg)
@@ -3471,6 +3463,87 @@ def cmd_resume(args: argparse.Namespace) -> int:
     return 0
 
 
+WORKLIST = "01-plan/update/worklist.txt"  # 差分更新の作業リスト（units pending --plan で読む。#112）
+
+
+def change_text(cfg: dict[str, str], repo: Path, args: argparse.Namespace, exclude: str = "") -> str:
+    """変更の差分（--diff のファイルか、解析対象の base...head）。review map と同じ取り方。"""
+    if args.diff:
+        raw = sys.stdin.buffer.read() if args.diff == "-" else Path(args.diff).read_bytes()
+        return raw.decode("utf-8", errors="replace")
+    if args.head:
+        source = Path(native_path(cfg["SOURCE_PATH"]))
+        base = args.base or latest_basis(repo, exclude)
+        # --text: UTF-16 などは git が "Binary files ... differ" とだけ出し、変わった行が分からない（#93）
+        # 調査の置き場（codebase-atlas/）の変更は解析対象の変更ではない
+        return git(
+            source,
+            "diff",
+            "--text",
+            "--unified=0",
+            "--no-color",
+            "--find-renames",
+            f"{base}...{args.head}",
+            "--",
+            *SOURCE_PATHSPEC,
+        )
+    raise InputError("--diff か --head を指定してください")
+
+
+def cmd_units_worklist(args: argparse.Namespace) -> int:
+    """差分から、作り直す単位の作業リストを決定的に作る（#112）。予算を超えそうなら書いたうえで exit 1。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    # 既定の比べる元は、いまの走行より前の走行の断面（いまの走行の断面は新しいコードそのもの）
+    branch = current_branch(repo)
+    here = run_id(branch) if branch.startswith("run/") else ""
+    changed, added, renames = atlas_review.parse_diff_full(change_text(cfg, repo, args, here))
+    referrers: dict[str, set[str]] = {}
+    if args.graph:
+        _, edges = graph_inputs(args.graph, cfg)
+        for a, b in edges:
+            referrers.setdefault(b, set()).add(a)
+    specs = []
+    for path in sorted((repo / "01-plan" / "units").glob("*.json")):
+        try:
+            specs.append(atlas_unit.load_spec(path))
+        except (atlas_unit.UnitError, json.JSONDecodeError) as e:
+            raise InputError(str(e)) from e
+    result = atlas_review.update_worklist(changed, added, renames, read_ledger(repo), specs, referrers)
+    # 予算: これまでに終えた生成の単位あたりの見積もり費用 × 作り直す単位の数 と、残りの予算（#112・#20）
+    records = all_records(repo)
+    done = [r for r in records if r.get("phase", "generate") == "generate" and r.get("status") == "done"]
+    per_unit = sum(float(r.get("cost_usd") or 0) for r in done) / len(done) if done else 0.0
+    total = 0.0
+    if (repo / atlas_plan.PLAN_MODEL).is_file():
+        total = float(atlas_plan.load_model(repo)["budget"].get("total_usd") or 0)
+    left = total - sum(float(r.get("cost_usd") or 0) for r in records)
+    estimate = round(per_unit * sum(1 for u in result["units"] if u["planned"]), 6)
+    over = bool(total) and estimate > left
+    result["budget"] = {"estimate_usd": estimate, "left_usd": round(left, 6) if total else None, "over": over}
+    out = repo / (args.out or WORKLIST)
+    lines = [
+        "# 差分更新の作業リスト（atlas_run.py units worklist が作る。units pending --plan で読む。#112）",
+        *[f"# {u['unit']}: {' / '.join(u['reasons'])}" for u in result["units"] if not u["planned"]],
+        *[u["unit"] for u in result["units"] if u["planned"]],
+    ]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    write_json(out.with_suffix(".json"), result)
+    planned = [u for u in result["units"] if u["planned"]]
+    print(
+        f"wrote {out.relative_to(repo).as_posix()}（作り直す単位 {len(planned)}・計画に無い単位 "
+        f"{len(result['units']) - len(planned)}・束に無い新しいファイル {len(result['not_in_bundle'])}）"
+    )
+    if over:
+        print(
+            f"予算を超えそうです: 見積もり {estimate} USD > 残り {left:.6f} USD（判断条件 budget。人が決める）",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 def cmd_units_pending(args: argparse.Namespace) -> int:
     """計画した単位のうち終わっていないものと、次にすること（generate か verify）を、計画の順に出す。"""
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
@@ -3907,6 +3980,13 @@ def build_parser() -> argparse.ArgumentParser:
     up = with_repo(uns.add_parser("pending", help="計画した単位のうち、終わっていないもの"))
     up.add_argument("--plan", required=True, help="単位の名前を 1 行に 1 つ書いたファイル")
     up.set_defaults(func=cmd_units_pending)
+    uw = with_repo(uns.add_parser("worklist", help="差分から作り直す単位の作業リストを作る（#112）"))
+    uw.add_argument("--diff", help="unified diff のファイル（- で標準入力）")
+    uw.add_argument("--head", help="解析対象の新しいコミット（base...head の差分を取る）")
+    uw.add_argument("--base", help="比べる元（既定: いまの走行より前の、いちばん新しい走行の断面）")
+    uw.add_argument("--graph", help="graph.json（根拠のファイルを参照するファイルの変更も拾う）")
+    uw.add_argument("--out", help=f"作業リストの置き場（既定: {WORKLIST}。同じ名前の .json に理由）")
+    uw.set_defaults(func=cmd_units_worklist)
     with_repo(uns.add_parser("report", help="単位の数と利用量の集計")).set_defaults(func=cmd_units_report)
     uo = with_repo(uns.add_parser("order", help="前置きが同じ単位を続けて並べる"))
     uo.add_argument("--specs", required=True, help="単位の定義（*.json）を置いたディレクトリ")

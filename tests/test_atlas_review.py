@@ -427,3 +427,32 @@ class MapTest(ReviewCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorklistTest(unittest.TestCase):
+    """差分更新の作業リスト（#112）: 変わった行・名前の変更・被参照・下位の単位の作り直しから、決定的に出す。"""
+
+    SPECS = [
+        {"unit": "mod/a", "sources": [{"path": "a.c", "start": 1, "end": 10}]},
+        {"unit": "mod/b", "sources": [{"path": "b.c", "start": 1, "end": 10}]},
+        {"unit": "sys", "sources": [], "depends_on": ["mod/a"]},
+        {"unit": "top", "sources": [], "depends_on": ["sys"]},
+    ]
+    FACTS = [{"id": "F1", "unit": "mod/b", "refs": [{"path": "b.c", "start": 3, "end": 4}]}]
+
+    def test_one_file_changed_lists_only_its_units_and_their_parents(self):
+        got = atlas_review.update_worklist({"a.c": {5}}, [], [], self.FACTS, self.SPECS)
+        self.assertEqual([u["unit"] for u in got["units"]], ["mod/a", "sys", "top"])
+        self.assertEqual(got["units"][2]["reasons"], ["下位の単位を作り直す: sys"])
+        self.assertEqual(
+            got, atlas_review.update_worklist({"a.c": {5}}, [], [], self.FACTS, list(reversed(self.SPECS)))
+        )
+
+    def test_outside_lines_moves_referrers_and_new_files(self):
+        self.assertEqual(atlas_review.update_worklist({"a.c": {11}}, [], [], self.FACTS, self.SPECS)["units"], [])
+        moved = atlas_review.update_worklist({}, ["b2.c"], [("b.c", "b2.c")], self.FACTS, self.SPECS)
+        self.assertEqual([u["unit"] for u in moved["units"]], ["mod/b"])
+        self.assertEqual(moved["not_in_bundle"], [])
+        near = atlas_review.update_worklist({"x.c": {1}}, ["y.c"], [], self.FACTS, self.SPECS, {"x.c": {"b.c"}})
+        self.assertEqual([u["unit"] for u in near["units"]], ["mod/b"])
+        self.assertEqual(near["not_in_bundle"], ["y.c"])
