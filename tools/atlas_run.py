@@ -39,6 +39,7 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
   human         人間用ナレッジ（render: 台帳から章を作り直す。項目を書くたびにも作る。#42）
   skills        区画ごとの Agent Skills を項目から作り直す（ATLAS_SKILLS=on のとき。既定は off。#117）
   pointer       解析対象の入口に貼る数行（束の場所と使い方だけ。正本は写さない。#12 D21）を出す・確かめる
+  deliver       納品用の設計書（render・baseline・feedback。様式は formats/<名前>/。#120）
   review        人の確認状態（record・audit・check・states・map。正本は review/status.review.jsonl。#38・#25・#24・#26）
 
 終了コード: 0 = 成功 / 1 = 検出あり（check-mainline） / 2 = 入力の不備・前提を満たさない
@@ -66,6 +67,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import atlas_deliver  # noqa: E402
 import atlas_graph  # noqa: E402
 import atlas_human  # noqa: E402
 import atlas_plan  # noqa: E402
@@ -97,6 +99,7 @@ SKELETON_DIRS = ("00-setup", "01-plan", "facts", "ai-knowledge", "human-knowledg
 SHARD_DIR = ".atlas-shards"
 STATE_FILE = "atlas-state.json"
 PLAYBOOKS_ROOT = Path(__file__).resolve().parent.parent / "playbooks"
+FORMATS_ROOT = Path(__file__).resolve().parent.parent / "formats"  # 納品用の様式（#120）
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHARD_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 DEFAULT_MAINLINE_PATHS = "review/ queue/ tool/"  # codebase-atlas/ からの相対
@@ -593,6 +596,7 @@ README = """# codebase-atlas（このリポジトリのコードベース調査�
 | `01-plan/` | 調査計画（正本は `plan/model.json`）と承認の記録 |
 | `facts/` | 事実の台帳（2 系統の正本） |
 | `ai-knowledge/` | AI 用のナレッジ（入口は `AGENTS.md`、一覧は `index.json`） |
+| `deliverables/` | 納品用の設計書（`atlas_run.py deliver`。様式ごとに `current/`・固定した版・指摘の台帳。#120） |
 | `human-knowledge/` | 人間用のナレッジ（台帳から作る。注記は `notes/`） |
 | `review/` | 確認台帳（追記だけ）と表示 |
 | `queue/` | 判断待ち・未検証のキュー（追記だけ） |
@@ -755,6 +759,8 @@ def install_tool(repo: Path, playbook: str) -> None:
         shutil.copyfile(src, dest / "tools" / src.name)
     if playbook:
         shutil.copytree(playbook_dir({"ATLAS_PLAYBOOK": playbook}), dest / "playbooks" / Path(playbook).name)
+    if FORMATS_ROOT.is_dir():  # 納品用の様式（#120）。小さいので全部写す
+        shutil.copytree(FORMATS_ROOT, dest / "formats")
     proc = subprocess.run([*GIT, "-C", str(FRAMEWORK_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
     commit = proc.stdout.strip() if proc.returncode == 0 else "unknown"
     (dest / "VERSION").write_text(f"codebase-atlas {VERSION} {commit}\n", encoding="utf-8", newline="\n")
@@ -1252,6 +1258,7 @@ def read_items(repo: Path) -> list[dict]:
                 "derived_from": as_list(meta.get("derived-from")),
                 "units": as_list(meta.get("units")),
                 "path": path.relative_to(repo).as_posix(),
+                "source_paths": as_list(meta.get("source-paths")),
             }
         )
     return items
@@ -1337,6 +1344,163 @@ def human_problems(repo: Path) -> list[str]:
     if not facts and not items:
         return []
     return atlas_human.human_problems(human_on_disk(repo), rendered_human(repo), facts, items)
+
+
+# ---- 納品用の設計書（#120） ------------------------------------------------------------------------
+
+
+def format_dir(repo: Path, name: str) -> Path:
+    """様式の置き場: パスならそのまま、名前ならツールの写し（tool/formats/）、無ければこのリポジトリの formats/。"""
+    path = Path(native_path(name))
+    if path.is_dir() and (path / "format.json").is_file():
+        return path
+    for root in (repo / TOOL_DIR / "formats", FORMATS_ROOT):
+        if (root / name / "format.json").is_file():
+            return root / name
+    raise InputError(f"様式が見つかりません: {name}（formats/<名前>/format.json か、そのディレクトリのパス）")
+
+
+def deliver_root(repo: Path, name: str) -> Path:
+    return repo / atlas_deliver.DELIVER_DIR / name
+
+
+def rendered_deliverable(repo: Path, fmt: Path) -> tuple[str, dict[str, str]]:
+    """様式の名前と、current/ に置く文書と版の記録。"""
+    try:
+        spec = json.loads((fmt / "format.json").read_text(encoding="utf-8"))
+        template = (fmt / "template.md").read_text(encoding="utf-8")
+    except (OSError, json.JSONDecodeError) as e:
+        raise InputError(f"様式を読めません: {fmt}: {e}") from e
+    name = str(spec.get("name", ""))
+    if not NAME_RE.match(name):
+        raise InputError(f"様式の name は英小文字・数字・ハイフンにしてください: {name}")
+    ledger = repo / "facts" / "ledger.jsonl"
+    states = json.loads(rendered_review_states(repo)[REVIEW_STATES_JSON])["items"]
+    to_be = (deliver_root(repo, name) / "to-be.md").is_file()
+    try:
+        files = atlas_deliver.render(
+            spec,
+            template,
+            read_items(repo),
+            read_ledger(repo),
+            states,
+            ledger.read_text(encoding="utf-8") if ledger.is_file() else "",
+            to_be,
+        )
+    except atlas_deliver.FormatError as e:
+        raise InputError(f"様式 {fmt}: {e}") from e
+    return name, files
+
+
+def write_files(base: Path, files: dict[str, str]) -> None:
+    base.mkdir(parents=True, exist_ok=True)
+    for rel, text in files.items():
+        (base / rel).write_text(text, encoding="utf-8", newline="\n")
+
+
+def feedback_events(repo: Path, name: str) -> list[dict]:
+    path = deliver_root(repo, name) / "feedback.jsonl"
+    if not path.is_file():
+        return []
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+
+def deliver_problems(repo: Path) -> list[str]:
+    """納品用の文書が投影と合い、固定した版が手で直されず、指摘の台帳が形に合うか（#120）。"""
+    problems: list[str] = []
+    root = repo / atlas_deliver.DELIVER_DIR
+    for d in sorted(p for p in root.glob("*") if p.is_dir()) if root.is_dir() else []:
+        current = d / atlas_deliver.CURRENT
+        if (current / "baseline.json").is_file():
+            try:
+                _, want = rendered_deliverable(repo, format_dir(repo, d.name))
+            except InputError as e:
+                problems.append(f"納品用の文書を作り直せません: {d.name}: {e}")
+                want = {}
+            for rel, text in want.items():
+                have = (current / rel).read_text(encoding="utf-8") if (current / rel).is_file() else None
+                if have != text:
+                    problems.append(
+                        f"納品用の文書が台帳と合いません: {d.name}/current/{rel}（deliver render で作り直す）"
+                    )
+        for b in sorted(p for p in d.glob("*") if p.is_dir() and p.name != atlas_deliver.CURRENT):
+            try:
+                rec = json.loads((b / "baseline.json").read_text(encoding="utf-8"))
+                doc = (b / "document.md").read_text(encoding="utf-8")
+            except (OSError, json.JSONDecodeError):
+                problems.append(f"固定した版が欠けています: {d.name}/{b.name}（document.md と baseline.json）")
+                continue
+            if atlas_deliver.sha256_text(doc) != rec.get("document_sha256"):
+                problems.append(f"固定した版が書き換えられています: {d.name}/{b.name}/document.md")
+        events = feedback_events(repo, d.name)
+        problems += [f"{d.name}/feedback.jsonl: {p}" for p in atlas_deliver.feedback_problems(events)]
+        fb_md = d / "feedback.md"
+        if events and (
+            not fb_md.is_file() or fb_md.read_text(encoding="utf-8") != atlas_deliver.render_feedback(events)
+        ):
+            problems.append(f"指摘の一覧が台帳と合いません: {d.name}/feedback.md（deliver feedback list で作り直す）")
+    return problems
+
+
+def cmd_deliver_render(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    name, files = rendered_deliverable(repo, format_dir(repo, args.format))
+    write_files(deliver_root(repo, name) / atlas_deliver.CURRENT, files)
+    rec = json.loads(files["baseline.json"])
+    listed = rec["listed"]
+    print(f"wrote {atlas_deliver.DELIVER_DIR}/{name}/current/（項目 {listed['items']}・事実 {listed['facts']}）")
+    return 0
+
+
+def cmd_deliver_baseline(args: argparse.Namespace) -> int:
+    """いまの台帳から作った文書を、名前を付けた版として固定する（あとから書き換えない）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    if not atlas_deliver.LABEL_RE.match(args.label) or args.label == atlas_deliver.CURRENT:
+        raise InputError(f"版の名前に使えない文字があるか、current です: {args.label}")
+    name, files = rendered_deliverable(repo, format_dir(repo, args.format))
+    dest = deliver_root(repo, name) / args.label
+    if dest.exists():
+        raise InputError(f"版 {args.label} はもうあります（固定した版は書き換えない。別の名前にする）")
+    write_files(deliver_root(repo, name) / atlas_deliver.CURRENT, files)
+    write_files(dest, files)
+    print(f"baseline {name}/{args.label}（{json.loads(files['baseline.json'])['document_sha256'][:12]}）")
+    return 0
+
+
+def append_feedback(repo: Path, name: str, event: dict) -> None:
+    events = [*feedback_events(repo, name), event]
+    problems = atlas_deliver.feedback_problems(events)
+    if problems:
+        raise InputError("; ".join(problems))
+    d = deliver_root(repo, name)
+    d.mkdir(parents=True, exist_ok=True)
+    with (d / "feedback.jsonl").open("a", encoding="utf-8", newline="\n") as f:
+        f.write(dumps_line(event) + "\n")
+    (d / "feedback.md").write_text(atlas_deliver.render_feedback(events), encoding="utf-8", newline="\n")
+
+
+def cmd_deliver_feedback(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    name = args.format
+    if not NAME_RE.match(name):
+        raise InputError(f"様式の名前に使えない文字があります: {name}")
+    if args.action == "add":
+        if not (deliver_root(repo, name) / args.baseline / "baseline.json").is_file():
+            raise InputError(f"版 {args.baseline} がありません（指摘は固定した版に付ける）")
+        fid = atlas_deliver.feedback_id(args.baseline, args.where, args.text)
+        event = {"event": "add", "id": fid, "baseline": args.baseline, "where": args.where, "text": args.text}
+        append_feedback(repo, name, {**event, "by": args.by, "at": now_iso()})
+        print(fid)
+    elif args.action == "resolve":
+        event = {"event": "resolve", "id": args.id, "status": args.status, "note": args.note or "", "at": now_iso()}
+        append_feedback(repo, name, event)
+    else:
+        d = deliver_root(repo, name)
+        d.mkdir(parents=True, exist_ok=True)
+        text = atlas_deliver.render_feedback(feedback_events(repo, name))
+        (d / "feedback.md").write_text(text, encoding="utf-8", newline="\n")
+        print(text, end="")
+    return 0
 
 
 # ---- 人の確認状態（#38・#25・#24・#26） ---------------------------------------------------------
@@ -3087,6 +3251,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
     problems += human_problems(repo)  # 人間用は台帳からの投影で、AI 用と一致する（#42・G-AIK-COVER）
     problems += review_problems(repo, cfg)  # 確認の台帳は追記だけで、表示と合う（#25・#38）
     problems += skills_problems(repo, cfg)  # Skills は項目からの投影で、形と大きさの上限に収まる（#117）
+    problems += deliver_problems(repo)  # 納品用の文書は投影と合い、固定した版は書き換えない（#120）
     run_json = repo / "runs" / run_id(branch) / "run.json"
     snapshot = json.loads(run_json.read_text(encoding="utf-8")).get("source_commit", "") if run_json.is_file() else ""
     source = Path(native_path(cfg["SOURCE_PATH"]))
@@ -3841,6 +4006,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="解析対象の入口ファイル。いまの数行が入っているかを調べる（書かない。複数回指定できる）",
     )
     pt.set_defaults(func=cmd_pointer)
+
+    dv = sub.add_parser("deliver", help="納品用の設計書（様式の層から投影する。#120）")
+    dvs = dv.add_subparsers(dest="deliver_command", required=True)
+    dr = with_repo(dvs.add_parser("render", help="台帳から deliverables/<様式>/current/ を作り直す"))
+    dr.add_argument("--format", required=True, help="様式の名前（formats/<名前>/）かディレクトリのパス")
+    dr.set_defaults(func=cmd_deliver_render)
+    db = with_repo(dvs.add_parser("baseline", help="いまの文書を名前を付けた版として固定する"))
+    db.add_argument("--format", required=True)
+    db.add_argument("--label", required=True, help="版の名前（例: v1.0）")
+    db.set_defaults(func=cmd_deliver_baseline)
+    dfb = with_repo(dvs.add_parser("feedback", help="受け取った指摘（add・resolve・list。追記だけ）"))
+    dfb.add_argument("action", choices=("add", "resolve", "list"))
+    dfb.add_argument("--format", required=True, help="様式の名前")
+    dfb.add_argument("--baseline", help="指摘を受けた版（add）")
+    dfb.add_argument("--where", default="", help="場所（章・行の ID など。add）")
+    dfb.add_argument("--text", help="指摘の中身（add）")
+    dfb.add_argument("--by", default="", help="指摘した人（add）")
+    dfb.add_argument("--id", help="指摘の ID（resolve）")
+    dfb.add_argument("--status", choices=atlas_deliver.FEEDBACK_STATUSES[1:], help="閉じ方（resolve）")
+    dfb.add_argument("--note", help="対応の内容か、却下の理由（resolve。却下では必須）")
+    dfb.set_defaults(func=cmd_deliver_feedback)
 
     rv = sub.add_parser("review", help="人の確認状態（正本は review/status.review.jsonl）")
     rvs = rv.add_subparsers(dest="review_command", required=True)
