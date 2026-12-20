@@ -19,6 +19,7 @@ Windows・macOS・Linux のどれでも、コンテナを開けば同じ版の�
 | 用途 | 道具 | 版 |
 |------|------|----|
 | C/C++ の解析 | clang・clang++・clangd・clang-tidy・clang-check・clang-scan-deps | LLVM 18（Ubuntu 24.04 の既定） |
+| 静的索引（構成ごとに 1 回。#36） | clangd-indexer（clangd の公式リリースの配布物をチェックサムで固定。x86-64 だけ） | `CLANGD_INDEXER_VERSION`（LLVM と同じ 18 系） |
 | 条件コンパイルの判定 | pp-trace（通らなかった範囲を元のファイルの行で出す）・unifdef（ビルドが動かないときの代替） | LLVM 18・unifdef 2.12 |
 | ビルド情報（`compile_commands.json`） | CMake・Ninja・Make・bear（Make 系から作る） | CMake 3.28・bear 3.1 |
 | TypeScript の解析 | Node.js・TypeScript（tsserver）・typescript-language-server | Node 26.15.1・TypeScript 6.0.3・6.1.0 |
@@ -194,6 +195,28 @@ bear --output /workspaces/work/build/<構成名>/compile_commands.json -- make <
 ```
 
 clone したものの中のパスは解析対象のパスと違うので、構成ビューでは**リポジトリからの相対パス**で突き合わせます。
+
+## clangd の静的索引を作る（構成ごとに 1 回。#36）
+
+構成ごとの `compile_commands.json` から静的索引を 1 回だけ作り、作業者はそのファイルを読むだけにします
+（作業者ごとに clangd の背景索引を作り直さない。常駐の `clangd-index-server` は使いません）。
+
+```bash
+python3 tools/atlas_clangd.py index --compile-commands /workspaces/work/build/<構成名> \
+        --out /workspaces/work/index/<構成名>/index.dex                     # clangd が読む形
+python3 tools/atlas_clangd.py index --compile-commands /workspaces/work/build/<構成名> \
+        --out /workspaces/work/index/<構成名>/index.yaml --format yaml      # 記号の一覧を出す形
+python3 tools/atlas_clangd.py symbols /workspaces/work/index/<構成名>/index.yaml --root <断面の写し> > symbols.jsonl
+python3 tools/atlas_clangd.py query /workspaces/work/index/<構成名>/index.dex --root <断面の写し> <名前>...
+```
+
+- **clangd-indexer は `.clangd` の `CompileFlags` を読みません。** 構成のフラグは `compile_commands.json` の側で完結させます
+  （`.clangd` で足したフラグは索引に入らない）。
+- `query` は clangd を `--index-file`・`--background-index=false`・`--enable-config=false` で起動します。解析対象の `.clangd`
+  （`Index.External.Server` で外の索引サーバーへつなぐ設定もありうる）は読みません。`--index-file` は clangd 18 では
+  実験的な扱いの引数なので、LLVM の版を上げるときは `atlas-verify-tools`（索引を読んで定義を引く確認）を通します。
+- 記号の ID は clangd の SymbolID（USR から作る）で、オーバーロードやファイルごとの `static` も別の記号になります。
+- 公式の配布物が x86-64 だけなので、arm64 の機械では索引を作れません（索引のファイルは x86-64 で作って持ち込めます）。
 
 ## 安全のための決まり
 

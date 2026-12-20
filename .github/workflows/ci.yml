@@ -98,6 +98,11 @@ jobs:
         run: docker build -t codebase-atlas-analysis:ci .devcontainer
       - name: Check the tools and the configuration-view prerequisites
         run: docker run --rm codebase-atlas-analysis:ci atlas-verify-tools
+      - name: Static index without a server (tools/atlas_clangd.py, #36)
+        run: >-
+          docker run --rm -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD:/workspaces/codebase-atlas:ro"
+          -w /workspaces/codebase-atlas codebase-atlas-analysis:ci
+          python3 -m unittest -v tests.test_atlas_clangd
       - name: Egress allow-list (atlas behind the egress relay, #39)
         run: |
           set -eu
