@@ -1,0 +1,185 @@
+"""構成ビューの生成器（tools/atlas_view.py。#35）の単体テスト。
+
+pp-trace の代わりに、決まった出力と終了コードを返す偽物（FAKE）で、重ね方・ディレクティブの行の扱い・
+確定できない翻訳単位の扱い（fail-closed）を確かめる。本物の pp-trace がある（解析用コンテナ）ときは、
+合成の題材で、通らない行と残す行が期待どおりになることも確かめる。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import atlas_view  # noqa: E402
+
+# 引数のファイル名で、出力と終了コードを決める偽の pp-trace（環境変数 FAKE_PP に JSON で渡す）。
+FAKE = """
+import json, os, sys
+plan = json.loads(os.environ["FAKE_PP"])
+src = sys.argv[2]
+case = plan[os.path.basename(src)]
+print("---")
+for path in [src] + case.get("enter", []):
+    print("- Callback: FileChanged")
+    print(f'  Loc: "{path}:1:1"')
+    print("  Reason: EnterFile")
+for path, a, b in case.get("ranges", []):
+    print("- Callback: SourceRangeSkipped")
+    print(f'  Range: ["{path}:{a}:1", "{path}:{b}:2"]')
+print("...")
+if case.get("exit"):
+    print(f"{src}:1:10: fatal error: 'gen.h' file not found", file=sys.stderr)
+sys.exit(case.get("exit", 0))
+"""
+
+
+class FakeCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.fake = self.root / "fake_pp.py"
+        self.fake.write_text(FAKE, encoding="utf-8")
+        src = self.root / "src"
+        src.mkdir()
+        (src / "a.c").write_text(
+            '#include "h.h"\n#ifdef A\nint a;\n#else\nint not_a;\n#endif\nint all;\n', encoding="utf-8"
+        )
+        (src / "b.c").write_text('#include "h.h"\nint b;\n', encoding="utf-8")
+        (src / "bad.c").write_text('#include "gen.h"\nint bad;\n', encoding="utf-8")
+        (src / "lone.c").write_text("int lone;\n", encoding="utf-8")
+        (src / "h.h").write_text(
+            "#ifdef A\nint ha;\n#endif\n#if defined(B) \\\n  && 1\nint hb;\n#endif\n", encoding="utf-8"
+        )
+        self.src = src
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def entries(self) -> list[dict]:
+        return [
+            {"directory": str(self.src), "file": name, "arguments": ["clang", "-DA", "-c", name, "-o", name + ".o"]}
+            for name in ("a.c", "b.c", "bad.c")
+        ]
+
+    def run_build(self, plan: dict) -> dict:
+        s = str(self.src)
+        env = {atlas_view.PP_TRACE_ENV: f"{shlex.quote(sys.executable)} {shlex.quote(str(self.fake))}"}
+        with mock.patch.dict(os.environ, {**env, "FAKE_PP": json.dumps(plan).replace("$S", s)}):
+            return atlas_view.build(self.entries(), self.src, jobs=2)
+
+    PLAN = {
+        # a.c: A が定義されているので #else の側（5 行目）が通らない。範囲は #else・#endif の行を両端に含む
+        "a.c": {"enter": ["$S/h.h"], "ranges": [["$S/a.c", 4, 6], ["$S/h.h", 4, 7]]},
+        # b.c: h.h の A の側も通らない（A が無い翻訳単位）
+        "b.c": {"enter": ["$S/h.h"], "ranges": [["$S/h.h", 1, 3], ["$S/h.h", 4, 7]]},
+        "bad.c": {"exit": 1, "ranges": [["$S/bad.c", 2, 2]]},
+    }
+
+    def test_directive_lines_are_kept_and_headers_need_every_unit(self):
+        result = self.run_build(self.PLAN)
+        self.assertEqual(
+            result["skipped"],
+            [{"path": "a.c", "start": 5, "end": 5}, {"path": "h.h", "start": 6, "end": 6}],
+        )
+        # h.h の 2 行目は b.c でだけ通らない: 空白にせず、食い違いとして残す
+        self.assertEqual(result["variance"], {"h.h": [[2, 2]]})
+        self.assertEqual(result, self.run_build(self.PLAN))  # 決定的
+
+    def test_failed_unit_is_unknown_not_blanked(self):
+        result = self.run_build(self.PLAN)
+        self.assertEqual([u["tu"] for u in result["unknown"]["tus"]], ["bad.c"])
+        self.assertIn("gen.h", result["unknown"]["tus"][0]["reason"])
+        self.assertEqual(result["unknown"]["files"], ["bad.c"])
+        self.assertNotIn("bad.c", {r["path"] for r in result["skipped"]})
+        self.assertEqual(result["unbuilt"], ["lone.c"])  # 失敗した翻訳単位のファイルは「ビルドに入らない」とも言わない
+
+    def test_header_read_twice_in_one_unit(self):
+        plan = dict(self.PLAN)
+        # h.h を 2 回読み、2 回目だけ 2 行目が通らない: この翻訳単位でも 2 行目は通る
+        plan["a.c"] = {"enter": ["$S/h.h", "$S/h.h"], "ranges": [["$S/h.h", 1, 3]]}
+        plan["b.c"] = {"enter": ["$S/h.h"], "ranges": [["$S/h.h", 1, 3]]}
+        result = self.run_build(plan)
+        self.assertEqual(result["variance"], {"h.h": [[2, 2]]})
+        self.assertNotIn("h.h", {r["path"] for r in result["skipped"]})
+
+    def test_write_presence_and_materialize(self):
+        out = self.root / "views"
+        atlas_view.write(out / "cfg-a", self.run_build(self.PLAN), self.src, materialize=True)
+        view = (out / "cfg-a" / "view" / "a.c").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(view, ['#include "h.h"', "#ifdef A", "int a;", "#else", "", "#endif", "int all;"])
+        plan_b = {"a.c": {"enter": ["$S/h.h"], "ranges": [["$S/a.c", 2, 4]]}, "b.c": {"enter": ["$S/h.h"]}, "bad.c": {}}
+        atlas_view.write(out / "cfg-b", self.run_build(plan_b), self.src, materialize=False)
+        self.assertFalse((out / "cfg-b" / "view").exists())
+        table = atlas_view.presence(out, ["cfg-a", "cfg-b"])
+        self.assertEqual(
+            table["files"]["a.c"], [{"lines": [3, 3], "configs": ["cfg-a"]}, {"lines": [5, 5], "configs": ["cfg-b"]}]
+        )
+        self.assertEqual(table["files"]["h.h"], [{"lines": [6, 6], "configs": ["cfg-b"]}])
+        self.assertEqual(table["unknown"], {"bad.c": ["cfg-a"]})
+        self.assertEqual(table, atlas_view.presence(out, ["cfg-a", "cfg-b"]))
+
+    def test_main_exit_codes(self):
+        s = str(self.src)
+        (self.root / "cc.json").write_text(json.dumps(self.entries()), encoding="utf-8")
+        env = {
+            atlas_view.PP_TRACE_ENV: f"{shlex.quote(sys.executable)} {shlex.quote(str(self.fake))}",
+            "FAKE_PP": json.dumps(self.PLAN).replace("$S", s),
+        }
+        argv = ["build", "--compile-commands", str(self.root / "cc.json"), "--source", s, "--config", "x"]
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(atlas_view.main([*argv, "--out", str(self.root / "o")]), 1)  # 確定できない翻訳単位がある
+        self.assertTrue((self.root / "o" / "x" / "unknown.json").is_file())
+        self.assertEqual(
+            atlas_view.main(["build", "--compile-commands", str(self.root / "none.json"), *argv[3:], "--out", "o"]), 2
+        )
+
+
+class PureTest(unittest.TestCase):
+    def test_entry_argv_drops_outputs_and_the_source(self):
+        e = {"directory": "/w", "file": "x.c", "command": "cc -DX=1 -Iinc -c x.c -o x.o -MD -MF x.d -MTx.o -ofoo"}
+        self.assertEqual(atlas_view.entry_argv(e), ["-DX=1", "-Iinc"])
+
+    def test_directive_lines_with_continuation(self):
+        lines = ["#define A \\", "  1", "int x;", "  #  if B", "#endif"]
+        self.assertEqual(atlas_view.directive_lines(lines), {1, 2, 4, 5})
+
+    def test_to_ranges(self):
+        self.assertEqual(atlas_view.to_ranges({5, 1, 2, 3, 7}), [[1, 3], [5, 5], [7, 7]])
+
+
+@unittest.skipUnless(
+    shutil.which(os.environ.get(atlas_view.PP_TRACE_ENV, "pp-trace")), "pp-trace が無い（解析用コンテナで走る）"
+)
+class RealPpTraceTest(unittest.TestCase):
+    def test_real_pp_trace_on_a_small_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "m.c").write_text(
+                "#ifdef FEATURE_A\nint only_a(void) { return 1; }\n#elif defined(FEATURE_B)\n"
+                "int only_b(void) { return 2; }\n#else\nint neither(void) { return 3; }\n#endif\n",
+                encoding="utf-8",
+            )
+            (root / "g.c").write_text('#include "generated.h"\nint g;\n', encoding="utf-8")
+            entries = [
+                {"directory": str(root), "file": "m.c", "arguments": ["clang", "-DFEATURE_A", "-c", "m.c"]},
+                {"directory": str(root), "file": "g.c", "arguments": ["clang", "-c", "g.c"]},
+            ]
+            result = atlas_view.build(entries, root)
+        self.assertEqual(
+            result["skipped"], [{"path": "m.c", "start": 4, "end": 4}, {"path": "m.c", "start": 6, "end": 6}]
+        )
+        self.assertEqual([u["tu"] for u in result["unknown"]["tus"]], ["g.c"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,6 +1,6 @@
 # Proposal: 条件コンパイルの多いコードで、指定した構成のソースを確定する（構成ビュー）
 
-**状態**: 提案（道具は解析用コンテナに同梱済み。生成器・ゲートは未実装）
+**状態**: 生成器は実装済み（`tools/atlas_view.py`。#35）。ゲート（`G-PRESENCE`・`G-NEVER-BUILT`）と TypeScript は未実装
 **対象言語**: C・C++ が主。TypeScript のビルド時定数にも同じ考え方を使う
 **関連する規約**: GP-2（コードグラフ）・GP-4（トレーサビリティ）・GP-5（UNKNOWN）・GP-7（スコープ）・GP-9（機械可読）・GP-108（決定的な検算）・SB-1（裏取り）・SB-5（非破壊）
 **ワークフロー**: 既存の仕様生成パイプライン（`init.sh`・Phase 0〜4・`gates.sh`）とは独立したコードベース調査ワークフローとして動かす（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。ここに出てくる GP・SB は考え方を借りる元で、既存のゲートや規約をこのために書き換えない。
@@ -14,7 +14,8 @@
 通らない行を空白に置き換えた「構成ビュー」を作る。** ナレッジの各項目には、その項目が成り立つ構成の条件
 （presence condition）を付ける。
 
-- 判定は**決定的なプログラム**（clang のプリプロセッサだけを動かす）で行い、LLM に任せない。
+- 判定は**決定的なプログラム**（clang の pp-trace。前処理の結果をコンパイラ自身が報告する）で行い、LLM に任せない。
+  pp-trace はプリプロセッサだけでなく AST まで作る（LLVM 18 の `PPTraceAction` は `ASTFrontendAction`）。方式の比較は下の「[方式の比較（#35）](#方式の比較35)」。
   LLM に構成ごとの違いを答えさせた評価では、構成レベルの再現率が 52% にとどまった（arXiv 2601.16755）。
 - 行番号を変えないので、仕様の根拠 `path:line`（`GP-4`）は**解析対象の原典の行**をそのまま指す。
   展開後のコード（`clang -E` の出力）を正本にしない。マクロ展開で行が変わり、根拠が原典に戻れないため。
@@ -36,8 +37,27 @@
   **元のファイルの行・桁**で出す。解析用コンテナの `atlas-verify-tools` がこれを毎回確かめている。
 - clangd は**最も近い 1 つの** `compile_commands.json` しか使わない。構成を切り替えるには、構成ごとに
   別のフォルダへ置いてそこを指す。
-- `compile_commands.json` は CMake なら `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`、Make 系なら bear で作る
-  （手順は [analysis-devcontainer.md](../analysis-devcontainer.md)）。
+- `compile_commands.json` は CMake なら `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`、Make 系ならドライランの解析（`make -n` の出力を
+  `compiledb` などで変換）を第一にし、bear は最後の手段にする（bear は実際にコンパイルした翻訳単位しか記録しないので、
+  フルビルドが要る）。手順は [analysis-devcontainer.md](../analysis-devcontainer.md)。
+
+### 方式の比較（#35）
+
+通らない行を出す方式を 2 つ比べた（2026-12-20。Ubuntu 24.04・LLVM 18.1.3。題材は公開の C ライブラリ zlib の 15 翻訳単位。
+`compile_commands.json` は手で書き、ビルドは走らせていない）。
+
+| 方式 | 時間（3 回の最短） | 通らない行の判定 |
+|------|------------------|------------------|
+| pp-trace（`FileChanged,SourceRangeSkipped`）| 0.57 秒 | 基準（コンパイラ自身が範囲を報告する） |
+| (a) `clang -E -dD -C` の行マーカーから推定 | 0.41 秒 | 本体のファイルで通らない 2,272 行のうち取りこぼし 0、**通る 48 行を通らないと誤判定** |
+| 参考: `clang -fsyntax-only` | 0.53 秒 | （判定しない。AST を作る費用の目安） |
+
+- (a) は、複数行にわたるマクロの呼び出し（`Assert(…,` の続きの行など）を、展開した結果が 1 行目に寄るため「出力されなかった行」
+  と区別できない。通る行を空白にすると、動くコードが束から消える（誤りの向きが危ない）ので、(a) は採らない。
+- (b) `PPCallbacks` だけを載せた小さな道具は、pp-trace から AST の分を除いたものに当たる。C では AST の費用は前処理の
+  1.4 倍程度（上の表）で、作る・保守する費用に見合わないので、今は作らない。**#34 の最初の C++ の題材で、pp-trace の時間が
+  前処理（`clang -E`）の数倍を超えたら作る**（C++ はテンプレートで AST が重い）。
+- 採った方式: pp-trace。生成器は `tools/atlas_view.py`（標準ライブラリだけ）。
 
 ## 処理の流れ
 
@@ -59,16 +79,25 @@ flowchart TB
    `00-setup/configurations.md` に、構成名・ビルドのオプション（`-D`・CMake の変数・Kconfig の `.config`）・
    その構成が表す製品や用途を書く。断面のコミット（`scope.md`）と対にする。
 2. **構成ごとに `compile_commands.json` を作る。** 置き場は作業フォルダ（解析対象の外。`SB-5`）。
-3. **翻訳単位ごとに pp-trace を動かす。** `compile_commands.json` の各項目のコマンドで
-   `pp-trace --callbacks=If,Elif,Else,Endif,SourceRangeSkipped <file> -- <フラグ>` を実行する。
-   ヘッダの中の範囲も、そのヘッダのパスと行で出てくる。
+3. **翻訳単位ごとに pp-trace を動かす。** `compile_commands.json` の各項目のフラグ（出力・依存ファイルの引数を除く）で
+   `pp-trace --callbacks=FileChanged,SourceRangeSkipped <file> -- <フラグ>` を実行する（`atlas_view.py build`）。
+   ヘッダの中の範囲も、そのヘッダのパスと行で出てくる。生成ヘッダ（CMake の生成ターゲット・Kconfig の `make prepare` で
+   作るもの）は先に作っておく。
+   - **確定できない翻訳単位は使わない（fail-closed）。** 終了コードが 0 でない翻訳単位（`#include` の解決に 1 件でも
+     失敗したものを含む）の結果は捨て、`unknown.json` に理由を書く。それらからしか見えなかったファイルは UNKNOWN（`GP-5`）で、
+     空白にもしないし「ビルドに入らない」ともしない。生成ヘッダが無いまま空白にすると、本当は動くコードが消えるため。
+   - **ディレクティブの行は残す。** pp-trace の範囲は両端の `#elif`・`#else`・`#endif` の行を含むが、ディレクティブの行
+     （`\` で続く行を含む）は通らない行に数えない。
 4. **通らなかった範囲を記録する。** 同じヘッダが複数の翻訳単位から読まれ、通る範囲が翻訳単位で違うことがある。
    そのときは「どの翻訳単位でも通らない行」だけを空白にし、食い違いは `include-variance.json` に残す
-   （ヘッダの扱いが翻訳単位で変わること自体が、仕様に書くべき事実になりうる）。
-5. **構成ビューを作る。** 通らない行を空白に置き換えたコピーを `views/<構成>/` に置く。`#if` 行は残し、
+   （ヘッダの扱いが翻訳単位で変わること自体が、仕様に書くべき事実になりうる）。1 つの翻訳単位で同じヘッダを 2 回読んだ
+   ときは、2 回とも通らなかった行だけを、その翻訳単位で通らない行とする。
+5. **構成ビューを作る（必要なときだけ）。** 正本は `skipped.json`（と `presence.json`）で、通らない行を空白に置き換えた
+   写しは `--materialize` を付けたときだけ `views/<構成>/view/` に作る（構成の数だけ原典を複製しない）。`#if` 行は残し、
    行数・行の位置は原典と同じにする。翻訳単位に一度も現れないファイル（ビルドに入らないファイル）は
    `unbuilt.txt` に列挙する。
-6. **条件の表を作る。** 全構成の結果を重ね、行の範囲ごとに「成り立つ構成の集合」を持つ `presence.json` を作る。
+6. **条件の表を作る。** 全構成の結果を重ね、行の範囲ごとに「成り立つ構成の集合」を持つ `presence.json` を作る
+   （`atlas_view.py presence`）。どれかの構成で UNKNOWN のファイルは `unknown` に構成の名前を残す。
    ナレッジの項目はこの表から presence condition を引く。
 7. **索引と分析に使う。** graphify は構成ビューに対して動かす（構成ごとの分母）。clangd は構成ごとの
    `compile_commands.json` を指す。AI が読むのも構成ビューで、根拠は原典の `path:line` で書く。
@@ -80,11 +109,12 @@ flowchart TB
   configurations.lock.json          # 構成名 → ビルドのオプション・断面コミット・道具の版
   <構成名>/
     compile_commands.json
-    skipped.json                    # { "<相対パス>": [[開始行, 終了行], ...] }
-    include-variance.json           # ヘッダの範囲が翻訳単位で食い違うもの
+    skipped.json                    # [{"path": "<相対パス>", "start": 開始行, "end": 終了行}, ...]（正本）
+    include-variance.json           # { "<相対パス>": [[開始行, 終了行], ...] } 翻訳単位で食い違う行
+    unknown.json                    # {"tus": [{"tu", "exit", "reason"}], "files": [UNKNOWN のファイル]}
     unbuilt.txt                     # どの翻訳単位にも現れないソース
-    src/...                         # 構成ビュー（原典と同じ相対パス・同じ行数）
-  presence.json                     # { "<相対パス>": [{"lines": [a, b], "configs": ["cfgA", "cfgB"]}] }
+    view/...                        # 構成ビュー（--materialize のときだけ。原典と同じ相対パス・同じ行数）
+  presence.json                     # {"files": { "<相対パス>": [{"lines": [a, b], "configs": [...]}] }, "unknown": { "<相対パス>": [構成] }}
 ```
 
 `presence.json` と `configurations.lock.json` は小さいので調査の置き場（`00-setup/`）に入れる。構成ビュー本体は作り直せる
