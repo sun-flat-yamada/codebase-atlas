@@ -56,6 +56,7 @@ import argparse
 import codecs
 import csv
 import datetime as _dt
+import fnmatch
 import hashlib
 import json
 import os
@@ -82,6 +83,7 @@ import atlas_plan  # noqa: E402
 import atlas_review  # noqa: E402
 import atlas_skills  # noqa: E402
 import atlas_unit  # noqa: E402
+import atlas_view  # noqa: E402
 from atlas_graph import native_path, read_gate_config  # noqa: E402
 
 VERSION = "0.1.0"
@@ -101,7 +103,9 @@ DECISIONS_FILE = "00-setup/decisions.md"  # 分母を縮める判断の記録（
 DENOMINATOR_FILE = "denominator.json"  # runs/<走行>/ に置く。完了のゲートが前の走行と比べる
 DENOMINATOR_KINDS = {"configurations": "config", "partitions": "partition", "units": "unit"}
 ADR_HEAD_RE = re.compile(r"^## ADR-(\d+):")
-ADR_DROP_RE = re.compile(r"(config|partition|unit):([^\s,、，]+)")
+ADR_DROP_RE = re.compile(r"(config|partition|unit|never-built):([^\s,、，]+)")
+PRESENCE_FILE = "00-setup/presence.json"  # 構成ごとの通る行の表（atlas_view.py presence の出力。#35・#140）
+GATE_LIST_MAX = 20  # 1 つの検査で並べる指摘の上限（残りは件数だけ）
 PLAYBOOK_COUNTS = ("ep", "bnd", "mod")
 SKELETON_DIRS = ("00-setup", "01-plan", "facts", "ai-knowledge", "human-knowledge", "review", "queue", "runs")
 SHARD_DIR = ".atlas-shards"
@@ -697,6 +701,7 @@ DECISIONS_TEMPLATE = """# 調査の判断の記録（ADR）
 1. 末尾に `## ADR-N: <題>` を足す（N は連番。過去の ADR は書き換えず、覆すときは新しい ADR で `Supersedes: ADR-N`）。
 2. 節は 判断日・背景・選択肢・決定・理由・影響 と、外す項目を機械で読める形で書く 1 行
    `- **分母から外す**: config:<構成> partition:<区画> unit:<単位>`（種類:名前 を空白か読点で区切る）。
+   どの構成でも通らない範囲（G-NEVER-BUILT）を外すときは never-built:<パスか glob>。
 
 <!-- 記載例:
 ## ADR-1: 構成 legacy-x を調査の対象から外す
@@ -3661,6 +3666,82 @@ def adr_problems(repo: Path, cfg: dict[str, str], branch: str) -> list[str]:
     return problems
 
 
+# ---- 構成で変わる範囲のゲート（G-PRESENCE・G-NEVER-BUILT。#140） ---------------------------------------
+
+
+def load_presence(repo: Path) -> dict | None:
+    path = repo / PRESENCE_FILE
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise InputError(f"{PRESENCE_FILE} が読めません: {e}") from e
+    if not isinstance(data, dict) or not isinstance(data.get("files", {}), dict):
+        raise InputError(f"{PRESENCE_FILE} は atlas_view.py presence の出力の形です")
+    return data
+
+
+def capped(problems: list[str], what: str) -> list[str]:
+    if len(problems) <= GATE_LIST_MAX:
+        return problems
+    return [*problems[:GATE_LIST_MAX], f"{what}: ほか {len(problems) - GATE_LIST_MAX} 件"]
+
+
+def presence_problems(repo: Path, facts: list[dict]) -> list[str]:
+    """G-PRESENCE: 構成で変わる範囲（どれかの構成で通らない行）を根拠に持つ事実に、presence があるか。
+
+    presence.json が無い（構成が 1 つ・まだ作っていない）なら調べない。
+    all は「すべての構成」なので、変わる範囲には使えない。
+    """
+    table = load_presence(repo)
+    if table is None:
+        return []
+    problems = []
+    for f in sorted(facts, key=lambda x: x["id"]):
+        cond = str(f.get("presence", "") or "").strip()
+        if cond and cond != "all":
+            continue
+        for ref in f.get("refs", []):
+            rows = atlas_view.overlapping(table, ref["path"], int(ref["start"]), int(ref["end"]))
+            if rows:
+                configs = sorted({c for r in rows for c in r["configs"]}) or ["どの構成でも通らない"]
+                problems.append(
+                    f"構成で変わる範囲を根拠に持つ事実に presence がありません（G-PRESENCE）: {f['id']} "
+                    f"{ref['path']}:{ref['start']}-{ref['end']}（通る構成: {', '.join(configs)}）"
+                )
+                break
+    return capped(problems, "G-PRESENCE")
+
+
+def never_built_problems(repo: Path, facts: list[dict]) -> list[str]:
+    """G-NEVER-BUILT: どの構成でも通らない範囲が、ナレッジ（その範囲を根拠に持つ事実）か ADR で扱われているか。
+
+    ADR は decisions.md の「分母から外す」に never-built:<パスか glob> と書く（そのファイルの範囲をまとめて外す）。
+    """
+    table = load_presence(repo)
+    if table is None:
+        return []
+    decisions = repo / DECISIONS_FILE
+    drops, _ = adr_drops(decisions.read_text(encoding="utf-8") if decisions.is_file() else "")
+    globs = [d.split(":", 1)[1] for d in drops if d.startswith("never-built:")]
+    cited: dict[str, list[tuple[int, int]]] = {}
+    for f in facts:
+        for ref in f.get("refs", []):
+            cited.setdefault(ref["path"], []).append((int(ref["start"]), int(ref["end"])))
+    problems = []
+    for rel, a, b in atlas_view.never_built(table):
+        if any(fnmatch.fnmatchcase(rel, g) for g in globs):
+            continue
+        if any(s <= b and a <= e for s, e in cited.get(rel, [])):
+            continue
+        problems.append(
+            f"どの構成でも通らない範囲が扱われていません（G-NEVER-BUILT）: {rel}:{a}-{b}"
+            f"（ナレッジに書くか、{DECISIONS_FILE} の ADR で「分母から外す」に never-built:{rel} と書く）"
+        )
+    return capped(problems, "G-NEVER-BUILT")
+
+
 # ---- 調査用のゲート（#37） -------------------------------------------------------------------
 
 
@@ -3707,6 +3788,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
         else []
     )
     presence_by_fact = {f["id"]: f.get("presence", "") for f in facts}
+    problems += presence_problems(repo, facts)  # 構成で変わる根拠には presence（G-PRESENCE。#140）
     missing_views: set[str] = set()
     for f in facts:
         for ref in f.get("refs", []):
@@ -3780,6 +3862,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
             problems.append(f"判断待ちが {len(open_)} 件残っています（queue list で確かめる）")
     if layer == "finish":
         problems += adr_problems(repo, cfg, branch)  # 分母を黙って縮めない（#44）
+        problems += never_built_problems(repo, facts)  # どの構成でも通らない範囲を黙って捨てない（#140）
     return problems
 
 

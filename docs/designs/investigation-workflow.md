@@ -367,6 +367,8 @@ Playbook が仕様生成ワークフローの `00-ingestion/gate-config.env` か
 | 節目（続き） | 確認の台帳（`review/status.review.jsonl`）が検証に合い、表示（`review/states.*`）と合う（#25・#38。[review-status-and-audit.md](review-status-and-audit.md) の「実装」） |
 | 完了（`finish`。explore・update・audit） | 節目の検査に加えて、計画の単位（`01-plan/units/*.json`）がすべて終わっている（生成と検証役の合格。`ATLAS_VERIFY=optional` なら生成まで）か保留としてキューにあること、判断待ちが 0 件 |
 | 完了（`finish`。すべての種類） | 前の走行より減った分母（構成・区画・単位）に ADR がある（#44） |
+| 節目（続き） | `00-setup/presence.json` があれば、構成で変わる範囲を根拠に持つ事実に `presence` がある（`G-PRESENCE`。#140） |
+| 完了（続き） | どの構成でも通らない範囲が、それを根拠に持つ事実か ADR（`never-built:<パス>`）で扱われている（`G-NEVER-BUILT`。#140） |
 
 **1 段目の検査とやり直しの上限（#16）**: `ask --unit-file` は出力を 1 段目の検査にかけ、落ちたものは検証役に回さず、
 理由つきでやり直しに戻す（終了コード 4）。合格の後の失敗（1 段目と検証役の差し戻し）が `ATLAS_MAX_TRIES`（既定 3）回に
