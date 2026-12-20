@@ -1,0 +1,100 @@
+"""構成で変わる範囲のゲート（G-PRESENCE・G-NEVER-BUILT。#140）の単体テスト。
+
+presence.json（atlas_view.py presence の出力）の、構成で変わる範囲を根拠に持つ事実に presence が無いと落ち、
+どの構成でも通らない範囲は、それを根拠に持つ事実か ADR（分母から外す never-built:<パス>）で扱えば通ること、
+UNKNOWN の構成があるファイルは言い切らないこと、presence.json が無ければ調べないことを確かめる。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+
+import atlas_run  # noqa: E402
+import atlas_view  # noqa: E402
+from test_atlas_review import ReviewCase  # noqa: E402
+
+TABLE = {
+    "files": {
+        "src/net.c": [
+            {"lines": [4, 4], "configs": ["cfg-a"]},
+            {"lines": [8, 8], "configs": []},
+        ],
+        "src/old.c": [{"lines": [1, 9], "configs": []}],
+        "src/maybe.c": [{"lines": [2, 3], "configs": []}],
+    },
+    "unknown": {"src/maybe.c": ["cfg-b"]},
+}
+
+
+class PureTest(unittest.TestCase):
+    def test_overlap_and_never_built(self):
+        self.assertEqual(atlas_view.overlapping(TABLE, "src/net.c", 3, 5), [TABLE["files"]["src/net.c"][0]])
+        self.assertEqual(atlas_view.overlapping(TABLE, "src/net.c", 5, 7), [])
+        self.assertEqual(atlas_view.never_built(TABLE), [("src/net.c", 8, 8), ("src/old.c", 1, 9)])
+
+
+class GateTest(ReviewCase):
+    def write_table(self) -> None:
+        path = self.repo / atlas_run.PRESENCE_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(TABLE), encoding="utf-8")
+
+    def facts(self, **change) -> list[dict]:
+        return [{**f, **change} for f in atlas_run.read_ledger(self.repo)]
+
+    def test_no_table_no_check(self):
+        self.assertEqual(atlas_run.presence_problems(self.repo, self.facts(presence="")), [])
+        self.assertEqual(atlas_run.never_built_problems(self.repo, self.facts()), [])
+
+    def test_presence_is_required_on_varying_evidence(self):
+        self.write_table()
+        self.assertEqual(atlas_run.presence_problems(self.repo, self.facts()), [])  # cfg-a || cfg-b がある
+        for missing in ("", "all"):
+            [problem] = atlas_run.presence_problems(self.repo, self.facts(presence=missing))
+            self.assertIn("G-PRESENCE", problem)
+            self.assertIn("src/net.c:3-5（通る構成: cfg-a）", problem)
+        cfg = atlas_run.load_config(self.repo)
+        # 台帳の事実に presence が無ければ、節目のゲートが止める
+        ledger = self.repo / "facts" / "ledger.jsonl"
+        rows = [json.loads(x) for x in ledger.read_text("utf-8").splitlines() if x.strip()]
+        ledger.write_text("".join(json.dumps({**r, "presence": ""}) + "\n" for r in rows), encoding="utf-8")
+        self.assertTrue(any("G-PRESENCE" in p for p in atlas_run.gate_problems(self.repo, cfg, "milestone")))
+
+    def test_never_built_needs_knowledge_or_an_adr(self):
+        self.write_table()
+        problems = atlas_run.never_built_problems(self.repo, self.facts())
+        self.assertEqual([p.split(": ", 1)[1].split("（")[0] for p in problems], ["src/net.c:8-8", "src/old.c:1-9"])
+        cited = self.facts()
+        cited[0] = {**cited[0], "refs": [*cited[0]["refs"], {"path": "src/net.c", "start": 7, "end": 9}]}
+        self.assertEqual(len(atlas_run.never_built_problems(self.repo, cited)), 1)
+        decisions = self.repo / atlas_run.DECISIONS_FILE
+        decisions.write_text(
+            decisions.read_text("utf-8")
+            + "\n## ADR-1: 使っていない古い実装を外す\n\n- **分母から外す**: never-built:src/old.c\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(atlas_run.never_built_problems(self.repo, cited), [])
+        decisions.write_text(
+            decisions.read_text("utf-8") + "\n## ADR-2: 残りも外す\n\n- **分母から外す**: never-built:src/*\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(atlas_run.never_built_problems(self.repo, self.facts()), [])
+
+    def test_many_problems_are_capped(self):
+        many = {"files": {f"src/f{n:03}.c": [{"lines": [1, 1], "configs": []}] for n in range(30)}, "unknown": {}}
+        path = self.repo / atlas_run.PRESENCE_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(many), encoding="utf-8")
+        problems = atlas_run.never_built_problems(self.repo, [])
+        self.assertEqual(len(problems), atlas_run.GATE_LIST_MAX + 1)
+        self.assertIn("ほか 10 件", problems[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

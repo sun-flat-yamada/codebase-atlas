@@ -247,6 +247,23 @@ def presence(out: Path, configs: list[str]) -> dict:
     return {"files": files, "unknown": {rel: sorted(cs) for rel, cs in sorted(unknown.items())}}
 
 
+def overlapping(presence: dict, path: str, start: int, end: int) -> list[dict]:
+    """presence.json の行のうち、path の start〜end 行と重なるもの（構成で変わる範囲・どの構成でも通らない範囲）。"""
+    return [r for r in presence.get("files", {}).get(path, []) if r["lines"][0] <= end and start <= r["lines"][1]]
+
+
+def never_built(presence: dict) -> list[tuple[str, int, int]]:
+    """どの構成でも通らない範囲（configs が空の行）。UNKNOWN の構成があるファイルは除く（言い切らない。GP-5）。"""
+    unknown = presence.get("unknown", {})
+    return [
+        (rel, r["lines"][0], r["lines"][1])
+        for rel, rows in sorted(presence.get("files", {}).items())
+        if not unknown.get(rel)
+        for r in rows
+        if not r["configs"]
+    ]
+
+
 def load_entries(path: Path) -> list[dict]:
     db = path / "compile_commands.json" if path.is_dir() else path
     if not db.is_file():

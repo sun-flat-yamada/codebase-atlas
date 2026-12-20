@@ -1,6 +1,6 @@
 # Proposal: 条件コンパイルの多いコードで、指定した構成のソースを確定する（構成ビュー）
 
-**状態**: 生成器は実装済み（`tools/atlas_view.py`。#35）。ゲート（`G-PRESENCE`・`G-NEVER-BUILT`）と TypeScript は未実装（#140）
+**状態**: 生成器（`tools/atlas_view.py`。#35）とゲート（`G-PRESENCE`・`G-NEVER-BUILT`。`atlas_run.py gate`。#140）は実装済み。TypeScript は未実装（#145）
 **対象言語**: C・C++ が主。TypeScript のビルド時定数にも同じ考え方を使う
 **関連する規約**: GP-2（コードグラフ）・GP-4（トレーサビリティ）・GP-5（UNKNOWN）・GP-7（スコープ）・GP-9（機械可読）・GP-108（決定的な検算）・SB-1（裏取り）・SB-5（非破壊）
 **ワークフロー**: 既存の仕様生成パイプライン（`init.sh`・Phase 0〜4・`gates.sh`）とは独立したコードベース調査ワークフローとして動かす（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。ここに出てくる GP・SB は考え方を借りる元で、既存のゲートや規約をこのために書き換えない。
@@ -238,7 +238,7 @@ sequenceDiagram
 | `GP-108` graphify | 構成ビューに対して動かし、構成ごとの分母を作る。調査用のゲートでは「どれかの構成で通るファイル」を分母にする（既存の `G-GRAPHIFY` は変えない） |
 | `GP-2` コードグラフ | ノードに「成り立つ構成」の列を足す（全構成なら `all`） |
 | `GP-4` 根拠 `path:line` | 原典の行のまま（構成ビューは行が同じなのでそのまま書ける） |
-| ゲート（案。調査用） | `G-PRESENCE`: 構成で変わる範囲を根拠に持つ記述に `presence` があるか。`G-NEVER-BUILT`: どの構成でも通らない範囲が人間用のナレッジか ADR のどちらかで扱われているか |
+| ゲート（調査用。#140） | `G-PRESENCE`（節目）: 構成で変わる範囲（`00-setup/presence.json` の行）を根拠に持つ事実に `presence` があるか（空と `all` は不可）。`G-NEVER-BUILT`（完了）: どの構成でも通らない範囲が、その範囲を根拠に持つ事実か、ADR の「分母から外す」の `never-built:<パスか glob>` で扱われているか。UNKNOWN の構成があるファイルは言い切らない。`presence.json` が無ければどちらも調べない |
 
 ## 決めておきたいこと
 
