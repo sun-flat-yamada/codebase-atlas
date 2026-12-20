@@ -458,7 +458,7 @@ def lock_subset(lock: object, configs: list[str]) -> object:
 
 
 def fingerprint(
-    prefix: str, body: str, spec: dict, lock: object, dep_outputs: dict[str, str], model: str
+    prefix: str, body: str, spec: dict, lock: object, dep_outputs: dict[str, str], model: str, effort: str = ""
 ) -> tuple[str, dict]:
     parts = {
         "generator": GENERATOR,
@@ -469,7 +469,58 @@ def fingerprint(
         "depends_on": {d: dep_outputs[d] for d in sorted(dep_outputs)},
         "model": model,
     }
+    if effort:  # 指定したときだけ入れる（指定しない走行の指紋を変えない）
+        parts["effort"] = effort
     return hashlib.sha256(canonical(parts).encode("utf-8")).hexdigest(), parts
+
+
+# ---- モデルの割り振り（#29） ----------------------------------------------------------------
+
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+RULE_RE = re.compile(r"^(?P<type>[A-Za-z0-9_*-]+)(?:<=(?P<lines>[0-9]+))?=(?P<model>[^/\s]*)(?:/(?P<effort>[a-z]+))?$")
+
+
+def parse_model_rules(text: str) -> list[dict]:
+    """ATLAS_MODEL_RULES を読む。空白区切りの `<種類>[<=<行数>]=<モデル>[/<effort>]`。上から最初に合うものを使う。
+
+    種類は単位の定義の type（`*` はどれにも合う）。行数は単位の定義の sources が求める行数の合計の上限。
+    モデルを空にするとプランの既定（ATLAS_MODEL）のまま effort だけ決める。
+    """
+    rules = []
+    for tok in text.split():
+        m = RULE_RE.match(tok)
+        if not m:
+            raise UnitError(f"ATLAS_MODEL_RULES の書き方が違います: {tok}（<種類>[<=<行数>]=<モデル>[/<effort>]）")
+        effort = m["effort"] or ""
+        if effort and effort not in EFFORTS:
+            raise UnitError(f"effort は {'・'.join(EFFORTS)} のどれかです: {tok}")
+        rules.append(
+            {
+                "rule": tok,
+                "type": m["type"],
+                "max_lines": int(m["lines"]) if m["lines"] else None,
+                "model": m["model"],
+                "effort": effort,
+            }
+        )
+    return rules
+
+
+def requested_lines(spec: dict) -> int:
+    """単位の定義が求める行数の合計。ソースを読まずに決まる（入力指紋より先に割り振るため）。"""
+    return sum(max(0, int(s["end"]) - int(s["start"]) + 1) for s in spec.get("sources", []))
+
+
+def route_model(spec: dict, rules: list[dict]) -> dict | None:
+    """単位の種類と大きさから、規則の表で最初に合う行を返す。合わなければ None。"""
+    lines = requested_lines(spec)
+    for r in rules:
+        if r["type"] not in ("*", spec.get("type")):
+            continue
+        if r["max_lines"] is not None and lines > r["max_lines"]:
+            continue
+        return r
+    return None
 
 
 # ---- 構造化出力の検査（#15） ----------------------------------------------------------------------

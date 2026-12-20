@@ -607,6 +607,12 @@ ATLAS_SOURCE_BRANCH={source_branch}
 ATLAS_AUTH=subscription
 # 使うモデル（空ならプランの既定）。実行記録に残す。
 ATLAS_MODEL=
+# 単位の種類と大きさで使うモデルと effort を決める表（#29）。空白区切りの <種類>[<=<行数>]=<モデル>[/<effort>]。
+# 上から最初に合うものを使い、合わなければ ATLAS_MODEL。例: 'summary<=200=haiku/low invariant=opus/high *=sonnet'
+# 表は固定の題材で比べて（tools/atlas_ab.py。#30）から決める。空なら割り振らない。
+ATLAS_MODEL_RULES=
+# 既定の effort（low・medium・high・xhigh・max。空なら渡さない）。表の行の effort が優先する。
+ATLAS_EFFORT=
 # 解析の提供元に許す道具（読み取りだけ）。
 ATLAS_ALLOWED_TOOLS='{tools}'
 # 節目と完了のゲート（#37）。空なら走らせない。ATLAS_GATE_LAYER=milestone|finish が渡る。
@@ -1316,13 +1322,33 @@ def latest_basis(repo: Path) -> str:
     return max(found)[1]
 
 
+SYMBOLS_ENV = "ATLAS_SYMBOLS"
+
+
+def symbol_table() -> dict[str, dict] | None:
+    """いまの断面の clangd の索引の記号（ATLAS_SYMBOLS に atlas_clangd.py symbols の出力のパス）。無ければ None。
+
+    索引は作り直せる派生物で機械ごとのパスなので、設定ファイルではなく環境変数で渡す（#24・#36）。
+    """
+    path = os.environ.get(SYMBOLS_ENV, "")
+    if not path:
+        return None
+    try:
+        lines = Path(native_path(path)).read_text(encoding="utf-8").splitlines()
+        return {s["id"]: s for s in (json.loads(x) for x in lines if x.strip())}
+    except (OSError, json.JSONDecodeError, KeyError, TypeError) as e:
+        raise InputError(f"{SYMBOLS_ENV} の記号の一覧が読めません: {path}: {e}") from e
+
+
 def unit_current(repo: Path, cfg: dict[str, str], commit: str) -> dict[str, dict]:
     facts, items = read_ledger(repo), read_items(repo)
     read = source_reader(cfg)
+    symbols = symbol_table()
     out = {}
     for u in review_units(repo):
         fs, versions = unit_facts(repo, u["id"], facts, items)
-        out[u["id"]] = {"evidence_hash": atlas_review.evidence_hash(fs, read, commit)[0], "item_versions": versions}
+        digest = atlas_review.evidence_hash(fs, read, commit, symbols)[0]
+        out[u["id"]] = {"evidence_hash": digest, "item_versions": versions}
     return out
 
 
@@ -1635,7 +1661,9 @@ def unsafe_reason(directory: Path) -> str:
     return ""
 
 
-def claude_argv(cfg: dict[str, str], add_dirs: list[Path], model: str, tools: str | None = None) -> list[str]:
+def claude_argv(
+    cfg: dict[str, str], add_dirs: list[Path], model: str, tools: str | None = None, effort: str = ""
+) -> list[str]:
     """claude -p の引数。tools="" なら道具を 1 つも持たせない（組み立てた文脈だけで答える生成役。#15・#27）。"""
     exe = shlex.split(os.environ.get("ATLAS_CLAUDE_CMD", "claude"))
     # stream-json は API の再試行イベント（system/api_retry。error の種類と利用枠の戻る時刻）を受け取るため。
@@ -1647,6 +1675,8 @@ def claude_argv(cfg: dict[str, str], add_dirs: list[Path], model: str, tools: st
     model = model or cfg.get("ATLAS_MODEL", "")
     if model:
         argv += ["--model", model]
+    if effort:
+        argv += ["--effort", effort]
     if tools is not None:
         return [*argv, "--tools", tools]  # 道具が無いので、読ませる場所（--add-dir）も渡さない
     for d in add_dirs:
@@ -1884,7 +1914,25 @@ def unit_view_root(repo: Path, spec: dict, source: Path) -> Path:
     return source
 
 
-def prepare_unit(repo: Path, branch: str, spec: dict, view_root: Path, model: str, cfg: dict[str, str]) -> dict:
+def choose_model(cfg: dict[str, str], spec: dict | None, model: str, effort: str) -> tuple[str, str, str]:
+    """使うモデル・effort・選んだ表の行を決める（#29）。手で渡したもの > 割り振りの表 > ATLAS_MODEL・ATLAS_EFFORT。"""
+    try:
+        rules = atlas_unit.parse_model_rules(cfg.get("ATLAS_MODEL_RULES", ""))
+    except atlas_unit.UnitError as e:
+        raise InputError(str(e)) from e
+    default_effort = cfg.get("ATLAS_EFFORT", "")
+    if default_effort and default_effort not in atlas_unit.EFFORTS:
+        raise InputError(f"ATLAS_EFFORT は {'・'.join(atlas_unit.EFFORTS)} のどれかです: {default_effort}")
+    hit = atlas_unit.route_model(spec, rules) if spec and not model else None
+    rule = hit["rule"] if hit else ""
+    model = model or (hit["model"] if hit else "") or cfg.get("ATLAS_MODEL", "")
+    effort = effort or (hit["effort"] if hit else "") or default_effort
+    return model, effort, rule
+
+
+def prepare_unit(
+    repo: Path, branch: str, spec: dict, view_root: Path, model: str, cfg: dict[str, str], effort: str = ""
+) -> dict:
     """単位の文脈（前置きと本文）と入力指紋を決定的に作り、.atlas-work/ に置く（#17・#14）。秘密は伏せる（#27）。"""
     prefix = atlas_unit.build_prefix(repo, spec)
     summaries: dict[str, dict] = {}
@@ -1903,7 +1951,7 @@ def prepare_unit(repo: Path, branch: str, spec: dict, view_root: Path, model: st
     ]
     lock_path = repo / LOCK_FILE
     lock = json.loads(lock_path.read_text(encoding="utf-8")) if lock_path.is_file() else None
-    fp, parts = atlas_unit.fingerprint(prefix, body, spec, lock, dep_hashes, model)
+    fp, parts = atlas_unit.fingerprint(prefix, body, spec, lock, dep_hashes, model, effort)
     work = repo / ".atlas-work" / run_id(branch) / atlas_unit.slug(spec["unit"])
     work.mkdir(parents=True, exist_ok=True)
     (work / "prefix.md").write_text(prefix, encoding="utf-8", newline="\n")
@@ -1929,6 +1977,10 @@ def write_unit_outputs(repo: Path, branch: str, spec: dict, output: dict, view_r
     out_path = (base / "outputs" if in_shard else run_dir / "outputs") / f"{name}.json"
     write_json(out_path, output)
     facts = atlas_unit.build_facts(output, spec, view_root, source_commit, make_id)
+    table = symbol_table()
+    if table is not None:  # 根拠に記号の ID を添える（行がずれた先を記号で探せるように。#24）
+        for f in facts:
+            atlas_review.attach_symbols(f["refs"], list(table.values()))
     if in_shard:
         f = base / "facts" / f"{name}.jsonl"
         f.parent.mkdir(parents=True, exist_ok=True)
@@ -1998,13 +2050,13 @@ def cmd_ask(args: argparse.Namespace) -> int:
         reason = unsafe_reason(d)
         if reason:
             raise InputError(f"{reason}。確認なしに走りうるので、ここを読ませて呼びません")
-    model = args.model or cfg.get("ATLAS_MODEL", "")
+    model, effort, rule = choose_model(cfg, spec, args.model or "", args.effort or "")
     prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else ""
     extra: list[str] = []
     ctx: dict = {}
     if spec:
         try:
-            ctx = prepare_unit(repo, branch, spec, view_root, model, cfg)
+            ctx = prepare_unit(repo, branch, spec, view_root, model, cfg, effort)
         except atlas_unit.UnitError as e:
             raise InputError(str(e)) from e
         st = unit_state(all_unit_records(repo, unit))
@@ -2024,7 +2076,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
         ctx = {"meta": {"redactions": red}} if red else {}
     # 単位の定義で動かす生成役は、組み立てて秘密を伏せた文脈だけで答える。
     # 道具も読ませる場所も渡さない（#15・#27・#37）。
-    argv = claude_argv(cfg, [], model, tools="") if spec else claude_argv(cfg, add_dirs, model)
+    argv = claude_argv(cfg, [], model, "", effort) if spec else claude_argv(cfg, add_dirs, model, None, effort)
     proc = subprocess.run(
         [*argv, *extra],
         cwd=session_dir(repo),
@@ -2052,6 +2104,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
         "error": error,
         "resets_at": resets_at,
         "model": model,
+        "effort": effort,
+        "model_rule": rule,  # 割り振りの表で選んだ行（#29）。手で渡したときと既定のときは空
         "cost_usd": (result or {}).get("total_cost_usd"),  # 手元の見積もり（請求額と違いうる）
         "usage": (result or {}).get("usage"),
         "metrics": usage_metrics(result),
@@ -2669,6 +2723,20 @@ def cmd_plan_sample(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_plan_terms(args: argparse.Namespace) -> int:
+    """用語の候補をコードグラフから決定的に出す（#28）。計画と人間用の用語の節の補助で、ゲートはかけない。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    working_run(repo, load_state(repo))
+    graph = atlas_graph.load_graph(atlas_graph.resolve_graph_path(Path(native_path(args.graph))))
+    exclude = atlas_graph.compile_exclude(cfg.get("SOURCE_EXCLUDE", ""))
+    nodes = {i: n for i, n in graph.nodes.items() if not atlas_graph.is_excluded(n.get("source_file", ""), exclude)}
+    terms = atlas_plan.term_candidates(nodes, graph.edges, args.top)
+    write_json(repo / atlas_plan.TERMS, {"generated_from": "graph.json", "top": args.top, "terms": terms})
+    print(f"wrote {atlas_plan.TERMS}（{len(terms)} 語）")
+    return 0
+
+
 def cmd_plan_render(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
@@ -3190,6 +3258,12 @@ def cmd_units_pending(args: argparse.Namespace) -> int:
     return 0
 
 
+def model_key(record: dict) -> str:
+    """利用量の内訳の鍵。モデルが空ならプランの既定（default）。effort は渡したときだけ付ける。"""
+    key = record.get("model") or "default"
+    return f"{key}/{record['effort']}" if record.get("effort") else key
+
+
 def cmd_units_report(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     branch = working_run(repo, load_state(repo))
@@ -3227,6 +3301,11 @@ def cmd_units_report(args: argparse.Namespace) -> int:
         "tokens": dict(sorted(tokens.items())),
         "metrics": {**by_phase, "all": every},
         "per_generated_unit": {"units": len(generated), **per_unit},
+        # モデルと effort ごとの内訳。割り振りの表を決めるときに見る（#29）
+        "by_model": {
+            key: summarize_metrics([r for r in records if model_key(r) == key])
+            for key in sorted({model_key(r) for r in records})
+        },
     }
     print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
     return 0
@@ -3580,7 +3659,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--unit-file", help="単位の定義（JSON）。文脈・入力指紋・構造化出力・項目の組み立てを行う（#14・#15・#17）"
     )
     k.add_argument("--add-dir", action="append", default=[], help="ほかに読ませるディレクトリ（構成ビューなど）")
-    k.add_argument("--model")
+    k.add_argument("--model", help="使うモデル（割り振りの表より優先する。#29）")
+    k.add_argument("--effort", choices=atlas_unit.EFFORTS, help="effort（割り振りの表より優先する。#29）")
     k.add_argument("--unit", help="単位の名前（利用量を runs/<走行>/units.jsonl に記録し、二重に作らない）")
     k.add_argument("--redo", action="store_true", help="終わった単位を作り直す")
     k.add_argument("--context-sha256", help="渡した文脈のハッシュ（#17）")
@@ -3660,6 +3740,10 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--entries", help="入口と設定の候補（1 行に 1 つ）。既定は Playbook の list-ep")
     ps.add_argument("--churn-commits", type=int, default=200, help="変化を数える直近のコミット数")
     ps.set_defaults(func=cmd_plan_sample)
+    pt = with_repo(pls.add_parser("terms", help="用語の候補をコードグラフから決定的に出す（参考。#28）"))
+    pt.add_argument("--graph", required=True)
+    pt.add_argument("--top", type=int, default=100)
+    pt.set_defaults(func=cmd_plan_terms)
     pr = with_repo(pls.add_parser("render", help="正本から work-plan・roadmap・計画レビューの資料を作る"))
     pr.add_argument("--graph")
     pr.set_defaults(func=cmd_plan_render)

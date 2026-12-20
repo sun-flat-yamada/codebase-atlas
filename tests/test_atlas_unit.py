@@ -417,3 +417,62 @@ class ShardUnitTest(UnitPipelineCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ModelRoutingTest(UnitPipelineCase):
+    """単位の種類と大きさでモデルと effort を規則で割り振り、走行記録に残す（#29）。"""
+
+    def set_config(self, **values: str) -> None:
+        cfg = self.repo / "atlas.config.env"
+        text = cfg.read_text("utf-8")
+        for key, value in values.items():
+            text = text.replace(f"\n{key}=\n", f"\n{key}={value}\n")
+        cfg.write_text(text, encoding="utf-8")
+
+    def test_rules_are_parsed_and_first_match_wins(self):
+        rules = atlas_unit.parse_model_rules("module<=5=haiku/low module=sonnet *=/high")
+        spec = {"type": "module", "sources": [{"path": "a", "start": 1, "end": 9}]}
+        self.assertEqual(atlas_unit.requested_lines(spec), 9)
+        self.assertEqual(atlas_unit.route_model(spec, rules)["model"], "sonnet")
+        spec["sources"][0]["end"] = 5
+        self.assertEqual(atlas_unit.route_model(spec, rules)["rule"], "module<=5=haiku/low")
+        other = atlas_unit.route_model({"type": "api", "sources": []}, rules)
+        self.assertEqual((other["model"], other["effort"]), ("", "high"))
+        self.assertIsNone(atlas_unit.route_model({"type": "api", "sources": []}, rules[:2]))
+        for bad in ("module", "module=opus/fast", "mod ule=opus"):
+            with self.assertRaises(atlas_unit.UnitError):
+                atlas_unit.parse_model_rules(bad)
+
+    def test_rule_picks_model_and_effort_and_is_recorded(self):
+        self.set_config(ATLAS_MODEL_RULES="'module<=20=haiku/low *=opus'", ATLAS_EFFORT="medium")
+        rc, _, err = self.ask(self.spec())
+        self.assertEqual(rc, 0, err)
+        argv = self.calls()[-1]["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], "haiku")
+        self.assertEqual(argv[argv.index("--effort") + 1], "low")
+        rec = self.records()[-1]
+        self.assertEqual((rec["model"], rec["effort"], rec["model_rule"]), ("haiku", "low", "module<=20=haiku/low"))
+        rc, out, err = run("units", "report", "--repo", str(self.repo))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["by_model"]["haiku/low"]["calls"], 1)
+
+    def test_explicit_arguments_win_over_the_rules(self):
+        self.set_config(ATLAS_MODEL_RULES="'*=haiku/low'")
+        rc, _, err = self.ask(self.spec(), "--model", "opus", "--effort", "max")
+        self.assertEqual(rc, 0, err)
+        argv = self.calls()[-1]["argv"]
+        self.assertEqual((argv[argv.index("--model") + 1], argv[argv.index("--effort") + 1]), ("opus", "max"))
+        self.assertEqual(self.records()[-1]["model_rule"], "")
+
+    def test_without_effort_the_fingerprint_is_unchanged(self):
+        args = ("p", "b", {"presence": "", "configs": []}, None, {}, "m")
+        self.assertEqual(atlas_unit.fingerprint(*args)[0], atlas_unit.fingerprint(*args, "")[0])
+        self.assertNotEqual(atlas_unit.fingerprint(*args)[0], atlas_unit.fingerprint(*args, "high")[0])
+        self.assertNotIn("--effort", atlas_run.claude_argv({}, [], "", ""))
+
+    def test_bad_rule_stops_before_calling(self):
+        self.set_config(ATLAS_MODEL_RULES="'module'")
+        rc, _, err = self.ask(self.spec())
+        self.assertEqual(rc, 2)
+        self.assertIn("ATLAS_MODEL_RULES", err)
+        self.assertEqual(self.calls(), [])
