@@ -646,6 +646,9 @@ ATLAS_USAGE_LIMIT_WAIT_MS=900000
 ATLAS_CAPACITY_WAIT_MS=1800000
 # 利用枠の戻る時刻が分からないときに、resume が次に試すまでの間隔（秒）。
 ATLAS_RESUME_INTERVAL_S=1800
+# 根拠のハッシュに、引用範囲が参照するマクロと型の定義も入れるか（on か off。#125）。
+# 無い設定（この行の無い古い導入）は off。on にすると、定義を参照する確認済みの単位は次の監査で一度だけ要再確認になる。
+ATLAS_HASH_DEFINITIONS=on
 # 秘密情報の検査器（#27）。gitleaks（解析用コンテナに版固定で入れる）。見つからないときは送らずに止まる。
 ATLAS_SECRET_SCANNER=gitleaks
 # ソースが UTF-8 で読めないときに順に試す文字コード（空白区切り。#85）。空なら UTF-8 だけ（読めない所は置換）。
@@ -1739,10 +1742,11 @@ def unit_current(repo: Path, cfg: dict[str, str], commit: str) -> dict[str, dict
     facts, items = read_ledger(repo), read_items(repo)
     read = source_reader(cfg)
     symbols = symbol_table()
+    with_definitions = cfg.get("ATLAS_HASH_DEFINITIONS", "off") == "on"
     out = {}
     for u in review_units(repo):
         fs, versions = unit_facts(repo, u["id"], facts, items)
-        digest = atlas_review.evidence_hash(fs, read, commit, symbols)[0]
+        digest = atlas_review.evidence_hash(fs, read, commit, symbols, with_definitions)[0]
         out[u["id"]] = {"evidence_hash": digest, "item_versions": versions}
     return out
 
