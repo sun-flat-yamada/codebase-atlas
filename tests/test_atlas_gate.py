@@ -470,6 +470,39 @@ class GateTest(GateCase):
         rc, out, _ = self.r("gate", "milestone")
         self.assertEqual(rc, 0, out)
 
+    def test_worklist_lists_only_units_whose_evidence_changed(self):
+        """差分更新の作業リスト（#112）: 根拠に関係の無い変更では空、根拠の行の変更ではその単位だけが出る。"""
+        spec = self.plan_with_unit()
+        self.assertEqual(self.ask(spec)[0], 0)
+        self.assertEqual(self.r("verify", "--unit-file", str(spec))[0], 0)
+        self.commit_all("unit")
+        self.assertEqual(self.r("finish")[0], 0)
+        worklist = self.repo / "01-plan" / "update" / "worklist.txt"
+        self.team_commit("src/main.c", "int main(void) { return 2; }\n")
+        os.environ["ATLAS_TODAY"] = "20261220"
+        self.assertEqual(self.r("start", "update")[0], 0)
+        rc, _, err = run("units", "worklist", "--repo", str(self.repo), "--head", "main")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([x for x in worklist.read_text("utf-8").splitlines() if not x.startswith("#")], [])
+        self.commit_all("worklist")
+        self.assertEqual(self.r("abandon", "--reason", "next")[0], 0)
+        text = (self.source / "src" / "net.c").read_text("utf-8").replace("return fd > 0;", "return fd >= 0;")
+        self.team_commit("src/net.c", text)
+        self.team_commit("src/new.c", "int added(void) { return 1; }\n")
+        os.environ["ATLAS_TODAY"] = "20261221"
+        self.assertEqual(self.r("start", "update")[0], 0)
+        rc, _, err = run("units", "worklist", "--repo", str(self.repo), "--head", "main")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([x for x in worklist.read_text("utf-8").splitlines() if not x.startswith("#")], ["mod/net"])
+        detail = json.loads(worklist.with_suffix(".json").read_text("utf-8"))
+        self.assertIn("範囲が変わった: src/net.c:1-9", detail["units"][0]["reasons"])
+        self.assertEqual(detail["not_in_bundle"], ["src/new.c"])
+        # 作業リストの単位を作り直すと、節目のゲートに通る
+        self.assertNotIn("skip", self.ask(spec)[1])
+        self.commit_all("redo")
+        rc, out, _ = self.r("gate", "milestone")
+        self.assertEqual(rc, 0, out)
+
 
 if __name__ == "__main__":
     unittest.main()
