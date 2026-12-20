@@ -21,6 +21,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import random
 import re
 from collections import Counter, defaultdict
@@ -31,6 +32,7 @@ WORK_PLAN = "01-plan/work-plan.md"
 ROADMAP = "01-plan/roadmap.md"
 OVERVIEW = "01-plan/plan/overview.md"
 SAMPLES = "01-plan/plan/samples.tsv"
+TERMS = "01-plan/plan/term-candidates.json"  # 用語の候補（#28。参考の出力で、ゲートはかけない）
 CHECKPOINTS = "01-plan/plan/checkpoints.jsonl"
 UNITS_DIR = "01-plan/units"
 GENERATED = (WORK_PLAN, ROADMAP, OVERVIEW)
@@ -601,6 +603,95 @@ def plan_problems(repo: Path, rendered: dict[str, str] | None) -> list[str]:
         elif path.read_text(encoding="utf-8") != text:
             problems.append(f"正本と合いません（手で直した？）: {rel}（plan render で作り直す）")
     return problems
+
+
+# ---- 用語の候補（#28） -------------------------------------------------------------------------------
+
+# どのコードにも出る言語・枠組みの語。用語の候補から外す（名寄せや説明は LLM・人の仕事で、ここでは数えるだけ）。
+TERM_STOPWORDS = frozenset(
+    """
+    the and for with from into get set has have new old add del delete remove update create make init impl
+    internal detail details util utils utility helper helpers manager base common core main test tests mock
+    std ptr unique shared weak const static void int long char bool float double string str size len count
+    num idx index iter iterator begin end next prev first last list map vec vector array dict hash key value
+    val data info type types kind obj object item items elem element node nodes context ctx config cfg opt
+    options param params arg args result results error errors err status state handle handler callback
+    component service module props prop dto payload observable interface abstract default factory builder
+    wrapper adapter proxy util tmp temp buf buffer src dst lhs rhs this self other none null true false
+    """.split()
+)
+_SPLIT_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
+
+
+def split_identifier(name: str) -> list[str]:
+    """識別子を語に分ける（CamelCase・snake_case・kebab-case・数字）。小文字で返す。"""
+    words: list[str] = []
+    for part in re.split(r"[^A-Za-z0-9]+", name):
+        words += [w.lower() for w in _SPLIT_RE.findall(part)]
+    return words
+
+
+def _term_words(name: str) -> list[str]:
+    return [w for w in split_identifier(name) if len(w) >= 3 and not w.isdigit() and w not in TERM_STOPWORDS]
+
+
+def term_candidates(nodes: dict[str, dict], edges: list[dict], top: int = 100) -> list[dict]:
+    """コードグラフの記号とディレクトリの名前から、用語の候補を決定的に出す（#28）。
+
+    - 語は、型・関数などの記号の名前と、ディレクトリの名前を分けたもの（ローカル変数などは graphify が持たない）。
+    - 数えるのは、その語を名前に持つ記号が、別のファイルからどれだけ参照されるか（ファイルをまたぐ参照の数）。
+    - 多くのファイルに現れる語は弱める（IDF）。全ファイルの半分を超えて現れる語は汎用の語として外す。
+    - 1 つのファイルにしか無く、ほかから参照もされない語は外す。
+    候補の名寄せ・日本語名・説明は LLM と人が付ける（ここでは候補と根拠だけ）。
+    """
+    code = {i: n for i, n in nodes.items() if n.get("file_type", "code") == "code" and n.get("source_file")}
+    files = sorted({n["source_file"] for n in code.values()})
+    if not files:
+        return []
+    cross_in: Counter = Counter()
+    for e in edges:
+        a, b = code.get(e["source"]), code.get(e["target"])
+        if a and b and a["source_file"] != b["source_file"]:
+            cross_in[e["target"]] += 1
+    word_files: dict[str, set[str]] = defaultdict(set)
+    word_refs: Counter = Counter()
+    word_examples: dict[str, set[str]] = defaultdict(set)
+    word_where: dict[str, set[str]] = defaultdict(set)
+    for nid, n in code.items():
+        label = str(n.get("label", "")).strip().lstrip(".").removesuffix("()")
+        if not label or label == Path(n["source_file"]).name:
+            continue
+        for w in set(_term_words(label)):
+            word_files[w].add(n["source_file"])
+            word_refs[w] += cross_in[nid]
+            word_examples[w].add(label)
+            loc = str(n.get("source_location", "")).lstrip("L")
+            word_where[w].add(f"{n['source_file']}:{loc}" if loc.isdigit() else n["source_file"])
+    for f in files:
+        for d in f.split("/")[:-1]:
+            for w in set(_term_words(d)):
+                word_files[w].add(f)
+                word_examples[w].add(d + "/")
+    n_files = len(files)
+    out = []
+    for w, fs in word_files.items():
+        df = len(fs)
+        if df > n_files / 2 and n_files >= 4:
+            continue  # 汎用の語
+        if df < 2 and word_refs[w] == 0:
+            continue  # 1 か所だけで、ほかから使われない
+        idf = math.log((n_files + 1) / (df + 1)) + 1
+        out.append(
+            {
+                "term": w,
+                "score": round((word_refs[w] + df) * idf, 4),
+                "files": df,
+                "cross_references": word_refs[w],
+                "examples": sorted(word_examples[w])[:5],
+                "evidence": sorted(word_where[w])[:5],
+            }
+        )
+    return sorted(out, key=lambda x: (-x["score"], x["term"]))[:top]
 
 
 # ---- 判断条件（#20） -------------------------------------------------------------------------------

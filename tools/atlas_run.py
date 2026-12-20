@@ -2669,6 +2669,20 @@ def cmd_plan_sample(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_plan_terms(args: argparse.Namespace) -> int:
+    """用語の候補をコードグラフから決定的に出す（#28）。計画と人間用の用語の節の補助で、ゲートはかけない。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    working_run(repo, load_state(repo))
+    graph = atlas_graph.load_graph(atlas_graph.resolve_graph_path(Path(native_path(args.graph))))
+    exclude = atlas_graph.compile_exclude(cfg.get("SOURCE_EXCLUDE", ""))
+    nodes = {i: n for i, n in graph.nodes.items() if not atlas_graph.is_excluded(n.get("source_file", ""), exclude)}
+    terms = atlas_plan.term_candidates(nodes, graph.edges, args.top)
+    write_json(repo / atlas_plan.TERMS, {"generated_from": "graph.json", "top": args.top, "terms": terms})
+    print(f"wrote {atlas_plan.TERMS}（{len(terms)} 語）")
+    return 0
+
+
 def cmd_plan_render(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
@@ -3660,6 +3674,10 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--entries", help="入口と設定の候補（1 行に 1 つ）。既定は Playbook の list-ep")
     ps.add_argument("--churn-commits", type=int, default=200, help="変化を数える直近のコミット数")
     ps.set_defaults(func=cmd_plan_sample)
+    pt = with_repo(pls.add_parser("terms", help="用語の候補をコードグラフから決定的に出す（参考。#28）"))
+    pt.add_argument("--graph", required=True)
+    pt.add_argument("--top", type=int, default=100)
+    pt.set_defaults(func=cmd_plan_terms)
     pr = with_repo(pls.add_parser("render", help="正本から work-plan・roadmap・計画レビューの資料を作る"))
     pr.add_argument("--graph")
     pr.set_defaults(func=cmd_plan_render)
