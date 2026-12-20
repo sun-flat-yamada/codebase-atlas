@@ -165,7 +165,7 @@ Python 標準ライブラリだけで動く。解析対象のコードは読む�
 | `check-ids` | 事実の台帳・AI 用と人間用の項目・確認の単位（`review/units.jsonl`）の ID の形と重複、`derived-from`・`units`・本文の `[[ID]]`・確認台帳の単位の参照が解決するかを調べる（`G-AIK-DERIVED` を広げたもの。調査用のゲートから呼ぶ） |
 | `check-unit --unit-file <定義>` | 1 段目の検査（スキーマ・根拠の範囲と実在・この構成で通らない範囲の引用）だけを走らせ、標準出力と終了コードで返す。ファイルは書かない（#16） |
 | `verify --unit-file <定義>` | 検証役。1 段目に合格した単位だけを、生成役の文脈を見せずに確かめる。読めるのは断面の写しと構成ビューだけで、調査の置き場は渡さない（#37。`verifier-guard.sh` は変えない） |
-| `plan init\|sync-units\|sample\|render\|measure` | 調査計画。正本は `01-plan/plan/model.json`（区画・仮の全体像・マイルストーン・判断条件のしきい値・予算配分・観点の優先度・単位）。`work-plan.md`・`roadmap.md`・`plan/overview.md`（計画レビューの図）は正本から生成し、手で直したものはゲートが見つける。`sample` は観点サンプリング（区画ごとに中心性・入口・変化・参照の少ない所・固定の種の無作為。多くの区画から使われる基盤は shared の枠）、`measure` は判断条件の測定（#41・#21・#22・#20。下の「計画」） |
+| `plan init\|partition\|sync-units\|sample\|render\|measure` | 調査計画。正本は `01-plan/plan/model.json`（区画・仮の全体像・マイルストーン・判断条件のしきい値・予算配分・観点の優先度・単位）。`work-plan.md`・`roadmap.md`・`plan/overview.md`（計画レビューの図）は正本から生成し、手で直したものはゲートが見つける。`sample` は観点サンプリング（区画ごとに中心性・入口・変化・参照の少ない所・固定の種の無作為。多くの区画から使われる基盤は shared の枠）、`measure` は判断条件の測定（#41・#21・#22・#20。下の「計画」）。`partition` は区画を行数で切り直す（前の区画の ID を保ち、上限の 1.2 倍を超えた区画だけを分けて引き継ぎ先を記録する。#23） |
 | `gate milestone\|finish\|resume` | 調査用の 2 層のゲート（下の「ゲート」）。`milestone`・`finish`・`resume` は先にこれを走らせる |
 | `queue add\|resolve\|list` | 判断待ち（候補・おすすめ・根拠・決めること）と未検証のキュー。`queue/*.jsonl` に追記だけで持ち、人が読む一覧（`queue/README.md`）はそこから同じ形に作る（#50）。走行ブランチでは追記をすぐコミットする。決着した問いがまた出たら同じ ID で開き直す（`reopened`）。表のマスの `\|` と改行は崩れないように書き換える |
 

@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -85,6 +86,71 @@ class PartitionIdTest(unittest.TestCase):
             atlas_plan.write_model(repo, model)
             problems = atlas_plan.plan_problems(repo, None)
             self.assertIn("区画の名前が重複しています: ['net']", problems)
+
+
+class PartitionBySizeTest(unittest.TestCase):
+    """行数で切る区画（#23）: 同じ入力から同じ区画、少しの増減では ID が変わらない、越えたら分けて引き継ぐ。"""
+
+    LINES = {
+        "net/http/a.cc": 400,
+        "net/http/b.cc": 300,
+        "net/dns/c.cc": 200,
+        "net/base.cc": 50,
+        "ui/view.cc": 300,
+        "README": 10,
+    }
+
+    def ids(self, parts):
+        return [p["id"] for p in parts]
+
+    def test_splits_only_directories_over_the_limit(self):
+        parts, split = atlas_plan.partitions_by_size(self.LINES, 600)
+        self.assertEqual(split, [])
+        self.assertEqual(sorted(self.ids(parts)), ["net", "net-dns", "net-http", "root", "ui"])
+        by_id = {p["id"]: p for p in parts}
+        self.assertEqual(by_id["net"]["paths"], ["net/"])  # net/ 直下のファイルだけ（子は長い前方一致が取る）
+        self.assertEqual(atlas_plan.partition_of("net/base.cc", parts), "net")
+        self.assertEqual(atlas_plan.partition_of("net/http/a.cc", parts), "net-http")
+        self.assertEqual(atlas_plan.partition_of("README", parts), "root")
+        again, _ = atlas_plan.partitions_by_size(dict(reversed(list(self.LINES.items()))), 600)
+        self.assertEqual(parts, again)
+
+    def test_small_changes_keep_ids(self):
+        first, _ = atlas_plan.partitions_by_size(self.LINES, 1000)
+        self.assertEqual(sorted(self.ids(first)), ["net", "root", "ui"])
+        grown = dict(self.LINES, **{"net/http/a.cc": 500, "net/dns/d.cc": 30})  # net は 1080 行（上限の 1.2 倍以内）
+        del grown["README"]  # 消えたファイルがあっても区画は残す（分母を縮めるのは人）
+        again, split = atlas_plan.partitions_by_size(grown, 1000, first)
+        self.assertEqual(split, [])
+        self.assertEqual(self.ids(again), self.ids(first))
+        self.assertEqual(again, first)
+
+    def test_growing_past_the_slack_splits_and_records_the_parent(self):
+        first, _ = atlas_plan.partitions_by_size(self.LINES, 1000)
+        grown = dict(self.LINES, **{"net/http/a.cc": 900})  # net は 1450 行
+        again, split = atlas_plan.partitions_by_size(grown, 1000, first)
+        self.assertEqual([(s["id"], s["paths"]) for s in split], [("net", ["net/"])])
+        successors = split[0]["superseded_by"]
+        loose = atlas_plan.partition_of("net/base.cc", again)  # net/ 直下のファイルの区画（元の ID とは別の名前）
+        self.assertRegex(loose, r"^net-[0-9a-f]{6}$")
+        self.assertEqual(sorted(successors), sorted(["net-dns", "net-http", loose]))
+        children = [p for p in again if p.get("parent_partition") == "net"]
+        self.assertEqual(sorted(p["id"] for p in children), sorted(successors))
+        self.assertNotIn("net", self.ids(again))  # 元の ID は使い回さない
+        # 分けた区画は、中身が引き継がれていれば「分母が減った」と数えない。引き継ぎ先が消えたら数える
+        before = {"partitions": self.ids(first)}
+        now = {"partitions": self.ids(again), "partition_superseded": {"net": successors}}
+        self.assertEqual(atlas_run.denominator_drops(before, now), [])
+        now["partitions"] = [i for i in now["partitions"] if i != "net-dns"]
+        self.assertEqual(atlas_run.denominator_drops(before, now), [("partition", "net")])
+        for keep in ("root", "ui"):
+            self.assertIn(keep, self.ids(again))
+
+    def test_new_files_outside_every_partition_get_new_partitions(self):
+        first, _ = atlas_plan.partitions_by_size({"core/a.c": 10}, 1000)
+        again, _ = atlas_plan.partitions_by_size({"core/a.c": 10, "tools/b.c": 5}, 1000, first)
+        self.assertEqual(self.ids(again), ["core", "tools"])
+        self.assertEqual(again[0], first[0])
 
 
 class DiagramTest(unittest.TestCase):
@@ -229,6 +295,28 @@ class PlanCommandTest(RunnerCase):
         graph = {"a": ["b"], "b": ["a", "c"], "c": [], "d": ["d"], "e": ["c"]}
         self.assertEqual(atlas_run.dependency_cycles(graph), [["a", "b"], ["d"]])
         self.assertEqual(atlas_run.dependency_cycles({"x": ["y"], "y": []}), [])
+
+    def test_partition_by_lines_keeps_ids_and_records_splits(self):
+        sizes = {
+            "src/main/java/shop/repo/OrderRepository.java": 100,
+            "src/main/java/shop/service/OrderService.java": 100,
+            "src/main/java/shop/web/OrderController.java": 100,
+        }
+        with mock.patch.object(atlas_run, "file_lines", lambda _src, files: {f: sizes[f] for f in files}):
+            self.assertEqual(self.plan("init", "--graph", str(GRAPH), "--max-lines", "1000")[0], 0)
+            self.assertEqual([p["id"] for p in atlas_plan.load_model(self.repo)["partitions"]], ["src"])
+            self.assertEqual(self.plan("partition", "--graph", str(GRAPH), "--max-lines", "1000")[0], 0)
+            self.assertEqual([p["id"] for p in atlas_plan.load_model(self.repo)["partitions"]], ["src"])
+            rc, out, _ = self.plan("partition", "--graph", str(GRAPH), "--max-lines", "150")
+            self.assertEqual(rc, 0)
+            self.assertIn("split src ->", out)
+            model = atlas_plan.load_model(self.repo)
+        ids = sorted(p["id"] for p in model["partitions"])
+        self.assertEqual(ids, ["src-main-java-shop-repo", "src-main-java-shop-service", "src-main-java-shop-web"])
+        self.assertEqual(model["superseded_partitions"][0]["superseded_by"], ids)
+        record = atlas_run.denominator(self.repo, atlas_run.load_config(self.repo))
+        self.assertEqual(record["partition_superseded"], {"src": ids})
+        self.assertEqual(atlas_run.denominator_drops({"partitions": ["src"]}, record), [])
 
     def test_init_sample_render_and_check(self):
         self.commit("01-plan/units/a.json", json.dumps({"unit": "web/a"}))
