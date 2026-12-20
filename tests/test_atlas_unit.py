@@ -62,9 +62,11 @@ def output(path: str = "src/net.c", start: int = 3, end: int = 5, text: str = "�
 
 
 class UnitPipelineCase(RunnerCase):
+    net_bytes = (NET_C + "\n").encode("utf-8")
+
     def setUp(self) -> None:
         super().setUp()
-        (self.source / "src" / "net.c").write_text(NET_C + "\n", encoding="utf-8")
+        (self.source / "src" / "net.c").write_bytes(self.net_bytes)
         sh(self.source, "git", "add", "-A")
         sh(self.source, "git", "commit", "-q", "-m", "net")
         self.sha7 = sh(self.source, "git", "rev-parse", "--short=7", "HEAD")
@@ -110,6 +112,122 @@ class UnitPipelineCase(RunnerCase):
     def records(self) -> list[dict]:
         path = self.repo / "runs" / f"setup-20261219-{self.sha7}" / "units.jsonl"
         return [json.loads(x) for x in path.read_text("utf-8").splitlines()] if path.is_file() else []
+
+
+class SourceTextTest(unittest.TestCase):
+    """解析対象のバイト列を文字列と行にする（#85）。"""
+
+    def test_lines_split_only_on_newline(self):
+        self.assertEqual(atlas_unit.source_lines(b"a\x0cb\r\nc\x0bd\n\n"), ["a\x0cb", "c\x0bd", ""])
+        self.assertEqual(atlas_unit.source_lines(b""), [])
+        self.assertEqual(atlas_unit.source_lines(b"x"), ["x"])
+
+    def test_decode_falls_back_in_order(self):
+        sjis = "接続を張る".encode("cp932")
+        euc = "接続を張る".encode("euc_jp")
+        self.assertEqual(atlas_unit.decode_source(b"\xef\xbb\xbfok"), "ok")
+        self.assertEqual(atlas_unit.decode_source(sjis), sjis.decode("utf-8", errors="replace"))  # 既定は UTF-8 だけ
+        self.assertEqual(atlas_unit.decode_source(sjis, ("euc_jp", "cp932")), "接続を張る")
+        self.assertEqual(atlas_unit.decode_source(euc, ("euc_jp", "cp932")), "接続を張る")
+        self.assertEqual(atlas_unit.decode_source(sjis, ()), sjis.decode("utf-8", errors="replace"))
+
+
+class MixedEncodingTest(unittest.TestCase):
+    """文字コードが混在する解析対象（#93）: ファイルごと・ファイルの中の行ごと・BOM・UTF-16・パスの決め打ち。"""
+
+    def tearDown(self) -> None:
+        atlas_unit.SOURCE_ENCODINGS = ()
+        atlas_unit.SOURCE_ENCODING_MAP = ()
+
+    JP = ("euc_jp", "cp932")
+    MIXED = (
+        "// 概要\n".encode()
+        + "// 接続を張る\r\n".encode("cp932")
+        + b"int a;\x0c\n"
+        + "// 閉じる\n".encode("euc_jp")
+        + b"int b;\n"
+    )
+
+    def test_lines_in_one_file_use_their_own_encoding(self):
+        got = atlas_unit.inspect_source(self.MIXED, self.JP)
+        self.assertEqual(got.lines, ["// 概要", "// 接続を張る", "int a;\x0c", "// 閉じる", "int b;"])
+        self.assertEqual(got.encoding, "mixed:utf-8+euc_jp+cp932")
+        self.assertEqual(got.lossy, ())
+        self.assertEqual(atlas_unit.inspect_source(self.MIXED, self.JP), got)  # 決定的
+
+    def test_unreadable_lines_are_replaced_and_reported_alone(self):
+        got = atlas_unit.inspect_source(self.MIXED)
+        self.assertEqual(got.lossy, (2, 4))
+        self.assertEqual(got.lines[0], "// 概要")
+        self.assertEqual(got.lines[2:5:2], ["int a;\x0c", "int b;"])
+        self.assertIn("\ufffd", got.lines[1])
+        # 置換した行も以前（ファイル全体を UTF-8 の置換で読んだとき）と同じ文字列になる
+        self.assertEqual(got.lines, atlas_unit.source_lines(self.MIXED.replace(b"\r\n", b"\n"))[:1] + got.lines[1:])
+        self.assertEqual(atlas_unit.inspect_source(b"ok\n\xff\n").lossy, (2,))
+        self.assertEqual(atlas_unit.inspect_source(b"ok\n\xff").lossy, (2,))
+
+    def test_utf8_line_is_not_swallowed_by_a_legacy_whole_file_read(self):
+        # cp932 はこのファイル全体をエラー無しに読めてしまうが、1 行目は UTF-8 の日本語
+        data = "// 設定を読む\n".encode() + "あ\n".encode("cp932")
+        self.assertIsNotNone(atlas_unit.strict_decode(data, "cp932"))
+        got = atlas_unit.inspect_source(data, self.JP)
+        self.assertEqual((got.lines, got.encoding, got.lossy), (["// 設定を読む", "あ"], "mixed:utf-8+cp932", ()))
+
+    def test_whole_file_encodings_still_win(self):
+        for enc in ("cp932", "euc_jp"):
+            got = atlas_unit.inspect_source("接続\n張る\n".encode(enc), self.JP)
+            self.assertEqual((got.lines, got.encoding, got.lossy), (["接続", "張る"], enc, ()))
+        self.assertEqual(atlas_unit.inspect_source("あ\n".encode()).encoding, "utf-8")
+        got = atlas_unit.inspect_source(b"\xef\xbb\xbf" + "あ\n".encode())
+        self.assertEqual((got.lines, got.encoding), (["あ"], "bom:utf-8"))
+
+    def test_utf16_and_utf32(self):
+        text = "x\r\n接続\x0c\ny\n"
+        want = ["x", "接続\x0c", "y"]
+        for enc, label in (
+            ("utf-16", "bom:utf-16-le"),
+            ("utf-32", "bom:utf-32-le"),
+            ("utf-16-le", "utf-16-le"),
+            ("utf-16-be", "utf-16-be"),
+        ):
+            got = atlas_unit.inspect_source(text.encode(enc), self.JP)
+            self.assertEqual((got.lines, got.encoding, got.lossy), (want, label, ()), enc)
+        for enc in ("utf-16-le", "utf-16-be"):  # ASCII の少ない UTF-16 は改行の形で見分ける
+            got = atlas_unit.inspect_source("日本語の仕様書\r\n設定値\n".encode(enc), ("cp932",))
+            self.assertEqual((got.lines, got.encoding), (["日本語の仕様書", "設定値"], enc))
+        data = b"\xfe\xff" + "a\nb\n".encode("utf-16-be")
+        self.assertEqual(atlas_unit.inspect_source(data).lines, ["a", "b"])
+        broken = b"\xff\xfe" + "a\nb\n".encode("utf-16-le") + b"\x00\xd8"  # 対にならないサロゲート
+        self.assertEqual(atlas_unit.inspect_source(broken).lossy, (3,))
+        self.assertIsNone(atlas_unit.utf16_without_bom(b"ab\x00"))
+        self.assertIsNone(atlas_unit.utf16_without_bom("接続".encode()))
+        self.assertIsNone(atlas_unit.utf16_without_bom(b"\x00\x01\x02\xff" * 8))  # バイナリ
+
+    def test_path_map_overrides_the_order(self):
+        atlas_unit.SOURCE_ENCODING_MAP = atlas_unit.parse_encoding_map("vendor/*.c=cp1252 res/*.rc=utf-16-le")
+        latin = b"caf\xe9s\n"
+        self.assertEqual(atlas_unit.source_lines(latin, ("cp932",), rel="src/a.c"), ["caf駸"])  # 既定の順は誤読する
+        got = atlas_unit.inspect_source(latin, ("cp932",), rel="./vendor/x/a.c")
+        self.assertEqual((got.lines, got.encoding), (["cafés"], "map:cp1252"))
+        got = atlas_unit.inspect_source("a\nb\n".encode("utf-16-le"), rel="res/app.rc")
+        self.assertEqual((got.lines, got.encoding), (["a", "b"], "map:utf-16-le"))
+        atlas_unit.SOURCE_ENCODING_MAP = atlas_unit.parse_encoding_map("src/**/*.c=cp1252 **/*.rc=utf-16-le")
+        self.assertEqual(
+            [atlas_unit.mapped_encoding(p) for p in ("src/a.c", "src/x/y/a.c", "a.rc", "d/a.rc", "srcx/a.c")],
+            ["cp1252", "cp1252", "utf-16-le", "utf-16-le", None],
+        )
+        atlas_unit.SOURCE_ENCODING_MAP = atlas_unit.parse_encoding_map("vendor/*.c=cp1252")
+        got = atlas_unit.inspect_source(b"ok\n\x81\n", rel="vendor/b.c")  # cp1252 で読めない 0x81 だけを置換
+        self.assertEqual((got.lines[0], got.lossy), ("ok", (2,)))
+
+    def test_settings_are_checked(self):
+        for bad in ("nocodec", "*.c=", "=cp932", "*.c=no-such-codec"):
+            with self.assertRaises(ValueError, msg=bad):
+                atlas_unit.parse_encoding_map(bad)
+        self.assertEqual(atlas_unit.parse_encoding_map(" a=b=cp932 "), (("a=b", "cp932"),))
+        self.assertTrue(atlas_unit.ascii_compatible("cp932"))
+        self.assertFalse(atlas_unit.ascii_compatible("utf-16"))
+        self.assertFalse(atlas_unit.ascii_compatible("no-such-codec"))
 
 
 class ContextTest(UnitPipelineCase):

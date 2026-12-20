@@ -278,6 +278,13 @@ class MapTest(ReviewCase):
         rc, text, _ = self.rv("map", "--diff", str(diff))
         self.assertIn(f"- [ ] {UNIT}（未確認・直接）〔cfg-a || cfg-b〕: src/net.c:3-5", text)
 
+    def test_binary_diff_is_reviewed_as_a_whole_file(self):
+        # --text を付けない差分の UTF-16 などは行の差分が無い（#93）
+        diff = "diff --git a/res/app.rc b/res/app.rc\nBinary files a/res/app.rc and b/res/app.rc differ\n"
+        self.assertEqual(atlas_review.parse_diff(diff), ({}, ["res/app.rc"]))
+        gone = "Binary files a/res/old.rc and /dev/null differ\n"
+        self.assertEqual(atlas_review.parse_diff(gone), ({}, []))
+
     def test_untouched_range_and_referrers(self):
         changed, added = atlas_review.parse_diff("--- a/src/net.c\n+++ b/src/net.c\n@@ -8 +8 @@\n-x\n+y\n")
         facts, items = atlas_run.read_ledger(self.repo), atlas_run.read_items(self.repo)

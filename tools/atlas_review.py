@@ -286,7 +286,7 @@ def strip_license(lines: list[str], start: int, style: str = "c") -> list[str]:
         return lines
     m = re.match(r"\s*(/\*.*?\*/|(?:\s*//[^\n]*\n)+)", text, re.S)
     if m and LICENSE_RE.search(m.group(1)):
-        return text[m.end() :].splitlines()
+        return text[m.end() :].split("\n")
     return lines
 
 
@@ -467,6 +467,7 @@ def audit_report(date: str, added: list[dict], latest: dict[str, dict], units: l
 
 # ---- 変更からの対応付け（#26） ------------------------------------------------------------------------
 
+BINARY_RE = re.compile(r"^Binary files (\S+) and (\S+) differ$")
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -483,6 +484,11 @@ def parse_diff(text: str) -> tuple[dict[str, set[int]], list[str]]:
             new_path = line[4:].strip()
             new_path = "" if new_path == "/dev/null" else new_path.removeprefix("b/")
             if not old_path and new_path:
+                added.append(new_path)
+        elif m := BINARY_RE.match(line):
+            # 行の差分が無い（--text を付けない差分の UTF-16 など。#93）: ファイル全体を新しいものとして確認に回す
+            new_path = "" if m.group(2) == "/dev/null" else m.group(2).removeprefix("b/")
+            if new_path:
                 added.append(new_path)
         else:
             m = HUNK_RE.match(line)

@@ -150,6 +150,27 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Mixed encodings in the investigation workflow (#93): target files are now read per file and, when a file mixes
+  encodings, per line. A BOM selects UTF-8, UTF-16 or UTF-32; UTF-16 without a BOM is recognised when it is mostly
+  ASCII or every newline has the two-byte form; the new setting `ATLAS_SOURCE_ENCODING_MAP` (`'glob=encoding'`,
+  first match, `**/` for any directories) fixes the encoding of chosen paths; a file that UTF-8 reads only in part
+  (or that no encoding reads as a whole) is read line by line, UTF-8 first, and only lines that none can read are
+  replaced. `review map --head` diffs with `--text`, and a `Binary files ... differ` entry is reviewed as a whole file.
+  Evidence on a replaced line is refused by the first-stage check and by the gate, with the setting to change.
+  `atlas_run.py encodings` counts the snapshot's files by encoding and lists the files that fall back to replacement
+  with the encodings that would read them. `ATLAS_SOURCE_ENCODINGS` now refuses encodings that are not
+  ASCII-compatible. Lines that UTF-8 reads keep their text and hashes (except UTF-8 files with a NUL in every other
+  byte, now read as UTF-16); a recorded fact whose evidence sits on a
+  line that was replaced before is now rebuilt (once the setting reads it) or stopped by the gate.
+- Source text in the investigation workflow (#85): unit contexts, evidence hashes, the gate, `check-unit` and
+  the review evidence hash read target files through one decoder. It strips a BOM, tries UTF-8 and then the
+  encodings in the new setting `ATLAS_SOURCE_ENCODINGS` strictly (empty by default; `'euc_jp cp932'` for Japanese
+  legacy code, in that order), and falls back to UTF-8 with replacement. An unknown encoding name stops the
+  runner. Lines are split only on `\n` (a trailing `\r` is removed), so files with form feeds or other characters
+  that `str.splitlines()` treats as line breaks keep the line numbers that editors and Claude Code's Read report.
+  Git output and `review map --diff` no longer fail on non-UTF-8 lines. Evidence recorded earlier changes hash for
+  files with a BOM on line 1, such characters inside lines, a lone `\r` line end, or (once the setting is used)
+  legacy encodings: those facts are rebuilt and those reviews become stale.
 - Evidence hash (#24): comments are now told apart by file type. Python, shell, CMake, GN and similar files
   drop `#` comments and keep `//` (floor division and other code, which was dropped before, so a change there
   went unnoticed). C-family files keep preprocessor lines as code as before, and unknown formats such as JSON
