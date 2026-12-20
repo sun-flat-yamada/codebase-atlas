@@ -1,6 +1,6 @@
 # Proposal: 条件コンパイルの多いコードで、指定した構成のソースを確定する（構成ビュー）
 
-**状態**: 生成器は実装済み（`tools/atlas_view.py`。#35）。ゲート（`G-PRESENCE`・`G-NEVER-BUILT`）と TypeScript は未実装
+**状態**: 生成器は実装済み（`tools/atlas_view.py`。#35）。ゲート（`G-PRESENCE`・`G-NEVER-BUILT`）と TypeScript は未実装（#140）
 **対象言語**: C・C++ が主。TypeScript のビルド時定数にも同じ考え方を使う
 **関連する規約**: GP-2（コードグラフ）・GP-4（トレーサビリティ）・GP-5（UNKNOWN）・GP-7（スコープ）・GP-9（機械可読）・GP-108（決定的な検算）・SB-1（裏取り）・SB-5（非破壊）
 **ワークフロー**: 既存の仕様生成パイプライン（`init.sh`・Phase 0〜4・`gates.sh`）とは独立したコードベース調査ワークフローとして動かす（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。ここに出てくる GP・SB は考え方を借りる元で、既存のゲートや規約をこのために書き換えない。

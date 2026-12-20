@@ -1,6 +1,6 @@
 # Proposal: コードベース調査を独立したワークフローにする
 
-**状態**: 方針は決定（2026-12-19）。置き場・入口・ゲートの細部は提案
+**状態**: 方針は決定（2026-12-19）。置き場・入口・ゲートは実装済み（`tools/atlas_run.py`。下の各節に Issue 番号）
 **関わる文書**: [knowledge-atlas-method.md](knowledge-atlas-method.md)（全体の方式）・[configuration-views.md](configuration-views.md)・[planned-exploration.md](planned-exploration.md)・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)・[review-status-and-audit.md](review-status-and-audit.md)
 **追う Issue**: 決定事項 #12（D16）・ゲートの組み立て #37
 
