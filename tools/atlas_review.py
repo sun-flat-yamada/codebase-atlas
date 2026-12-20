@@ -409,11 +409,112 @@ def locate_by_symbol(
     return "changed", s, s + n - 1
 
 
+# ---- 引用範囲が参照する定義（#125） -------------------------------------------------------------------
+
+DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)")
+INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
+TYPE_RE = re.compile(r"^\s*(typedef\s+)?(?:struct|union|enum|class)\s+(?:([A-Za-z_]\w*)\s*)?(?::[^{;]*)?\{")
+TYPEDEF_NAME_RE = re.compile(r"\}\s*([A-Za-z_]\w*)\s*;")
+IDENT_RE = re.compile(r"[A-Za-z_]\w*")
+COMMENT_RE = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+
+
+def brace_end(lines: list[str], start: int, style: str) -> int:
+    """start 行（0 始まり）から括弧の対応で定義の終わりの行を決める（コメントと文字列の中の括弧は数えない）。"""
+    depth, opened = 0, False
+    for i in range(start, len(lines)):
+        for tok in tokens(lines[i], style):
+            if tok.startswith(("'", '"', "#")):
+                continue
+            opened = opened or "{" in tok
+            depth += tok.count("{") - tok.count("}")
+        if opened and depth <= 0:
+            return i
+    return len(lines) - 1
+
+
+def definitions(lines: list[str], path: str) -> dict[str, list[tuple[int, int]]]:
+    """ファイルの中のマクロ（#define。継続行を含む）と型（struct・union・enum・class・typedef の本体）の定義の範囲。"""
+    style = comment_style(path)
+    out: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if m := DEFINE_RE.match(line):
+            end = i
+            while lines[end].rstrip().endswith("\\") and end + 1 < len(lines):
+                end += 1
+            out[m.group(1)].append((i, end))
+        elif m := TYPE_RE.match(line):
+            end = brace_end(lines, i, style)
+            if m.group(2):
+                out[m.group(2)].append((i, end))
+            if m.group(1) and (t := TYPEDEF_NAME_RE.search(lines[end])):
+                out[t.group(1)].append((i, end))
+        i += 1
+    return out
+
+
+def include_paths(path: str, lines: list[str]) -> list[str]:
+    """#include "…" のファイル（含むファイルと同じディレクトリからの相対。.. は正規化する）。"""
+    base = path.rsplit("/", 1)[0] if "/" in path else ""
+    out = []
+    for line in lines:
+        if m := INCLUDE_RE.match(line):
+            parts: list[str] = []
+            for seg in ((base + "/" if base else "") + m.group(1)).split("/"):
+                if seg == "..":
+                    if parts:
+                        parts.pop()
+                elif seg and seg != ".":
+                    parts.append(seg)
+            out.append("/".join(parts))
+    return out
+
+
+def definition_digest(
+    path: str,
+    lines: list[str],
+    start: int,
+    end: int,
+    read: Callable[[str, str], list[str] | None],
+    commit: str,
+) -> str:
+    """引用範囲（start〜end 行。1 始まり）が参照するマクロと型の定義のハッシュ。無ければ空。
+
+    探すのは同じファイルと、そのファイルが #include "…" で読むファイル（1 段。同じディレクトリからの相対で
+    見つかるもの）。範囲の中の識別子と同じ名前の定義だけを入れるので、関係の無い定義の変更では変わらない。
+    同じ名前の定義が複数あれば（#ifdef の両側など）すべて入れる。範囲そのものの中の定義は本体のハッシュに入っている。
+    """
+    if comment_style(path) != "c":
+        return ""
+    style = "c"
+    idents = set(IDENT_RE.findall(" ".join(tokens("\n".join(lines[start - 1 : end]), style))))
+    files = [(path, lines)]
+    for inc in include_paths(path, lines):
+        found = read(commit, inc)
+        if found is not None and inc != path:
+            files.append((inc, found))
+    rows = []
+    for name, (fpath, flines) in sorted((n, f) for f in files for n in definitions(f[1], f[0]) if n in idents):
+        for s, e in definitions(flines, fpath)[name]:
+            if fpath == path and s + 1 >= start and e + 1 <= end:
+                continue
+            # #define の行は 1 つのトークンになるので、コメントは先に除く（コメントだけの変更で変えない）
+            text = COMMENT_RE.sub(" ", "\n".join(flines[s : e + 1]))
+            digest = token_hash(text.split("\n"), s + 1, fpath)
+            rows.append(f"{name}\t{digest}")
+    if not rows:
+        return ""
+    return hashlib.sha256("\n".join(sorted(rows)).encode("utf-8")).hexdigest()
+
+
 def evidence_hash(
     facts: list[dict],
     read: Callable[[str, str], list[str] | None],
     commit: str,
     symbols: dict[str, dict] | None = None,
+    with_definitions: bool = False,
 ) -> tuple[str, list[dict]]:
     """単位の根拠のハッシュ（コード側）。read(commit, path) は解析対象のある断面のファイルの行（無ければ None）。
 
@@ -422,6 +523,7 @@ def evidence_hash(
     symbols（commit の断面の索引の記号。ID → 記号）があり、根拠に記号の ID が添えてあれば、中身が同じ範囲を
     見つけられなかったときに、宣言の行ではなく記号で探す（宣言の行が同じ範囲が複数ある・宣言の行そのものが
     変わったとき。#24）。中身が同じ範囲が見つかれば、記号は使わない（索引が古くても誤らない）。
+    with_definitions: 範囲が参照するマクロと型の定義のハッシュも入れる（definition_digest。#125）。
     """
     rows, trace = [], []
     current: dict[
@@ -443,7 +545,11 @@ def evidence_hash(
                 digest = GONE
             else:
                 digest = token_hash(new[s - 1 : e], s, path)  # type: ignore[index]
-            rows.append(f"{f['id']}\t{ref['path']}\t{digest}\t{f.get('presence', '')}")
+            row = f"{f['id']}\t{ref['path']}\t{digest}\t{f.get('presence', '')}"
+            if with_definitions and state != GONE:
+                defs = definition_digest(path, new, s, e, read, commit)  # type: ignore[arg-type]
+                row += f"\tdefs:{defs}" if defs else ""
+            rows.append(row)
             trace.append({"fact": f["id"], "path": ref["path"], "state": state, "start": s, "end": e})
     return "sha256:" + hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest(), trace
 

@@ -343,6 +343,20 @@ class TokenStyleTest(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 5.0)  # 宣言の行が同じ所だけを比べる
 
 
+class DefinitionAuditTest(ReviewCase):
+    def test_changed_definition_makes_the_unit_stale_only_when_on(self):
+        self.record()
+        unrelated = self.source_commit(NET_C + "\n#define UNRELATED 1\n")
+        self.assertNotIn("stale", self.audit(unrelated))
+        used = self.source_commit(NET_C + "\n#define UNRELATED 1\n#define fd peer_fd\n")
+        cfg = self.repo / atlas_run.CONFIG_FILE
+        text = cfg.read_text("utf-8")
+        cfg.write_text(text.replace("ATLAS_HASH_DEFINITIONS=on", "ATLAS_HASH_DEFINITIONS=off"), encoding="utf-8")
+        self.assertNotIn("stale", self.audit(used))
+        cfg.write_text(text, encoding="utf-8")
+        self.assertIn(f"{UNIT}\tstale", self.audit(used))
+
+
 class AuditRuleTest(ReviewCase):
     def write_units(self, *units: dict) -> None:
         (self.repo / atlas_run.UNITS_FILE).write_text(
@@ -384,6 +398,50 @@ new file mode 100644
 @@ -0,0 +1 @@
 +int fresh(void) { return 0; }
 """
+
+
+class DefinitionHashTest(unittest.TestCase):
+    """引用範囲が参照するマクロと型の定義を根拠のハッシュに入れる（#125）。"""
+
+    SRC = [
+        '#include "conf.h"',
+        "#define LIMIT 10",
+        "#define UNUSED 1",
+        "int send_all(conn_t *c) {",
+        "    return c->n < LIMIT;",
+        "}",
+    ]
+    HDR = ["typedef struct {", "    int n; /* } は数えない */", "} conn_t;", "struct other { int z; };"]
+
+    def digest(self, src: list[str], hdr: list[str], **kw) -> str:
+        files = {"src/net.c": src, "src/conf.h": hdr}
+        fact = {"id": "F-net-0123456789", "source_commit": "old", "refs": [{"path": "src/net.c", "start": 4, "end": 6}]}
+        return atlas_review.evidence_hash([fact], lambda _c, p: files.get(p), "new", None, **kw)[0]
+
+    def test_used_definitions_count_and_others_do_not(self):
+        base = self.digest(self.SRC, self.HDR, with_definitions=True)
+        self.assertNotEqual(base, self.digest(self.SRC, self.HDR))
+        changed_macro = [*self.SRC[:1], "#define LIMIT 20", *self.SRC[2:]]
+        self.assertNotEqual(base, self.digest(changed_macro, self.HDR, with_definitions=True))
+        changed_type = [self.HDR[0], "    long n;", *self.HDR[2:]]
+        self.assertNotEqual(base, self.digest(self.SRC, changed_type, with_definitions=True))
+        unrelated = [*self.SRC[:2], "#define UNUSED 2", *self.SRC[3:]]
+        self.assertEqual(base, self.digest(unrelated, self.HDR, with_definitions=True))
+        other = [*self.HDR[:3], "struct other { long z; };"]
+        self.assertEqual(base, self.digest(self.SRC, other, with_definitions=True))
+        comment = [*self.SRC[:1], "#define LIMIT 10 /* 上限 */", *self.SRC[2:]]
+        self.assertEqual(base, self.digest(comment, self.HDR, with_definitions=True))
+
+    def test_definitions_and_includes(self):
+        lines = ["#define WIDE(x) \\", "  ((x) * 2)", "struct peer {", "  int fd;", "};", "enum mode { A, B };"]
+        self.assertEqual(
+            dict(atlas_review.definitions(lines, "a.c")), {"WIDE": [(0, 1)], "peer": [(2, 4)], "mode": [(5, 5)]}
+        )
+        self.assertEqual(
+            atlas_review.include_paths("src/a/x.c", ['#include "../inc/y.h"', "#include <z.h>", '#include "w.h"']),
+            ["src/inc/y.h", "src/a/w.h"],
+        )
+        self.assertEqual(atlas_review.definition_digest("build.py", ["LIMIT = 1"], 1, 1, lambda *_: None, "c"), "")
 
 
 class MapTest(ReviewCase):
