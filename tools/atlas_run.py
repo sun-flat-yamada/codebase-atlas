@@ -40,7 +40,9 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
   skills        区画ごとの Agent Skills を項目から作り直す（ATLAS_SKILLS=on のとき。既定は off。#117）
   pointer       解析対象の入口に貼る数行（束の場所と使い方だけ。正本は写さない。#12 D21）を出す・確かめる
   deliver       納品用の設計書（render・baseline・feedback。様式は formats/<名前>/。#120）
-  review        人の確認状態（record・audit・check・states・map・campaign。正本は review/status.review.jsonl。#38 ほか）
+  review        人の確認状態（record・audit・check・states・map・from-comments・stats・campaign。
+                正本は review/status.review.jsonl。#38 ほか）
+  ci-template   解析対象の CI に写す雛形（定期監査・PR での確認）を出す（書かない。#114・#115）
 
 終了コード: 0 = 成功 / 1 = 検出あり（check-mainline） / 2 = 入力の不備・前提を満たさない
            3 = 解析の提供元が断った（認証・請求など。待っても直らない） / 4 = 出力が検査に合わない（その単位をやり直す）
@@ -70,6 +72,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import atlas_c4  # noqa: E402
 import atlas_campaign  # noqa: E402
+import atlas_ci  # noqa: E402
 import atlas_deliver  # noqa: E402
 import atlas_graph  # noqa: E402
 import atlas_human  # noqa: E402
@@ -103,6 +106,7 @@ SHARD_DIR = ".atlas-shards"
 STATE_FILE = "atlas-state.json"
 PLAYBOOKS_ROOT = Path(__file__).resolve().parent.parent / "playbooks"
 FORMATS_ROOT = Path(__file__).resolve().parent.parent / "formats"  # 納品用の様式（#120）
+CI_TEMPLATES_ROOT = Path(__file__).resolve().parent.parent / "ci-templates"  # 解析対象の CI に写す雛形（#114・#115）
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHARD_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 DEFAULT_MAINLINE_PATHS = "review/ queue/ tool/"  # codebase-atlas/ からの相対
@@ -768,6 +772,8 @@ def install_tool(repo: Path, playbook: str) -> None:
         shutil.copyfile(src, dest / "tools" / src.name)
     if playbook:
         shutil.copytree(playbook_dir({"ATLAS_PLAYBOOK": playbook}), dest / "playbooks" / Path(playbook).name)
+    if CI_TEMPLATES_ROOT.is_dir():  # CI の雛形（#114・#115）。解析対象の CI には書かない（写すのは人）
+        shutil.copytree(CI_TEMPLATES_ROOT, dest / "ci-templates")
     if FORMATS_ROOT.is_dir():  # 納品用の様式（#120）。小さいので全部写す
         shutil.copytree(FORMATS_ROOT, dest / "formats")
     proc = subprocess.run([*GIT, "-C", str(FRAMEWORK_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
@@ -1940,8 +1946,97 @@ def cmd_review_map(args: argparse.Namespace) -> int:
     result = atlas_review.map_changes(changed, added, read_ledger(repo), read_items(repo), latest, referrers, renames)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    elif args.comment:
+        print(atlas_ci.render_map_comment(result), end="")
     else:
         print(atlas_review.render_map(result), end="")
+    return 0
+
+
+def cmd_review_from_comments(args: argparse.Namespace) -> int:
+    """PR のコメントの /atlas-review 行を、確認した人の名前で台帳に追記する（#115）。
+
+    ボットと、リポジトリの権限が無い人のコメントは読まない。記録済み（同じ人・同じ PR・同じ時刻・同じ単位）は重ねない。
+    読めない行・記録できない行は飛ばして理由を出し、exit 1（残りは記録する。直してやり直せば足りない分だけ足される）。
+    """
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    try:
+        raw = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
+        comments = atlas_ci.load_comments(raw)
+    except (OSError, ValueError) as e:
+        raise InputError(f"コメントの JSON を読めません（GitHub の issues/<番号>/comments の形）: {e}") from e
+    trusted = None if args.any_author else atlas_ci.TRUSTED_ASSOCIATIONS
+    found, problems, ignored = atlas_ci.parse_comments(comments, args.pr, trusted)
+    basis = review_basis(repo, cfg, args.basis)
+    current = unit_current(repo, cfg, basis)
+    ledger = review_statements(repo)
+    accepted: list[dict] = []
+    skipped = 0
+    for fields in found:
+        if atlas_ci.already_recorded(ledger, fields):
+            skipped += 1
+            continue
+        where = f"{fields['reviewer']} {fields['unit']}"
+        try:
+            kind, _, ref = fields["via"].partition(":")
+            statement = human_statement(
+                current, basis, fields, fields["reviewer"], fields["at"], {"kind": kind, "ref": ref}, None
+            )
+            check_new_statements(repo, current, [*accepted, statement])
+        except InputError as e:
+            problems.append(f"{where}: {e}")
+            continue
+        accepted.append(statement)
+    if accepted and not args.dry_run:
+        append_statements(repo, accepted)
+        write_review_states(repo)
+    for s in accepted:
+        print(f"{'would record' if args.dry_run else 'recorded'} {s['unit']} {s['status']} {s['reviewer']}")
+    print(
+        f"PR #{args.pr}: 記録 {len(accepted)}・記録済み {skipped}・"
+        f"読まないコメント（ボット {ignored['bot']}・権限の無い人 {ignored['untrusted']}）・"
+        f"記録できない {len(problems)}"
+    )
+    for p in problems:
+        print(p, file=sys.stderr)
+    return 1 if problems else 0
+
+
+def cmd_review_stats(args: argparse.Namespace) -> int:
+    """人の確認の記録を、どこで確認したかごとに数える（確認・否認の率。#115）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    stats = atlas_ci.review_stats(review_statements(repo))
+    if args.json:
+        print(json.dumps(stats, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print(atlas_ci.render_stats(stats), end="")
+    return 0
+
+
+def ci_templates_dir(repo: Path) -> Path:
+    copied = repo / TOOL_DIR / "ci-templates"
+    return copied if copied.is_dir() else CI_TEMPLATES_ROOT
+
+
+def cmd_ci_template(args: argparse.Namespace) -> int:
+    """CI の雛形を、この解析の名前と本線で埋めて出す（#114・#115）。解析対象の CI には書かない（写すのは人）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    root = ci_templates_dir(repo) / "github"
+    names = sorted(p.stem for p in root.glob("*.yml"))
+    if args.name is None:
+        for n in names:
+            print(n)
+        return 0
+    if args.name not in names:
+        raise InputError(f"雛形がありません: {args.name}（{', '.join(names)}）")
+    print(
+        atlas_ci.fill_template(
+            (root / f"{args.name}.yml").read_text(encoding="utf-8"), cfg["ATLAS_NAME"], mainline(cfg)
+        ),
+        end="",
+    )
     return 0
 
 
@@ -3682,6 +3777,14 @@ def change_text(cfg: dict[str, str], repo: Path, args: argparse.Namespace, exclu
     raise InputError("--diff か --head を指定してください")
 
 
+def display_path(repo: Path, path: Path) -> str:
+    """調査の置き場の中なら相対パス、外（CI の一時置き場など）なら与えたパスのまま。"""
+    try:
+        return path.resolve().relative_to(repo.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
 def cmd_units_worklist(args: argparse.Namespace) -> int:
     """差分から、作り直す単位の作業リストを決定的に作る（#112）。予算を超えそうなら書いたうえで exit 1。"""
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
@@ -3724,7 +3827,7 @@ def cmd_units_worklist(args: argparse.Namespace) -> int:
     write_json(out.with_suffix(".json"), result)
     planned = [u for u in result["units"] if u["planned"]]
     print(
-        f"wrote {out.relative_to(repo).as_posix()}（作り直す単位 {len(planned)}・計画に無い単位 "
+        f"wrote {display_path(repo, out)}（作り直す単位 {len(planned)}・計画に無い単位 "
         f"{len(result['units']) - len(planned)}・束に無い新しいファイル {len(result['not_in_bundle'])}）"
     )
     if over:
@@ -4358,8 +4461,27 @@ def build_parser() -> argparse.ArgumentParser:
     rm.add_argument("--head", help="解析対象の変更後のコミット（--base...--head の差分を取る）")
     rm.add_argument("--base", help="前の断面（既定: いちばん新しい走行の断面）")
     rm.add_argument("--graph", help="graphify の graph.json（1 段だけ被参照をたどる）")
-    rm.add_argument("--json", action="store_true")
+    rmf = rm.add_mutually_exclusive_group()
+    rmf.add_argument("--json", action="store_true")
+    rmf.add_argument("--comment", action="store_true", help="PR に貼るコメントの形（#115）")
     rm.set_defaults(func=cmd_review_map)
+    rf = with_repo(rvs.add_parser("from-comments", help="PR のコメントの /atlas-review 行を記録する（#115）"))
+    rf.add_argument("--file", required=True, help="GitHub の issues/<番号>/comments の JSON（- で標準入力）")
+    rf.add_argument("--pr", required=True, type=int, help="PR の番号（via に pr:#<番号> を書く）")
+    rf.add_argument("--basis", help="根拠を測る解析対象のコミット（PR の head。既定: いちばん新しい走行の断面）")
+    rf.add_argument("--dry-run", action="store_true", help="書かずに、記録するものだけ出す")
+    rf.add_argument(
+        "--any-author",
+        action="store_true",
+        help="リポジトリの権限が無い人のコメントも読む（既定は OWNER・MEMBER・COLLABORATOR）",
+    )
+    rf.set_defaults(func=cmd_review_from_comments)
+    rst = with_repo(rvs.add_parser("stats", help="人の確認を、どこで確認したかごとに数える（#115）"))
+    rst.add_argument("--json", action="store_true")
+    rst.set_defaults(func=cmd_review_stats)
+    ct = with_repo(sub.add_parser("ci-template", help="解析対象の CI に写す雛形を出す（書かない。#114・#115）"))
+    ct.add_argument("name", nargs="?", help="雛形の名前（省くと一覧）")
+    ct.set_defaults(func=cmd_ci_template)
 
     gt = with_repo(sub.add_parser("gate", help="調査用のゲート（2 層）"))
     gt.add_argument("layer", choices=["milestone", "finish", "resume"])
