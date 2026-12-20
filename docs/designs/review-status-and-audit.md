@@ -134,7 +134,7 @@ VEX と同じく、状態は「誰が・いつ・何を根拠に」と組で残�
   units.json            # 単位の一覧（ID・種類・名前・属する項目・担当の目安・重要度）
   status.review.jsonl   # 確認の記録（正本）。追記だけ（書き換えない）。単位ごとに最新の 1 件が今の状態
   states.json・states.md # 台帳から合成した表示（AI 用・人間用。手で直さない）
-  campaigns/<id>.md     # キャンペーンの計画と結果
+  campaigns/<名前>.json・.md # キャンペーンの計画と進み具合（#116）
   audit/<日付>.md       # 定期監査の報告
 ```
 
@@ -229,7 +229,7 @@ flowchart TB
   daily --> report["終了報告<br/>確認率・否認の一覧・直す作業"]
 ```
 
-- 計画は `knowledge/_review/campaigns/<id>.md` に書く。範囲（単位の種類・境界づけられたコンテキスト・
+- 計画は `review/campaigns/<名前>.json` に書き、進み具合を `review/campaigns/<名前>.md` に出す。範囲（単位の種類・境界づけられたコンテキスト・
   重要度）・期間・参加者・目標（例: 重要な単位は 100%、ほかは 80%）を決める。
 - 期間中は、範囲の単位の版を `evidence_hash` で止める。期間中にコードが変わったら、その単位は
   終了時に要再確認として残す（確認した版と今の版の差分を付ける）。
@@ -238,6 +238,20 @@ flowchart TB
   参加者ごとに PR を分けてもよい。
 - 2 人の判断が食い違った単位は、Decision Queue と同じ形（候補・根拠・決めること）で決める人に回す。
 - 追跡用の Issue を 1 つ立て、毎日の進捗（確認率）と終了報告を載せる。
+
+実装（#116。`atlas_run.py review campaign`）:
+
+| コマンド | すること |
+|---|---|
+| `plan --name <名前> --reviewer <人>... [--kind <種類>...] [--state <状態>...] [--start --end] [--goal-important --goal-other]` | 対象の単位を種類といまの状態で選び（ID の順）、参加者に順番に振る。重要な単位（`important`）は続く 2 人に振る。計画時の `evidence_hash` を残して版を止め、`review/campaigns/<名前>.json` に書く。同じ名前の計画は作り直さない |
+| `assignments --name <名前> [--reviewer <人>]` | 担当ごとの、まだ書いていない単位と、一括の記録に使う表の見出し |
+| `record --name <名前> --reviewer <人> --file <CSV>` | 表（`unit,status,notes,action,justification`）の行を `review record` と同じ検証にかけ、1 行でも合わなければ何も書かない。記録には `campaign` と `via: campaign` を付ける |
+| `progress --name <名前>` | 進み具合（`review/campaigns/<名前>.md`）を台帳と計画から作る。対象数・結果ごとの数・重要とほかの判断済みの割合と目標、食い違い |
+
+- 2 人で見る単位は、2 人とも書くまで「途中」。2 人の状態が違えば「食い違い」として一覧に出し、担当でない人が
+  `review record --campaign <名前>` で書いた記録を結論にする（Decision Queue には積まない。キャンペーンは本線で行うため）。
+- 進み具合は確認を記録するたびにも作り直し、ゲートが台帳との一致を見る。
+- 割り当てに CODEOWNERS は使わない（解析対象の持ち主の表を読まない）。追跡用の Issue と毎日の報告は人が `progress` の出力を貼る。
 
 ## 定期監査（古くなったら直す）
 
