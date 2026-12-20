@@ -324,7 +324,7 @@ Playbook が仕様生成ワークフローの `00-ingestion/gate-config.env` か
 | 節目の取り込みゲート | マイルストーンを越えるたび | 取り込む単位が閉じている（その単位の項目・根拠・台帳がそろう）、根拠の捏造が 0、安い決定的な検査（#16）に合格、`G-AIK-*` の該当分に合格 |
 | 完了のゲート | 走行の最後 | 分母の消化 100%（残りは保留か判断待ちとして記録）、判断待ち 0、2 系統の一致、入口の大きさ |
 
-- 範囲を狭める判断（分母を減らす・構成を外す）は、どちらの層でも人が決めるまで行わない。既存の HOLD-1・HOLD-8 の考え方をそのまま借りる（#40）。
+- 範囲を狭める判断（分母を減らす・構成を外す）は、どちらの層でも人が決めるまで行わない。既存の HOLD-1・HOLD-8 の考え方をそのまま借りる（#40。規約は [IV-2](../investigation/rules.md)）。
 - ゲートのスクリプトは調査ワークフロー用に別に置き、`gates.sh` とは呼び合わない（`atlas_run.py gate`。#37）。
 
 実装した検査（`atlas_run.py gate`）:
@@ -389,9 +389,9 @@ IV に混ぜず `dev/backport-procedure.md` の手順で GP・SB の改訂とし
 | 仕組み | 当てにしていた所 | 今の実装の前提 | 手直し |
 |--------|------------------|----------------|--------|
 | `tools/atlas_graph.py` | 広い索引・分母の検算 | 既定では設定を `spec-extraction/00-ingestion/gate-config.env` から読み、出力を `01-code-graph/graphify/` に書く。ただし `build` は `--source`・`--out`・`--config` を、ほかのサブコマンドはグラフの場所を引数で受け取る。調査が使うのは `build`・`inventory`・`stale`。`crosscheck`・`edge-gap` は仕様抽出の `code-graph.md`（`NODE-*` の表）を読む仕様抽出専用（#46） | 手直しは要らない（2026-12-19 に確認。仕様リポジトリの置き場が無くても引数だけで `build` が通ることをテストで押さえた） |
-| 検証官の隔離（`hosts/` の harness・`verifier-guard.sh`） | 検証役（`GP-16`） | 読める範囲を仕様リポジトリの `gate-config.env` の `SOURCE_PATH` だけにする。構成ビューは読めない | 調査用の設定を読む入口を足すか、調査用の隔離を別に置く（#37 の改善案 3） |
+| 検証官の隔離（`hosts/` の harness・`verifier-guard.sh`） | 検証役（`GP-16`） | 読める範囲を仕様リポジトリの `gate-config.env` の `SOURCE_PATH` だけにする。構成ビューは読めない | 手直しは要らない（2026-12-19 に決定。#46）。調査の検証役は別の `claude -p` の処理で、読めるのは `--add-dir` で渡す断面の写しと構成ビューだけ（調査の置き場は渡さない）、作業ディレクトリは毎回空にする決まった場所（`verify`）。hook は作業ツリーを成果と共有する対話のセッションを守るもので、ここには当たらないので `verifier-guard.sh` は汎用化しない |
 | Playbook の `gate-snippets.sh` | 言語ごとの分母の検査 | `gates.sh` から呼ばれる形 | 調査用のゲートから同じ関数を呼べるかを確かめ、呼び方を決める |
-| `apply-host.sh`・`hosts/` | AI ツールごとの配置 | skill と設定を仕様リポジトリに置く。対応は Claude Code と Kiro で、GitHub Copilot CLI は無い | 調査ランナーは `claude -p` で動かす前提にする。Copilot CLI の補助の動かし方は別に決める |
+| `apply-host.sh`・`hosts/` | AI ツールごとの配置 | skill と設定を仕様リポジトリに置く。対応は Claude Code と Kiro で、GitHub Copilot CLI は無い | 調査ランナーは `claude -p` で動かす（決定。`claude_argv`）。`apply-host.sh` は使わない。Copilot CLI の補助の動かし方は、補助を使う段になってから別の Issue で決める（#46） |
 
 ### 3. 調査ワークフロー用に作るもの
 
