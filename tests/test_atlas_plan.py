@@ -153,6 +153,51 @@ class PartitionBySizeTest(unittest.TestCase):
         self.assertEqual(again[0], first[0])
 
 
+class TermCandidateTest(unittest.TestCase):
+    """用語の候補（#28）: 識別子から決定的に、ほかから使われる語を上に。"""
+
+    def node(self, nid: str, label: str, path: str, line: int = 1) -> tuple[str, dict]:
+        return nid, {"label": label, "source_file": path, "source_location": f"L{line}", "file_type": "code"}
+
+    def graph(self) -> tuple[dict, list]:
+        nodes = dict(
+            [
+                self.node("ledger", "LedgerEntry", "billing/ledger.cc", 10),
+                self.node("post", "postLedgerEntry", "billing/post.cc", 3),
+                self.node("invoice", "InvoiceBuilder", "billing/invoice.cc", 5),
+                self.node("ui", "showInvoice", "ui/view.cc", 7),
+                self.node("tmp", "get_tmp_buffer", "ui/helper.cc", 2),
+                self.node("lonely", "LonelyWidget", "ui/lonely.cc", 1),
+                ("doc", {"label": "README", "source_file": "README.md", "file_type": "document"}),
+            ]
+        )
+        edges = [
+            {"source": "post", "target": "ledger"},
+            {"source": "ui", "target": "invoice"},
+            {"source": "invoice", "target": "ledger"},
+            {"source": "ledger", "target": "ledger"},
+        ]
+        return nodes, edges
+
+    def test_split_identifier(self):
+        self.assertEqual(atlas_plan.split_identifier("HTTPServerConfig_v2"), ["http", "server", "config", "v", "2"])
+        self.assertEqual(atlas_plan.split_identifier(".postLedgerEntry()"), ["post", "ledger", "entry"])
+
+    def test_candidates_are_deterministic_and_ranked_by_use(self):
+        nodes, edges = self.graph()
+        terms = atlas_plan.term_candidates(nodes, edges)
+        names = [t["term"] for t in terms]
+        self.assertEqual(sorted(names[:2]), ["entry", "ledger"])  # 2 つのファイルから参照される（同点は語の順）
+        self.assertIn("invoice", names)
+        self.assertIn("billing", names)  # ディレクトリの名前も候補
+        self.assertNotIn("get", names)  # 汎用の語
+        self.assertNotIn("lonely", names)  # 1 か所だけで、ほかから使われない
+        ledger = next(t for t in terms if t["term"] == "ledger")
+        self.assertEqual((ledger["files"], ledger["cross_references"]), (2, 2))
+        self.assertIn("billing/ledger.cc:10", ledger["evidence"])
+        self.assertEqual(terms, atlas_plan.term_candidates(dict(reversed(list(nodes.items()))), list(reversed(edges))))
+
+
 class DiagramTest(unittest.TestCase):
     def test_dependency_edges_match_the_code_graph(self):
         pe = atlas_plan.partition_edges(EDGES, parts())
@@ -317,6 +362,13 @@ class PlanCommandTest(RunnerCase):
         record = atlas_run.denominator(self.repo, atlas_run.load_config(self.repo))
         self.assertEqual(record["partition_superseded"], {"src": ids})
         self.assertEqual(atlas_run.denominator_drops({"partitions": ["src"]}, record), [])
+
+    def test_terms_command_writes_candidates(self):
+        rc, out, _ = self.plan("terms", "--graph", str(GRAPH), "--top", "5")
+        self.assertEqual(rc, 0, out)
+        data = json.loads((self.repo / atlas_plan.TERMS).read_text(encoding="utf-8"))
+        self.assertLessEqual(len(data["terms"]), 5)
+        self.assertEqual(data["terms"][0]["term"], "order")
 
     def test_init_sample_render_and_check(self):
         self.commit("01-plan/units/a.json", json.dumps({"unit": "web/a"}))
