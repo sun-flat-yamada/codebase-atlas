@@ -48,6 +48,7 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
 from __future__ import annotations
 
 import argparse
+import codecs
 import datetime as _dt
 import hashlib
 import io
@@ -139,7 +140,10 @@ GIT = ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false"
 
 
 def git(repo: Path, *args: str, check: bool = True) -> str:
-    proc = subprocess.run([*GIT, "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8")
+    # 差分などに UTF-8 でない解析対象の行が出るので、読めない所は置換する（#85）
+    proc = subprocess.run(
+        [*GIT, "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
     if check and proc.returncode != 0:
         raise InputError(f"git {' '.join(args)} が失敗しました: {proc.stderr.strip() or proc.stdout.strip()}")
     return proc.stdout.strip()
@@ -244,6 +248,25 @@ def load_config(repo: Path) -> dict[str, str]:
     if not cfg.get("ATLAS_NAME"):
         raise InputError(f"{CONFIG_FILE} に ATLAS_NAME がありません")
     # 解析対象は置き場を含むリポジトリそのもの。機械ごとのパスは設定に書かない（解析対象に残すのは相対の関係だけ）。
+    # 解析対象のソースを読む文字コード（UTF-8 の次に試す順。#85）。設定ごとに必ず入れ直す（前の設定を持ち越さない）。
+    encodings = tuple(cfg.get("ATLAS_SOURCE_ENCODINGS", "").split())
+    for enc in encodings:
+        try:
+            codecs.lookup(enc)
+        except LookupError as e:
+            raise InputError(f"ATLAS_SOURCE_ENCODINGS に知らない文字コードがあります: {enc}") from e
+        if not atlas_unit.ascii_compatible(enc):
+            # 行ごとに読むので、改行が 1 バイトの文字コードだけ。UTF-16・UTF-32 は BOM と中身から自動で見分ける（#93）
+            raise InputError(
+                f"ATLAS_SOURCE_ENCODINGS には ASCII と同じ形の文字コードだけを書きます: {enc}"
+                "（UTF-16・UTF-32 は自動で見分ける。決め打ちするなら ATLAS_SOURCE_ENCODING_MAP）"
+            )
+    try:
+        table = atlas_unit.parse_encoding_map(cfg.get("ATLAS_SOURCE_ENCODING_MAP", ""))
+    except ValueError as e:
+        raise InputError(f"ATLAS_SOURCE_ENCODING_MAP: {e}") from e
+    atlas_unit.SOURCE_ENCODINGS = encodings
+    atlas_unit.SOURCE_ENCODING_MAP = table
     cfg["SOURCE_PATH"] = str(repo.parent)
     cfg["ATLAS_ROOT"] = str(repo)
     return cfg
@@ -488,6 +511,13 @@ ATLAS_CAPACITY_WAIT_MS=1800000
 ATLAS_RESUME_INTERVAL_S=1800
 # 秘密情報の検査器（#27）。gitleaks（解析用コンテナに版固定で入れる）。見つからないときは送らずに止まる。
 ATLAS_SECRET_SCANNER=gitleaks
+# ソースが UTF-8 で読めないときに順に試す文字コード（空白区切り。#85）。空なら UTF-8 だけ（読めない所は置換）。
+# 日本の旧資産なら 'euc_jp cp932'（この順。cp932 を先にすると EUC-JP を半角カナとして読む）。
+ATLAS_SOURCE_ENCODINGS=
+# パスごとの決め打ち（'glob=文字コード' を空白区切り。最初に合ったもの。* は / もまたぐ。#93）。
+# 既定の順で誤読するファイルだけを別にする。例: 'vendor/*.c=cp1252 res/*.rc=utf-16-le'。
+# 迷ったら `atlas_run.py encodings` で断面のファイルを文字コード別に数える。
+ATLAS_SOURCE_ENCODING_MAP=
 # 1 つの単位の検査（1 段目・検証役）に合わない回数の上限。超えたら保留にしてキューに積む（#16）。
 ATLAS_MAX_TRIES=3
 # 完了のゲートで検証役の合格を求めるか（required か optional）。
@@ -1308,11 +1338,13 @@ def cmd_review_map(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
     if args.diff:
-        text = sys.stdin.read() if args.diff == "-" else Path(args.diff).read_text(encoding="utf-8")
+        raw = sys.stdin.buffer.read() if args.diff == "-" else Path(args.diff).read_bytes()
+        text = raw.decode("utf-8", errors="replace")
     elif args.head:
         source = Path(native_path(cfg["SOURCE_PATH"]))
         base = args.base or latest_basis(repo)
-        text = git(source, "diff", "--unified=0", "--no-color", "--no-renames", f"{base}...{args.head}")
+        # --text: UTF-16 などは git が "Binary files ... differ" とだけ出し、変わった行が分からない（#93）
+        text = git(source, "diff", "--text", "--unified=0", "--no-color", "--no-renames", f"{base}...{args.head}")
     else:
         raise InputError("--diff か --head を指定してください")
     changed, added = atlas_review.parse_diff(text)
@@ -1921,7 +1953,7 @@ def cmd_units_order(args: argparse.Namespace) -> int:
 
 def body_source(body: str, line: int) -> str:
     """本文の行番号から、解析対象の path:行 を引く（伏せ字の位置を検証役と記録に渡すため）。"""
-    lines = body.splitlines()
+    lines = body.split("\n")  # 本文に写したソースの行は改ページなどを含みうる（#85）
     path = ""
     for i, text in enumerate(lines[:line], 1):
         m = re.match(r"^### (.+):\d+-\d+$", text)
@@ -2030,6 +2062,7 @@ def hold_unit(repo: Path, branch: str, unit: str, reason: str) -> None:
 def cmd_check_unit(args: argparse.Namespace) -> int:
     """1 段目の検査だけを走らせる（#16）。ファイルは書かず、標準出力と終了コードで返す。"""
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    load_config(repo)  # 解析対象を読む文字コード（#85）を ask・gate と同じにする
     branch = working_run(repo, load_state(repo))
     try:
         spec = atlas_unit.load_spec(Path(args.unit_file))
@@ -2576,18 +2609,17 @@ def adr_problems(repo: Path, cfg: dict[str, str], branch: str) -> list[str]:
 # ---- 調査用のゲート（#37） -------------------------------------------------------------------
 
 
-def source_lines_at(source: Path, commit: str, rel: str, cache: dict) -> list[str] | None:
+def source_text_at(source: Path, commit: str, rel: str, cache: dict) -> atlas_unit.SourceText | None:
     key = (commit, rel)
     if key not in cache:
-        proc = subprocess.run(
-            [*GIT, "-C", str(source), "show", f"{commit}:{rel}"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        cache[key] = proc.stdout.splitlines() if proc.returncode == 0 else None
+        proc = subprocess.run([*GIT, "-C", str(source), "show", f"{commit}:{rel}"], capture_output=True)
+        cache[key] = atlas_unit.inspect_source(proc.stdout, rel=rel) if proc.returncode == 0 else None
     return cache[key]
+
+
+def source_lines_at(source: Path, commit: str, rel: str, cache: dict) -> list[str] | None:
+    text = source_text_at(source, commit, rel, cache)
+    return None if text is None else text.lines
 
 
 def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
@@ -2626,15 +2658,22 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
                     missing_views.add(view)
                     continue
                 path = views_root(repo) / view / ref["path"]
-                lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else None
+                text = atlas_unit.inspect_source(path.read_bytes(), rel=ref["path"]) if path.is_file() else None
             elif view:  # 前の書き方（機械のパス）
                 path = Path(view) / ref["path"]
-                lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else None
+                text = atlas_unit.inspect_source(path.read_bytes(), rel=ref["path"]) if path.is_file() else None
             else:
-                lines = source_lines_at(source, snapshot, ref["path"], cache) if snapshot else None
+                text = source_text_at(source, snapshot, ref["path"], cache) if snapshot else None
+            lines = None if text is None else text.lines
             where = f"{f['id']} {ref['path']}:{ref['start']}-{ref['end']}"
             if lines is None or int(ref["end"]) > len(lines) or int(ref["start"]) < 1:
                 problems.append(f"根拠が実在しません: {where}")
+            elif text is not None and any(int(ref["start"]) <= n <= int(ref["end"]) for n in text.lossy):
+                problems.append(
+                    f"根拠の行を文字コードで読めません（置換した）: {where}"
+                    f"（{text.encoding}。ATLAS_SOURCE_ENCODINGS か ATLAS_SOURCE_ENCODING_MAP で指定する。"
+                    "atlas_run.py encodings で調べられる）"
+                )
             elif (
                 ref.get("sha256")
                 and atlas_unit.sha256_text("\n".join(lines[ref["start"] - 1 : ref["end"]])) != ref["sha256"]
@@ -2697,6 +2736,67 @@ def cmd_gate(args: argparse.Namespace) -> int:
     if not problems:
         print(f"ok {args.layer} のゲートに合格")
     return 1 if problems else 0
+
+
+# ---- 文字コードの見取り図（#93） -------------------------------------------------------------
+
+# 設定を決めるために試す文字コード（読めるかどうかを示すだけで、読み方は変えない）。
+PROBE_ENCODINGS = ("euc_jp", "cp932", "cp1252", "big5", "euc_kr")
+
+
+def encoding_survey(root: Path) -> dict:
+    """断面の写しのファイルを、いまの設定で読んだ文字コードごとに数える。置換に落ちたファイル・UTF-8 でないファイルと、
+    それぞれが厳密に読める候補の文字コードも返す。NUL を含み UTF-16/32 でないファイルはバイナリとして数えない。"""
+    counts: Counter = Counter()
+    lossy: list[tuple[str, str, tuple[int, ...], list[str]]] = []
+    legacy: list[tuple[str, str, list[str]]] = []
+    for path in sorted(p for p in root.rglob("*") if p.is_file() and not p.is_symlink()):
+        rel = path.relative_to(root).as_posix()
+        try:
+            data = path.read_bytes()
+        except OSError:
+            counts["(unreadable)"] += 1
+            continue
+        info = atlas_unit.inspect_source(data, rel=rel)
+        if b"\0" in data and "utf-16" not in info.encoding and "utf-32" not in info.encoding:
+            counts["(binary)"] += 1
+            continue
+        counts[info.encoding] += 1
+        if info.encoding in ("utf-8", "bom:utf-8") and not info.lossy:
+            continue
+        fits = [e for e in PROBE_ENCODINGS if atlas_unit.strict_decode(data, e) is not None]
+        if info.lossy:
+            lossy.append((rel, info.encoding, info.lossy, fits))
+        else:
+            legacy.append((rel, info.encoding, fits))
+    return {"counts": dict(counts), "lossy": lossy, "legacy": legacy}
+
+
+def cmd_encodings(args: argparse.Namespace) -> int:
+    """断面のファイルを文字コード別に数える（書かない）。置換に落ちるファイルがあれば exit 1。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    root = Path(args.root) if args.root else source_dir(cfg)
+    survey = encoding_survey(root)
+    print(f"設定: ATLAS_SOURCE_ENCODINGS={' '.join(atlas_unit.SOURCE_ENCODINGS) or '（空: UTF-8 だけ）'}")
+    if atlas_unit.SOURCE_ENCODING_MAP:
+        print("設定: ATLAS_SOURCE_ENCODING_MAP=" + " ".join(f"{g}={e}" for g, e in atlas_unit.SOURCE_ENCODING_MAP))
+    for enc, n in sorted(survey["counts"].items(), key=lambda x: (-x[1], x[0])):
+        print(f"{n:>8}  {enc}")
+    if survey["legacy"]:
+        print("\nUTF-8 以外で読んだファイル（読んだ文字コード / 厳密に読める候補）:")
+        for rel, enc, fits in survey["legacy"][: args.limit]:
+            print(f"  {rel}: {enc} / {' '.join(fits) or '-'}")
+    if survey["lossy"]:
+        print("\n置換に落ちたファイル（どの文字コードでも読めない行がある。根拠にするとゲートが止める）:")
+        for rel, enc, lines, fits in survey["lossy"][: args.limit]:
+            shown = ",".join(map(str, lines[:5])) + ("…" if len(lines) > 5 else "")
+            print(f"  {rel}: {enc} 行 {shown}（全体を厳密に読める候補: {' '.join(fits) or 'なし'}）")
+        print(
+            "\n直し方: 候補の文字コードを ATLAS_SOURCE_ENCODINGS に足す（日本の旧資産なら 'euc_jp cp932'）か、"
+            "そのファイルだけ ATLAS_SOURCE_ENCODING_MAP で決め打ちする。"
+        )
+    return 1 if survey["lossy"] else 0
 
 
 # ---- 再開（#51） -----------------------------------------------------------------------------
@@ -3244,6 +3344,11 @@ def build_parser() -> argparse.ArgumentParser:
     gt = with_repo(sub.add_parser("gate", help="調査用のゲート（2 層）"))
     gt.add_argument("layer", choices=["milestone", "finish", "resume"])
     gt.set_defaults(func=cmd_gate)
+
+    en = with_repo(sub.add_parser("encodings", help="断面のファイルを文字コード別に数える（書かない）"))
+    en.add_argument("--root", help="数えるディレクトリ（既定は断面の写し）")
+    en.add_argument("--limit", type=int, default=50, help="ファイルを並べる上限")
+    en.set_defaults(func=cmd_encodings)
     return p
 
 

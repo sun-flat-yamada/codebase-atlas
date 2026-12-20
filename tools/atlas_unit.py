@@ -17,12 +17,15 @@ Python 標準ライブラリだけで動く。単体でも ``python3 atlas_unit.
 
 from __future__ import annotations
 
+import codecs
+import fnmatch
 import hashlib
 import json
 import math
 import re
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 GENERATOR = "atlas_unit/3"  # 文脈の組み立て方・スキーマ・項目の書式を変えたら上げる（入力指紋に入る）
 DEFAULT_BUDGET_TOKENS = 24000
@@ -91,6 +94,189 @@ ITEM_SCHEMA: dict = {
 
 class UnitError(Exception):
     """単位の定義・出力の不備。"""
+
+
+# 解析対象のバイト列を文字列にする（#85・#93）。atlas_run が設定から入れる:
+# - SOURCE_ENCODINGS: UTF-8 で読めないときに、この順に厳密に試す（ATLAS_SOURCE_ENCODINGS）。既定は空（UTF-8 だけ）:
+#   cp932 などは Latin-1 のファイルも誤りなく読めてしまう（b"caf\xe9s" が漢字 1 字と "caf" になる）ので、人が選ぶ。
+# - SOURCE_ENCODING_MAP: パスの glob ごとの決め打ち（ATLAS_SOURCE_ENCODING_MAP。最初に合ったもの）。既定の順で
+#   誤読するファイル（cp932 の解析対象に混ざった cp1252 のファイルなど）だけを別にする。
+SOURCE_ENCODINGS: tuple[str, ...] = ()
+SOURCE_ENCODING_MAP: tuple[tuple[str, str], ...] = ()
+# UTF-32 の BOM は UTF-16 の BOM で始まるので先に見る。
+BOMS = (
+    (b"\xef\xbb\xbf", "utf-8"),
+    (b"\xff\xfe\x00\x00", "utf-32-le"),
+    (b"\x00\x00\xfe\xff", "utf-32-be"),
+    (b"\xff\xfe", "utf-16-le"),
+    (b"\xfe\xff", "utf-16-be"),
+)
+
+
+class SourceText(NamedTuple):
+    """解析対象の 1 ファイルを読んだ結果。encoding は読んだ文字コード（行ごとに読んだら "mixed:utf-8+cp932" の形）、
+    lossy はどの文字コードでも読めずに置換した行の番号（1 始まり）。"""
+
+    lines: list[str]
+    encoding: str
+    lossy: tuple[int, ...]
+
+
+def ascii_compatible(enc: str) -> bool:
+    """改行と ASCII を 1 バイトのまま表す文字コードか（行ごとに読めるか）。UTF-16・UTF-32 などは違う。"""
+    try:
+        return "\n a".encode(enc) == b"\n a" and b"\n a".decode(enc) == "\n a"
+    except (LookupError, UnicodeError):
+        return False
+
+
+def parse_encoding_map(text: str) -> tuple[tuple[str, str], ...]:
+    """ATLAS_SOURCE_ENCODING_MAP（"glob=文字コード" を空白区切り）を読む。形・文字コード名が違えば ValueError。"""
+    out = []
+    for entry in text.split():
+        pattern, sep, enc = entry.rpartition("=")
+        if not sep or not pattern or not enc:
+            raise ValueError(f"glob=文字コード の形ではありません: {entry}")
+        try:
+            codecs.lookup(enc)
+        except LookupError as e:
+            raise ValueError(f"知らない文字コードです: {enc}（{entry}）") from e
+        out.append((norm_path(pattern), enc))
+    return tuple(out)
+
+
+def mapped_encoding(rel: str | None, table: tuple[tuple[str, str], ...] | None = None) -> str | None:
+    if rel is None:
+        return None
+    path = norm_path(rel)
+    for pattern, enc in SOURCE_ENCODING_MAP if table is None else table:
+        # "**/" は 0 個以上のディレクトリ（gitignore と同じ）。fnmatch の * は / もまたぐので、外した形も試せば足りる。
+        if fnmatch.fnmatchcase(path, pattern) or fnmatch.fnmatchcase(path, pattern.replace("**/", "")):
+            return enc
+    return None
+
+
+def utf16_without_bom(data: bytes) -> str | None:
+    """BOM の無い UTF-16 を見分ける（ASCII が多いテキストは 2 バイトごとの片側が NUL になる）。"""
+    sample = data[:4096]
+    pairs = len(sample) // 2
+    if pairs < 2 or len(data) % 2:
+        return None
+    even = sum(1 for i in range(0, pairs * 2, 2) if sample[i] == 0)
+    odd = sum(1 for i in range(1, pairs * 2, 2) if sample[i] == 0)
+    enc = None
+    if odd >= pairs * 0.3 and even <= pairs * 0.05:
+        enc = "utf-16-le"
+    elif even >= pairs * 0.3 and odd <= pairs * 0.05:
+        enc = "utf-16-be"
+    elif b"\n" in data:
+        # ASCII の少ない UTF-16（日本語だけの文書など）は NUL が少ない。改行がすべて 2 バイトの形（LE は 0a 00 を偶数の
+        # 位置に、BE は 00 0a を奇数の位置に）で現れるなら UTF-16 とみる。ASCII と同じ形の文字コードではまず起きない。
+        at, i = [], data.find(b"\n")
+        while i >= 0:
+            at.append(i)
+            i = data.find(b"\n", i + 1)
+        if all(i % 2 == 0 and data[i + 1 : i + 2] == b"\0" for i in at):
+            enc = "utf-16-le"
+        elif all(i % 2 == 1 and data[i - 1] == 0 for i in at):
+            enc = "utf-16-be"
+    text = strict_decode(data, enc) if enc else None
+    # バイナリを UTF-16 と取り違えない: 読めて、改行・タブ・改ページ以外の制御文字が無いときだけ
+    if text is None or any(ord(c) < 0x20 and c not in "\t\n\r\x0b\x0c" for c in text):
+        return None
+    return enc
+
+
+def strict_decode(data: bytes, enc: str) -> str | None:
+    try:
+        return data.decode(enc)
+    except (UnicodeDecodeError, LookupError):
+        return None
+
+
+def _split(text: str) -> list[str]:
+    """行は \\n だけで分ける（行末の \\r は外す）。str.splitlines() は改ページ（\\x0c）なども行の区切りにするので、
+    エディタや Claude Code の Read が数える行番号とずれる（#85）。"""
+    if not text:
+        return []
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [x[:-1] if x.endswith("\r") else x for x in lines]
+
+
+def _decode(data: bytes, encodings: tuple[str, ...] | None, rel: str | None) -> tuple[str, str, tuple[int, ...]]:
+    """(文字列, 読んだ文字コード, 置換した行)。決定的（同じバイト列・設定・パスからは同じ結果）。
+
+    1. BOM があればその文字コード（UTF-8 の BOM は外して 2 以降へ）。
+    2. パスの決め打ち（SOURCE_ENCODING_MAP）があればその文字コード。
+    3. BOM の無い UTF-16。
+    4. ファイル全体を UTF-8 → encodings の順に厳密に読む。
+    5. どれでも読めなければ行ごとに同じ順で読む（1 つのファイルの中の混在。#93）。読めない行だけ置換する。
+    """
+    order = ("utf-8", *(SOURCE_ENCODINGS if encodings is None else encodings))
+    label_prefix = ""
+    for bom, enc in BOMS:
+        if data.startswith(bom):
+            data = data[len(bom) :]
+            if enc == "utf-8":
+                label_prefix = "bom:"
+                break
+            return _whole(data, enc, "bom:")
+    forced = mapped_encoding(rel)
+    if forced:
+        order = (forced,)
+        label_prefix += "map:"
+        if not ascii_compatible(forced):
+            return _whole(data, forced, label_prefix)
+    elif not label_prefix and (guess := utf16_without_bom(data)):
+        return data.decode(guess), guess, ()
+    # UTF-8 で読める非 ASCII の行があれば、そのファイルは UTF-8 と他の文字コードが行ごとに混ざっている。
+    # ファイル全体を旧来の文字コードで読むと、その行をエラー無しに化けさせる（cp932 は UTF-8 の多くを読める）。
+    mixed = order[0] == "utf-8" and any(
+        not raw.isascii() and strict_decode(raw, "utf-8") is not None for raw in data.split(b"\n")
+    )
+    for enc in order if not mixed else order[:1]:
+        text = strict_decode(data, enc)
+        if text is not None:
+            return text, label_prefix + enc, ()
+    pieces, used, lossy = [], [], []
+    for n, raw in enumerate(data.split(b"\n"), 1):
+        for enc in order:
+            text = strict_decode(raw, enc)
+            if text is not None:
+                if enc not in used and (enc != "utf-8" or raw.isascii() is False):
+                    used.append(enc)
+                break
+        else:
+            text = raw.decode(order[0], errors="replace")
+            lossy.append(n)
+        pieces.append(text)
+    text = "\n".join(pieces)
+    return text, label_prefix + "mixed:" + "+".join([e for e in order if e in used] or [order[0]]), tuple(lossy)
+
+
+def _whole(data: bytes, enc: str, prefix: str) -> tuple[str, str, tuple[int, ...]]:
+    """行ごとに分けられない文字コード（UTF-16 など）。読めなければ置換し、置換の入った行を数える。"""
+    text = strict_decode(data, enc)
+    if text is not None:
+        return text, prefix + enc, ()
+    text = data.decode(enc, errors="replace")
+    return text, prefix + enc, tuple(n for n, x in enumerate(_split(text), 1) if "\ufffd" in x)
+
+
+def inspect_source(data: bytes, encodings: tuple[str, ...] | None = None, rel: str | None = None) -> SourceText:
+    text, enc, lossy = _decode(data, encodings, rel)
+    return SourceText(_split(text), enc, lossy)
+
+
+def decode_source(data: bytes, encodings: tuple[str, ...] | None = None, rel: str | None = None) -> str:
+    """解析対象のバイト列を文字列にする（_decode の 1〜5）。"""
+    return _decode(data, encodings, rel)[0]
+
+
+def source_lines(data: bytes, encodings: tuple[str, ...] | None = None, rel: str | None = None) -> list[str]:
+    return inspect_source(data, encodings, rel).lines
 
 
 def sha256_text(text: str) -> str:
@@ -169,6 +355,10 @@ def dependency_view(output: dict) -> dict:
 
 
 def read_lines(root: Path, rel: str) -> list[str]:
+    return read_source(root, rel).lines
+
+
+def read_source(root: Path, rel: str) -> SourceText:
     path = (root / rel).resolve()
     try:
         path.relative_to(root.resolve())
@@ -176,7 +366,7 @@ def read_lines(root: Path, rel: str) -> list[str]:
         raise UnitError(f"解析対象の外を指しています: {rel}") from e
     if not path.is_file():
         raise UnitError(f"ファイルがありません: {rel}")
-    return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return inspect_source(path.read_bytes(), rel=rel)
 
 
 def build_prefix(repo: Path, spec: dict) -> str:
@@ -322,8 +512,14 @@ def check_refs(output: dict, included: list[dict], source_root: Path) -> list[st
             if not any(path == p and s <= start <= end <= e for p, s, e in allowed):
                 errors.append(f"claims[{i}]: 渡していない範囲を根拠にしています: {path}:{start}-{end}")
                 continue
-            if end > len(read_lines(source_root, path)):
+            src = read_source(source_root, path)
+            if end > len(src.lines):
                 errors.append(f"claims[{i}]: ファイルの行数を超えています: {path}:{start}-{end}")
+            elif bad := [n for n in src.lossy if start <= n <= end]:
+                errors.append(
+                    f"claims[{i}]: 根拠の行を文字コードで読めません（置換した行 {bad[0]}）: {path}:{start}-{end}"
+                    "（ATLAS_SOURCE_ENCODINGS か ATLAS_SOURCE_ENCODING_MAP で指定する。#93）"
+                )
     return errors
 
 
