@@ -1,0 +1,36 @@
+{
+  "name": "basic-design-ja",
+  "title": "基本設計書（現状）",
+  "chapters": [
+    {
+      "id": "functions",
+      "source": "items",
+      "types": ["module"],
+      "columns": [["ID", "id"], ["機能名", "title"], ["概要", "summary"], ["区画", "part"], ["構成の条件", "presence"], ["確認状態", "state"], ["根拠", "sources"]]
+    },
+    {
+      "id": "interfaces",
+      "source": "facts",
+      "kinds": ["api"],
+      "columns": [["ID", "id"], ["インターフェース", "claim"], ["区画", "part"], ["構成の条件", "presence"], ["確認状態", "state"], ["根拠", "sources"]]
+    },
+    {
+      "id": "processing",
+      "source": "facts",
+      "kinds": ["flow"],
+      "columns": [["ID", "id"], ["処理の流れ", "claim"], ["区画", "part"], ["構成の条件", "presence"], ["確認状態", "state"], ["根拠", "sources"]]
+    },
+    {
+      "id": "rules",
+      "source": "facts",
+      "kinds": ["invariant", "responsibility"],
+      "columns": [["ID", "id"], ["種類", "kind"], ["業務ルール・制約", "claim"], ["高影響", "impact"], ["構成の条件", "presence"], ["確認状態", "state"], ["根拠", "sources"]]
+    },
+    {
+      "id": "dependencies",
+      "source": "facts",
+      "kinds": ["dependency"],
+      "columns": [["ID", "id"], ["依存", "claim"], ["区画", "part"], ["構成の条件", "presence"], ["確認状態", "state"], ["根拠", "sources"]]
+    }
+  ]
+}

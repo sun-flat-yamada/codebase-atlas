@@ -84,6 +84,7 @@ codebase-atlas のリポジトリには解析対象に固有の情報（成果�
     ai-knowledge/                  # AI 用（入口 AGENTS.md・項目・Skills・index.json）
     human-knowledge/               # 人間用（章立て・図・統合ビュー）
     review/                        # 確認台帳（追記だけ）
+    deliverables/<様式>/           # 納品用の設計書（current/・固定した版・指摘の台帳・人が書く to-be.md。#120）
     queue/                         # 判断待ち・未検証のキュー（追記だけ）
     shards/<区画>/                 # 並列中だけ使う。統合したら消す
     runs/                          # 実行記録（断面・道具の版・計画の版・モデル・利用量）
@@ -283,6 +284,28 @@ Windows の UTF-16 など）でも、ファイルごとに、ファイルの中�
 AI 用との一致（`G-AIK-COVER`）を両向きで見る: AI 用の項目と台帳の事実がすべて人間用に載ること、人間用が載せる事実と
 項目が台帳と AI 用にあること、台帳の事実をどれかの AI 用の項目が使っていること。
 
+## 納品用の設計書（`deliverables/`。#120）
+
+理解のための人間用（上）とは別に、決まった様式で納める設計書を、同じ事実の台帳と AI 用の項目から投影する
+（`tools/atlas_deliver.py`）。様式は差し替えられる層で、固定のファイル名が契約になる: `formats/<名前>/format.json`
+（章ごとに、項目か事実のどの種類をどの欄で表にするか）・`template.md`（文書の骨組み。`{{title}}`・`{{baseline}}`・
+`{{chapter:<章 ID>}}`・`{{to_be}}`）・`README.md`。雛形は `formats/basic-design-ja`（基本設計書・現状）の 1 つで、
+ツールの写し（`tool/formats/`）に入る。対象ごとの様式はこのリポジトリの外に置き、`--format <パス>` で渡す。
+
+| コマンド | すること |
+|----------|----------|
+| `deliver render --format <様式>` | `deliverables/<様式>/current/`（`document.md`・`baseline.json`）を台帳から作り直す |
+| `deliver baseline --format <様式> --label <版>` | いまの文書を `deliverables/<様式>/<版>/` に固定する。同じ名前の版は作り直さない |
+| `deliver feedback add\|resolve\|list --format <様式>` | 受け取った指摘を `feedback.jsonl`（追記だけ）に積み、一覧 `feedback.md` を作る。指摘は固定した版に付け、閉じ方は対応済み（fixed）か却下（rejected。理由が要る） |
+
+- 書くのは現状（As-Is）だけ。作り直し（To-Be）の判断は人が `deliverables/<様式>/to-be.md` に書き、ツールは書き換えない。
+- 根拠の無い欄は UNKNOWN（GP-5）。構成の条件と高影響は、無ければ「—」。
+- 未確認・要再確認の行は載せ、表には必ず確認状態の欄を置く（様式が書いていなければ最後に足す）。
+  否認の項目と、否認の項目にしか載っていない事実は載せず、載せなかった数を版の記録（`baseline.json`）に残す。
+- 版の記録には、断面・台帳と項目と確認状態のハッシュ・様式のハッシュ・確認状態の集計・文書のハッシュを書く（日時は入れない）。
+- ゲート（節目）: `current/` が台帳からの投影と合う、固定した版の `document.md` が記録のハッシュと合う、
+  指摘の台帳が形に合い、一覧と合う。
+
 ## 分母を縮める判断の記録（ADR。#44）
 
 ADR は `00-setup/decisions.md` に置く（`init` が書き方の説明つきで作る。形は仕様生成ワークフローの ADR にならう）。
@@ -339,6 +362,7 @@ Playbook が仕様生成ワークフローの `00-ingestion/gate-config.env` か
 | 節目（続き） | 高影響の宣言（全称・唯一・不在・外部との境界）に検証範囲がある（`G-INDEP`。#47・[IV-1](../investigation/rules.md)） |
 | 完了（続き） | 高影響の宣言の単位が検証役に合格している（`ATLAS_VERIFY=optional` でも。#47） |
 | 節目（続き） | `ATLAS_SKILLS=on` のとき、区画ごとの Agent Skills（`ai-knowledge/skills/<名前>/SKILL.md`）が項目と確認状態からの投影と合い、name・description が Skills の形に、行数が `ATLAS_SKILL_MAX_LINES` に収まる（`G-AIK-SKILLS`。#117） |
+| 節目（続き） | 納品用の文書（`deliverables/<様式>/current/`）が台帳からの投影と合い、固定した版が書き換えられておらず、指摘の台帳が形と一覧に合う（#120） |
 | 節目（続き） | 確認の台帳（`review/status.review.jsonl`）が検証に合い、表示（`review/states.*`）と合う（#25・#38。[review-status-and-audit.md](review-status-and-audit.md) の「実装」） |
 | 完了（`finish`。explore・update・audit） | 節目の検査に加えて、計画の単位（`01-plan/units/*.json`）がすべて終わっている（生成と検証役の合格。`ATLAS_VERIFY=optional` なら生成まで）か保留としてキューにあること、判断待ちが 0 件 |
 | 完了（`finish`。すべての種類） | 前の走行より減った分母（構成・区画・単位）に ADR がある（#44） |
