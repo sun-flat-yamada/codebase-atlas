@@ -2603,9 +2603,49 @@ def cmd_plan_init(args: argparse.Namespace) -> int:
         files, edges = graph_inputs(args.graph, cfg)
         model["partitions"] = atlas_plan.partitions_from_files(files, args.depth)
         write_graph_summary(repo, model, files, edges)
+        if args.max_lines:
+            model["partitions"], _ = atlas_plan.partitions_by_size(
+                file_lines(source_dir(cfg), files), args.max_lines, depth=args.depth
+            )
+            write_graph_summary(repo, model, files, edges)
     model["units"] = planned_units(repo)
     atlas_plan.write_model(repo, model)
     print(f"wrote {atlas_plan.PLAN_MODEL}（区画 {len(model['partitions'])}・単位 {len(model['units'])}）")
+    return 0
+
+
+def file_lines(source: Path, files: list[str]) -> dict[str, int]:
+    """区画を切るための行数（改行の数。読めないファイルは 0 行）。"""
+    out = {}
+    for rel in files:
+        try:
+            data = (source / rel).read_bytes()
+        except OSError:
+            out[rel] = 0
+            continue
+        out[rel] = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+    return out
+
+
+def cmd_plan_partition(args: argparse.Namespace) -> int:
+    """区画を行数で切り直す（#23）。前の区画の ID は、しきい値を越えて分けるときのほかは変えない。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    working_run(repo, load_state(repo))
+    model = atlas_plan.load_model(repo)
+    files, edges = graph_inputs(args.graph, cfg)
+    parts, split = atlas_plan.partitions_by_size(
+        file_lines(source_dir(cfg), files), args.max_lines, model.get("partitions"), args.slack, args.depth
+    )
+    before = {p["id"] for p in model.get("partitions", [])}
+    model["partitions"] = parts
+    model["superseded_partitions"] = [*model.get("superseded_partitions", []), *split]
+    atlas_plan.write_model(repo, model)
+    write_graph_summary(repo, model, files, edges)
+    added = sorted({p["id"] for p in parts} - before)
+    for s in split:
+        print(f"split {s['id']} -> {', '.join(s['superseded_by'])}")
+    print(f"partitions {len(parts)}（新しい区画 {len(added)}・分けた区画 {len(split)}）")
     return 0
 
 
@@ -2791,16 +2831,21 @@ def playbook_record(cfg: dict[str, str]) -> dict:
 def denominator(repo: Path, cfg: dict[str, str]) -> dict:
     """走行の分母: 構成・区画・単位の名前（減ったら ADR を求める）と、Playbook の数（記録だけ）。"""
     partitions: list[str] = []
+    superseded: dict[str, list[str]] = {}
     if (repo / atlas_plan.PLAN_MODEL).is_file():
         try:
-            partitions = sorted(p["id"] for p in atlas_plan.load_model(repo).get("partitions", []))
+            model = atlas_plan.load_model(repo)
         except atlas_plan.PlanError:
-            partitions = []
+            model = {}
+        partitions = sorted(p["id"] for p in model.get("partitions", []))
+        superseded = {s["id"]: list(s.get("superseded_by", [])) for s in model.get("superseded_partitions", [])}
     record: dict[str, object] = {
         "configurations": lock_configs(repo),
         "partitions": partitions,
         "units": planned_units(repo),
     }
+    if superseded:
+        record["partition_superseded"] = dict(sorted(superseded.items()))  # 分けた区画は減ったと数えない（#23）
     if cfg.get("ATLAS_PLAYBOOK"):
         record["playbook_counts"] = {sub: playbook_count(cfg, sub) for sub in PLAYBOOK_COUNTS}
     return record
@@ -2863,6 +2908,28 @@ def adr_drops(text: str) -> tuple[set[str], list[str]]:
     return drops, problems
 
 
+def denominator_drops(before: dict, now: dict) -> list[tuple[str, str]]:
+    """前の走行より減った分母の項目（種類, 名前）。
+
+    分けた区画は、中身がいまの区画に引き継がれていれば数えない（#23）。
+    """
+    split = now.get("partition_superseded", {})
+    present = set(now.get("partitions", []))
+
+    def carried(name: str, seen: frozenset = frozenset()) -> bool:
+        nxt = split.get(name)
+        if not nxt or name in seen:
+            return False
+        return all(n in present or carried(n, seen | {name}) for n in nxt)
+
+    out = []
+    for key, kind in DENOMINATOR_KINDS.items():
+        for name in sorted(set(before.get(key, [])) - set(now.get(key, []))):
+            if not (kind == "partition" and carried(name)):
+                out.append((kind, name))
+    return out
+
+
 def adr_problems(repo: Path, cfg: dict[str, str], branch: str) -> list[str]:
     """前の走行より減った分母の項目に、ADR があるか（G-HOLD-ADR の調査版）。"""
     prev = previous_denominator(repo, branch)
@@ -2873,12 +2940,11 @@ def adr_problems(repo: Path, cfg: dict[str, str], branch: str) -> list[str]:
     now = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else denominator(repo, cfg)
     decisions = repo / DECISIONS_FILE
     drops, problems = adr_drops(decisions.read_text(encoding="utf-8") if decisions.is_file() else "")
-    for key, kind in DENOMINATOR_KINDS.items():
-        for name in sorted(set(before.get(key, [])) - set(now.get(key, []))):
-            if f"{kind}:{name}" not in drops:
-                problems.append(
-                    f"分母から {kind}:{name} が減りましたが ADR がありません（前の走行 {prev_id}。{DECISIONS_FILE}）"
-                )
+    for kind, name in denominator_drops(before, now):
+        if f"{kind}:{name}" not in drops:
+            problems.append(
+                f"分母から {kind}:{name} が減りましたが ADR がありません（前の走行 {prev_id}。{DECISIONS_FILE}）"
+            )
     return problems
 
 
@@ -3599,8 +3665,15 @@ def build_parser() -> argparse.ArgumentParser:
     pi = with_repo(pls.add_parser("init", help="計画の正本を既定の形で作る"))
     pi.add_argument("--graph", help="graphify の graph.json（区画の既定をディレクトリから作る）")
     pi.add_argument("--depth", type=int, default=1, help="区画にするディレクトリの深さ")
+    pi.add_argument("--max-lines", type=int, default=0, help="区画の行数の上限（越えたディレクトリを子に分ける。#23）")
     pi.add_argument("--force", action="store_true")
     pi.set_defaults(func=cmd_plan_init)
+    pp = with_repo(pls.add_parser("partition", help="区画を行数で切り直す（前の区画の ID は保つ。#23）"))
+    pp.add_argument("--graph", required=True)
+    pp.add_argument("--max-lines", type=int, required=True, help="区画の行数の上限")
+    pp.add_argument("--slack", type=float, default=0.2, help="前の区画を分けるのは上限 ×(1+slack) を越えたときだけ")
+    pp.add_argument("--depth", type=int, default=1, help="新しいファイルの区画を切り始める深さ")
+    pp.set_defaults(func=cmd_plan_partition)
     with_repo(pls.add_parser("sync-units", help="単位の一覧を 01-plan/units に合わせる")).set_defaults(
         func=cmd_plan_sync_units
     )

@@ -58,7 +58,8 @@ DEFAULT_MODEL: dict = {
         "breaker_rate": 0.5,  # 直近の単位の失敗・保留の率がこれを超えたら走行全体を止める
     },
     "budget": {"total_usd": 0, "sampling_share": 0.075, "overview_share": 0.40, "detail_share": 0.60},
-    "partitions": [],  # {"id", "paths": [前方一致], "order", "summary"}
+    "partitions": [],  # {"id", "paths": [前方一致], "order", "summary"(, "parent_partition")}
+    "superseded_partitions": [],  # 分けた区画: {"id", "paths", "superseded_by": [新しい区画]}（#23）
     "model": {"edges": []},  # 仮の全体像: [[区画, 区画], ...]
     "domain": {"concepts": [], "relations": []},  # LLM・人が付ける名前と説明（図の形は変えない）
     "boundaries": [],  # 外部境界（通信・IDL・設定）: {"id", "kind", "evidence"}
@@ -114,6 +115,109 @@ def partitions_from_files(files: list[str], depth: int = 1) -> list[dict]:
             pid = f"{pid}-{hashlib.sha256(top.encode('utf-8')).hexdigest()[:6]}"
         out.append({"id": pid, "paths": [] if top == "(root)" else [top + "/"], "order": i + 1, "summary": ""})
     return out
+
+
+def _slug(prefix: str) -> str:
+    return re.sub(r"[^a-z0-9-]+", "-", prefix.rstrip("/").lower()).strip("-") or "root"
+
+
+def _subdirs(prefix: str, files: list[str]) -> list[str]:
+    return sorted({prefix + f[len(prefix) :].split("/", 1)[0] + "/" for f in files if "/" in f[len(prefix) :]})
+
+
+def _split_by_size(prefix: str, lines: dict[str, int], max_lines: int, min_depth: int) -> list[str]:
+    """prefix の下を、行数が max_lines を超えるディレクトリだけ子に分ける（決定的）。返すのは区画の前方一致の列。"""
+    files = [f for f in lines if f.startswith(prefix)]
+    depth = prefix.count("/")
+    subs = _subdirs(prefix, files)
+    if not subs or (depth >= min_depth and sum(lines[f] for f in files) <= max_lines):
+        return [prefix]
+    out: list[str] = []
+    for sub in subs:
+        out += _split_by_size(sub, lines, max_lines, min_depth)
+    if any("/" not in f[len(prefix) :] for f in files):
+        out.append(prefix)  # 直下のファイル（子の区画より短い前方一致なので、子に入らない分だけが入る）
+    return out
+
+
+def _ids_for(prefixes: list[str], taken: set[str]) -> dict[str, str]:
+    """前方一致から区画の ID を作る。ディレクトリの組で決まり、行数や順番では変わらない（#23）。"""
+    slugs = {pre: _slug(pre) for pre in prefixes}
+    counts = Counter(slugs.values())
+    out = {}
+    for pre in sorted(prefixes):
+        pid = slugs[pre]
+        if counts[pid] > 1 or pid in taken:
+            pid = f"{pid}-{hashlib.sha256(pre.encode('utf-8')).hexdigest()[:6]}"
+        out[pre] = pid
+    return out
+
+
+def partitions_by_size(
+    lines: dict[str, int],
+    max_lines: int,
+    previous: list[dict] | None = None,
+    slack: float = 0.2,
+    depth: int = 1,
+) -> tuple[list[dict], list[dict]]:
+    """行数で区画を切る（#23）。返すのは（区画, この呼び出しで分けた区画）。
+
+    - 初めて切るときは、上位 depth 階層から、max_lines を超えるディレクトリだけを子に分ける。
+    - previous（前の区画）があれば、それを残す。分けるのは区画の行数が max_lines × (1 + slack) を超えたときだけ
+      （少し増えた・減っただけでは ID を変えない）。分けた区画は superseded_by に新しい区画を、新しい区画は
+      parent_partition に元の区画を持つ。どの区画にも入らない新しいファイルは、初めて切るときと同じ規則で区画にする。
+    - 小さくなった区画を自動ではまとめない（分母を縮めるのは人の判断。ADR）。
+    """
+    if max_lines <= 0:
+        raise PlanError("max_lines は 1 以上にしてください")
+    previous = [dict(p) for p in (previous or [])]
+    kept: list[dict] = []
+    superseded: list[dict] = []
+    taken = {p["id"] for p in previous}
+    assigned: dict[str, list[str]] = {p["id"]: [] for p in previous}
+    loose: dict[str, int] = {}
+    for f in sorted(lines):
+        pid = partition_of(f, previous) if previous else "unassigned"
+        if pid == "unassigned":
+            loose[f] = lines[f]
+        else:
+            assigned[pid].append(f)
+    order = max((p.get("order", 0) for p in previous), default=0)
+    for p in sorted(previous, key=lambda x: (x.get("order", 0), x["id"])):
+        own = {f: lines[f] for f in assigned[p["id"]]}
+        prefixes = p.get("paths") or [""]
+        if len(prefixes) != 1 or sum(own.values()) <= max_lines * (1 + slack):
+            kept.append(p)  # 前方一致が複数の区画（人が組んだもの）は自動では分けない
+            continue
+        pieces = _split_by_size(prefixes[0], own, max_lines, prefixes[0].count("/") + 1)
+        if pieces == [prefixes[0]]:
+            kept.append(p)  # 子のディレクトリが無いので分けられない
+            continue
+        ids = _ids_for(pieces, taken - {p["id"]})
+        taken |= set(ids.values())
+        children = []
+        for pre in pieces:
+            pid = ids[pre]
+            if pid == p["id"]:
+                pid = f"{pid}-{hashlib.sha256(pre.encode('utf-8')).hexdigest()[:6]}"
+            children.append(
+                {
+                    "id": pid,
+                    "paths": [pre] if pre else [],
+                    "order": p.get("order", 0),
+                    "summary": "",
+                    "parent_partition": p["id"],
+                }
+            )
+        kept += children
+        superseded.append({"id": p["id"], "paths": p.get("paths", []), "superseded_by": [c["id"] for c in children]})
+    if loose:
+        pieces = _split_by_size("", loose, max_lines, depth)
+        ids = _ids_for(pieces, taken)
+        for pre in sorted(pieces):
+            order += 1
+            kept.append({"id": ids[pre], "paths": [pre] if pre else [], "order": order, "summary": ""})
+    return sorted(kept, key=lambda x: (x.get("order", 0), x["id"])), superseded
 
 
 def partition_of(path: str, partitions: list[dict]) -> str:
