@@ -218,6 +218,22 @@ def item_state(units: list[str], latest: dict[str, dict]) -> str:
     return min(states, key=lambda x: (RANK[x], x))
 
 
+def fact_states(items: list[dict], item_states: dict[str, str]) -> dict[str, str]:
+    """事実の状態: その事実を元にする項目の状態のうち、否認でないものでいちばん強いもの（#113・#120）。
+
+    すべての項目が否認なら否認。どの項目も使っていない事実は載らない（未確認として扱う）。
+    """
+    owners: dict[str, list[str]] = {}
+    for it in items:
+        for f in it.get("derived_from", []):
+            owners.setdefault(f, []).append(item_states.get(it["id"], "unreviewed"))
+    out = {}
+    for fid, states in owners.items():
+        live = [s for s in states if s != "disputed"]
+        out[fid] = min(live, key=lambda x: (RANK[x], x)) if live else "disputed"
+    return out
+
+
 # ---- 根拠のハッシュ（#24） --------------------------------------------------------------------------
 
 _STR = r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"

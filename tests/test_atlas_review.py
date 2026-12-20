@@ -71,6 +71,37 @@ class LedgerTest(ReviewCase):
         self.record("disputed", "--notes", "締め日が違う", "--action", "regenerate")
         self.assertEqual(self.states()["withheld"], [atlas_run.make_id("aik", "net", "module:mod/net")])
 
+    def human(self, name: str) -> str:
+        return (self.repo / "human-knowledge" / name).read_text("utf-8")
+
+    def test_human_chapters_show_review_states(self):
+        """人間用の章に、項目と事実の確認状態の印と、入口に状態ごとの件数が出る（#113）。"""
+        part = self.human("02-partitions/net.md")
+        self.assertIn("- 〔未確認〕ネットワーク層", part)
+        self.assertIn("- 〔未確認〕接続を張る", part)
+        self.assertIn("項目の確認状態: 未確認 1", self.human("README.md"))
+        self.record()
+        part = self.human("02-partitions/net.md")
+        self.assertIn("- ネットワーク層", part)  # 確認済みは印を付けない
+        self.assertNotIn("〔未確認〕", part)
+        self.assertIn("項目の確認状態: 確認済み 1", self.human("README.md"))
+        self.assertEqual(atlas_run.human_problems(self.repo), [])
+        self.record("disputed", "--notes", "締め日が違う", "--action", "regenerate")
+        part = self.human("02-partitions/net.md")
+        self.assertIn("- 〔否認・使わない〕ネットワーク層", part)  # 否認も載せて、使わないと明示する
+        self.assertIn("- 〔否認・使わない〕接続を張る", part)
+        self.assertEqual(atlas_run.human_problems(self.repo), [])
+        # 状態と合わない章（印を手で消した）は、人間用の検査が見つける
+        path = self.repo / "human-knowledge" / "02-partitions" / "net.md"
+        path.write_text(part.replace("〔否認・使わない〕", ""), encoding="utf-8")
+        self.assertTrue(atlas_run.human_problems(self.repo))
+
+    def test_fact_state_ignores_disputed_owners_unless_all_are(self):
+        items = [{"id": "a", "derived_from": ["F1", "F2"]}, {"id": "b", "derived_from": ["F2"]}]
+        self.assertEqual(
+            atlas_review.fact_states(items, {"a": "disputed", "b": "stale"}), {"F1": "disputed", "F2": "stale"}
+        )
+
     def test_rewritten_or_removed_statement_fails(self):
         self.record()
         sh(self.repo, "git", "add", "-A")
