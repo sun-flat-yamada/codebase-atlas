@@ -8,6 +8,12 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Usage metrics per call (#18): every generator and verifier call in `runs/<run>/units.jsonl` now carries
+  `metrics` in a fixed shape (input, cache creation, cache read and output tokens, `duration_ms`,
+  `duration_api_ms`, `num_turns`, and whether usage came back at all), taken from the `claude -p` result.
+  `units report` adds totals per phase, the cache hit ratio and the averages per generated unit, so prompt
+  caching can be checked and a larger run can be estimated from a measured one. Older records are read from
+  their raw `usage`.
 - Install into the target repository (#12 D22, #65, revises D16/D18/D21): `atlas_run.py init <target> <name>`
   now installs codebase-atlas into the target repository instead of creating a separate `<source>-atlas/`
   repository. It creates the mainline `atlas/<name>` in the target, puts a copy of the tools (and the chosen

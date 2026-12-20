@@ -373,10 +373,11 @@ info = {"argv": sys.argv[1:], "cwd": os.getcwd(), "key": "ANTHROPIC_API_KEY" in 
 def emit(obj):
     print(json.dumps(obj))
 emit({"type": "system", "subtype": "init", "session_id": "s1"})
-usage = {"input_tokens": 100, "output_tokens": 20}
+usage = {"input_tokens": 100, "output_tokens": 20, "cache_creation_input_tokens": 300, "cache_read_input_tokens": 600}
 if mode == "ok":
     emit({"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(info),
-          "total_cost_usd": 0.01, "usage": usage, "num_turns": 2, "duration_ms": 5, "session_id": "s1"})
+          "total_cost_usd": 0.01, "usage": usage, "num_turns": 2, "duration_ms": 5, "duration_api_ms": 4,
+          "session_id": "s1"})
     sys.exit(0)
 if mode == "usage_limit":
     emit({"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10, "retry_delay_ms": 1000,
@@ -495,6 +496,44 @@ class UsageTest(AskCase):
         report = json.loads(out)
         self.assertEqual(report["calls"], 2)
         self.assertEqual(report["tokens"]["input_tokens"], 200)
+
+    def test_usage_metrics_are_recorded_in_a_fixed_shape(self):
+        self.assertEqual(self.ask("--unit", "mod/net")[0], 0)
+        [rec] = self.units()
+        self.assertEqual(
+            rec["metrics"],
+            {
+                "input_tokens": 100,
+                "cache_creation_input_tokens": 300,
+                "cache_read_input_tokens": 600,
+                "output_tokens": 20,
+                "duration_ms": 5,
+                "duration_api_ms": 4,
+                "num_turns": 2,
+                "usage_reported": True,
+            },
+        )
+        rc, out, _ = run("units", "report", "--repo", str(self.repo))
+        report = json.loads(out)
+        gen = report["metrics"]["generate"]
+        self.assertEqual((gen["calls"], gen["cache_read_input_tokens"], gen["duration_ms"]), (1, 600, 5))
+        self.assertEqual(gen["cache_hit_ratio"], 0.6)  # 600 / (100 + 300 + 600)
+        self.assertEqual(report["metrics"]["verify"]["calls"], 0)
+        self.assertIsNone(report["metrics"]["verify"]["cache_hit_ratio"])
+        self.assertEqual(report["per_generated_unit"]["units"], 1)
+        self.assertEqual(report["per_generated_unit"]["output_tokens"], 20)
+
+    def test_usage_missing_is_counted_not_guessed(self):
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "usage_limit"}):
+            self.ask("--unit", "mod/net")
+        [rec] = self.units()
+        self.assertFalse(rec["metrics"]["usage_reported"])
+        self.assertIsNone(rec["metrics"]["duration_ms"])
+        self.assertEqual(rec["metrics"]["cache_read_input_tokens"], 0)
+        # metrics の無い古い記録も、残っている usage から集計できる
+        old = {"unit": "x", "status": "done", "usage": {"input_tokens": 7}, "duration_ms": 3}
+        self.assertEqual(atlas_run.record_metrics(old)["input_tokens"], 7)
+        self.assertEqual(atlas_run.summarize_metrics([old])["duration_ms"], 3)
 
     def test_pending_units_from_plan(self):
         self.assertEqual(self.ask("--unit", "a")[0], 0)
