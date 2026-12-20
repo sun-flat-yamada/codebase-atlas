@@ -40,7 +40,7 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
   skills        区画ごとの Agent Skills を項目から作り直す（ATLAS_SKILLS=on のとき。既定は off。#117）
   pointer       解析対象の入口に貼る数行（束の場所と使い方だけ。正本は写さない。#12 D21）を出す・確かめる
   deliver       納品用の設計書（render・baseline・feedback。様式は formats/<名前>/。#120）
-  review        人の確認状態（record・audit・check・states・map。正本は review/status.review.jsonl。#38・#25・#24・#26）
+  review        人の確認状態（record・audit・check・states・map・campaign。正本は review/status.review.jsonl。#38 ほか）
 
 終了コード: 0 = 成功 / 1 = 検出あり（check-mainline） / 2 = 入力の不備・前提を満たさない
            3 = 解析の提供元が断った（認証・請求など。待っても直らない） / 4 = 出力が検査に合わない（その単位をやり直す）
@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import csv
 import datetime as _dt
 import hashlib
 import json
@@ -67,6 +68,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import atlas_campaign  # noqa: E402
 import atlas_deliver  # noqa: E402
 import atlas_graph  # noqa: E402
 import atlas_human  # noqa: E402
@@ -1620,6 +1622,7 @@ def write_review_states(repo: Path) -> None:
     for rel, text in rendered_review_states(repo).items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text, encoding="utf-8", newline="\n")
+    write_campaigns(repo)  # キャンペーンの進み具合も台帳から作る（#116）
     write_skills(repo)  # 確認状態が変わると Skills の表（否認を外す）も変わる
     rebuild_human(repo)  # 人間用の章は確認状態の印を持つ（#113）
 
@@ -1651,6 +1654,7 @@ def review_problems(repo: Path, cfg: dict[str, str], base: str | None = None) ->
             have = (repo / rel).read_text(encoding="utf-8") if (repo / rel).is_file() else None
             if have != want:
                 problems.append(f"確認状態の表示が台帳と合いません: {rel}（review states で作り直す）")
+    problems += campaign_problems(repo)
     return problems
 
 
@@ -1668,38 +1672,215 @@ def cmd_review_record(args: argparse.Namespace) -> int:
     cfg = load_config(repo)
     if atlas_review.is_machine(args.reviewer):
         raise InputError("record は人の確認を書きます（生成器の記録は audit が書く）")
-    basis = args.basis or latest_basis(repo)
-    if not atlas_review.COMMIT_RE.match(basis):
-        basis = git(Path(native_path(cfg["SOURCE_PATH"])), "rev-parse", basis)
+    basis = review_basis(repo, cfg, args.basis)
     current = unit_current(repo, cfg, basis)
-    if args.unit not in current:
-        raise InputError(f"単位が {UNITS_FILE} にありません: {args.unit}")
     via = None
     if args.via:
         kind, _, ref = args.via.partition(":")
         via = {"kind": kind, "ref": ref}
-    statement = atlas_review.make_statement(
-        unit=args.unit,
-        status=args.status,
-        justification=args.justification,
-        notes=args.notes,
-        action=args.action,
-        reviewer=args.reviewer,
-        reviewed_at=args.at or _dt.datetime.now().astimezone().replace(microsecond=0).isoformat(),
-        evidence_hash=current[args.unit]["evidence_hash"],
-        basis_commit=basis,
-        item_versions=current[args.unit]["item_versions"],
-        via=via,
-        campaign=args.campaign,
-    )
-    problems = atlas_review.statement_problems(statement, "record", set(current))
-    ordered = [("台帳", s) for s in review_statements(repo)] + [("record", statement)]
-    problems += [p for p in atlas_review.transition_problems(ordered) if p.startswith("record")]
-    if problems:
-        raise InputError("記録できません:\n  " + "\n  ".join(problems))
+    fields = {k: getattr(args, k) for k in ("unit", "status", "justification", "notes", "action")}
+    statement = human_statement(current, basis, fields, args.reviewer, args.at, via, args.campaign)
+    check_new_statements(repo, current, [statement])
     append_statements(repo, [statement])
     write_review_states(repo)
     print(f"recorded {statement['statement_id']} {args.unit} {args.status}")
+    return 0
+
+
+def review_basis(repo: Path, cfg: dict[str, str], basis: str | None) -> str:
+    basis = basis or latest_basis(repo)
+    if not atlas_review.COMMIT_RE.match(basis):
+        basis = git(Path(native_path(cfg["SOURCE_PATH"])), "rev-parse", basis)
+    return basis
+
+
+def human_statement(
+    current: dict[str, dict],
+    basis: str,
+    fields: dict,
+    reviewer: str,
+    at: str | None,
+    via: dict | None,
+    campaign: str | None,
+) -> dict:
+    """人の確認 1 件（根拠のハッシュと項目の版はスクリプトが測る）。record と campaign record が使う。"""
+    unit = fields["unit"]
+    if unit not in current:
+        raise InputError(f"単位が {UNITS_FILE} にありません: {unit}")
+    return atlas_review.make_statement(
+        unit=unit,
+        status=fields["status"],
+        justification=fields.get("justification") or None,
+        notes=fields.get("notes") or None,
+        action=fields.get("action") or None,
+        reviewer=reviewer,
+        reviewed_at=at or _dt.datetime.now().astimezone().replace(microsecond=0).isoformat(),
+        evidence_hash=current[unit]["evidence_hash"],
+        basis_commit=basis,
+        item_versions=current[unit]["item_versions"],
+        via=via,
+        campaign=campaign,
+    )
+
+
+def check_new_statements(repo: Path, current: dict[str, dict], statements: list[dict]) -> None:
+    """追記する記録を、台帳の後ろに並べて 1 件ずつ検証する。1 件でも合わなければ何も書かない。"""
+    problems: list[str] = []
+    for n, s in enumerate(statements, 1):
+        where = "record" if len(statements) == 1 else f"record {n} 行目"
+        problems += atlas_review.statement_problems(s, where, set(current))
+    ordered = [("台帳", s) for s in review_statements(repo)] + [("record", s) for s in statements]
+    problems += [p for p in atlas_review.transition_problems(ordered) if p.startswith("record")]
+    if problems:
+        raise InputError("記録できません:\n  " + "\n  ".join(problems))
+
+
+# ---- 確認キャンペーン（#116） ---------------------------------------------------------------------
+
+
+def campaign_path(repo: Path, name: str) -> Path:
+    if not atlas_campaign.NAME_RE.match(name):
+        raise InputError(f"キャンペーンの名前は英小文字・数字・ハイフンです: {name}")
+    return repo / atlas_campaign.CAMPAIGNS_DIR / f"{name}.json"
+
+
+def load_campaign(repo: Path, name: str) -> dict:
+    path = campaign_path(repo, name)
+    if not path.is_file():
+        raise InputError(f"キャンペーンがありません: {path.relative_to(repo).as_posix()}（campaign plan で作る）")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def rendered_campaigns(repo: Path) -> dict[str, str]:
+    statements = review_statements(repo)
+    out = {}
+    for path in sorted((repo / atlas_campaign.CAMPAIGNS_DIR).glob("*.json")):
+        plan = json.loads(path.read_text(encoding="utf-8"))
+        out[path.with_suffix(".md").relative_to(repo).as_posix()] = atlas_campaign.render_progress(plan, statements)
+    return out
+
+
+def campaign_problems(repo: Path) -> list[str]:
+    units = {u["id"] for u in review_units(repo)}
+    problems = []
+    for path in sorted((repo / atlas_campaign.CAMPAIGNS_DIR).glob("*.json")):
+        rel = path.relative_to(repo).as_posix()
+        try:
+            plan = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            problems.append(f"キャンペーンの計画が JSON ではありません: {rel}: {e}")
+            continue
+        problems += [f"{rel}: {p}" for p in atlas_campaign.plan_problems(plan, units)]
+        if plan.get("name") != path.stem:
+            problems.append(f"{rel}: name がファイル名と合いません")
+    if problems:
+        return problems
+    for rel, text in rendered_campaigns(repo).items():
+        have = (repo / rel).read_text(encoding="utf-8") if (repo / rel).is_file() else None
+        if have != text:
+            problems.append(f"キャンペーンの進み具合が台帳と合いません: {rel}（review campaign progress で作り直す）")
+    return problems
+
+
+def write_campaigns(repo: Path) -> None:
+    for rel, text in rendered_campaigns(repo).items():
+        (repo / rel).write_text(text, encoding="utf-8", newline="\n")
+
+
+def cmd_campaign_plan(args: argparse.Namespace) -> int:
+    """対象の単位を選んで担当に振り、計画時の evidence_hash で版を止める。同じ名前の計画は作り直さない。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    path = campaign_path(repo, args.name)
+    if path.exists():
+        raise InputError(f"キャンペーン {args.name} はもうあります（計画は作り直さない。別の名前にする）")
+    for r in args.reviewer:
+        if atlas_review.is_machine(r) or not atlas_review.REVIEWER_RE.match(r):
+            raise InputError(f"参加者は人です（github:<名前> など）: {r}")
+    basis = review_basis(repo, cfg, args.basis)
+    current = unit_current(repo, cfg, basis)
+    states = json.loads(rendered_review_states(repo)[REVIEW_STATES_JSON])["units"]
+    chosen = atlas_campaign.select_units(review_units(repo), states, args.kind, args.state)
+    if not chosen:
+        raise InputError("選び方に合う単位がありません")
+    try:
+        targets = atlas_campaign.assign(chosen, args.reviewer, current)
+    except atlas_campaign.CampaignError as e:
+        raise InputError(str(e)) from e
+    plan = {
+        "name": args.name,
+        "start": args.start or "",
+        "end": args.end or "",
+        "kinds": args.kind,
+        "states": args.state,
+        "reviewers": args.reviewer,
+        "goal": {"important": args.goal_important, "other": args.goal_other},
+        "basis_commit": basis,
+        "targets": targets,
+    }
+    problems = atlas_campaign.plan_problems(plan, {u["id"] for u in review_units(repo)})
+    if problems:
+        raise InputError("; ".join(problems))
+    write_json(path, plan)
+    write_campaigns(repo)
+    print(f"planned {args.name}（{len(targets)} 単位・{len(args.reviewer)} 人）")
+    return 0
+
+
+def cmd_campaign_assignments(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    print(
+        atlas_campaign.render_assignments(load_campaign(repo, args.name), review_statements(repo), args.reviewer),
+        end="",
+    )
+    return 0
+
+
+def cmd_campaign_record(args: argparse.Namespace) -> int:
+    """表（CSV）の行をまとめて記録する。1 行でも検証に合わなければ何も書かない。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    plan = load_campaign(repo, args.name)
+    if atlas_review.is_machine(args.reviewer):
+        raise InputError("campaign record は人の確認を書きます")
+    try:
+        with open(args.file, encoding="utf-8", newline="") as f:
+            rows = list(csv.DictReader(f))
+    except OSError as e:
+        raise InputError(f"表を読めません: {e}") from e
+    if not rows:
+        raise InputError("表に行がありません")
+    targets = {t["unit"] for t in plan["targets"]}
+    outside = sorted({r.get("unit", "") for r in rows} - targets)
+    if outside:
+        raise InputError(f"キャンペーンの対象でない単位があります: {', '.join(outside)}")
+    basis = review_basis(repo, cfg, args.basis)
+    current = unit_current(repo, cfg, basis)
+    via = {"kind": "campaign", "ref": args.name}
+    statements = [
+        human_statement(
+            current,
+            basis,
+            {k: (r.get(k) or "").strip() for k in atlas_campaign.CSV_FIELDS},
+            args.reviewer,
+            args.at,
+            via,
+            args.name,
+        )
+        for r in rows
+    ]
+    check_new_statements(repo, current, statements)
+    append_statements(repo, statements)
+    write_review_states(repo)
+    print(f"recorded {len(statements)}（{args.name}）")
+    return 0
+
+
+def cmd_campaign_progress(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    load_campaign(repo, args.name)
+    write_campaigns(repo)
+    print((repo / atlas_campaign.CAMPAIGNS_DIR / f"{args.name}.md").read_text(encoding="utf-8"), end="")
     return 0
 
 
@@ -4130,6 +4311,35 @@ def build_parser() -> argparse.ArgumentParser:
     rr.add_argument("--basis", help="根拠を測る解析対象のコミット（既定: いちばん新しい走行の断面）")
     rr.add_argument("--at", help="確認した時刻（RFC 3339。既定: いま）")
     rr.set_defaults(func=cmd_review_record)
+    rc = rvs.add_parser("campaign", help="確認キャンペーン（plan・assignments・record・progress。#116）")
+    rcs = rc.add_subparsers(dest="campaign_command", required=True)
+    cp = with_repo(rcs.add_parser("plan", help="対象の単位を選んで担当に振る（review/campaigns/<名前>.json）"))
+    cp.add_argument("--name", required=True)
+    cp.add_argument("--reviewer", action="append", required=True, help="参加者（github:<名前>。繰り返す）")
+    cp.add_argument("--kind", action="append", default=[], help="対象の単位の種類（繰り返す。既定はすべて）")
+    cp.add_argument(
+        "--state", action="append", default=[], choices=sorted(atlas_review.LABEL), help="いまの状態で選ぶ（繰り返す）"
+    )
+    cp.add_argument("--start", help="期間の始まり（YYYY-MM-DD）")
+    cp.add_argument("--end", help="期間の終わり（YYYY-MM-DD）")
+    cp.add_argument("--goal-important", type=float, default=atlas_campaign.DEFAULT_GOAL["important"])
+    cp.add_argument("--goal-other", type=float, default=atlas_campaign.DEFAULT_GOAL["other"])
+    cp.add_argument("--basis", help="根拠を測る解析対象のコミット（既定: いちばん新しい走行の断面）")
+    cp.set_defaults(func=cmd_campaign_plan)
+    ca = with_repo(rcs.add_parser("assignments", help="担当ごとの、まだ書いていない単位"))
+    ca.add_argument("--name", required=True)
+    ca.add_argument("--reviewer", default="", help="この人の分だけ")
+    ca.set_defaults(func=cmd_campaign_assignments)
+    cr = with_repo(rcs.add_parser("record", help="表（CSV: unit,status,notes,action,justification）をまとめて記録"))
+    cr.add_argument("--name", required=True)
+    cr.add_argument("--reviewer", required=True, help="github:<名前> など")
+    cr.add_argument("--file", required=True, help="CSV（見出しつき）")
+    cr.add_argument("--basis")
+    cr.add_argument("--at", help="確認した時刻（RFC 3339。既定: いま）")
+    cr.set_defaults(func=cmd_campaign_record)
+    cg = with_repo(rcs.add_parser("progress", help="進み具合（review/campaigns/<名前>.md）を作り直して出す"))
+    cg.add_argument("--name", required=True)
+    cg.set_defaults(func=cmd_campaign_progress)
     ra = with_repo(rvs.add_parser("audit", help="定期監査（作り直し・根拠の変化・期限・否認の連鎖）"))
     ra.add_argument("--commit", help="いまの断面（既定: 解析対象の HEAD）")
     ra.add_argument("--today", help="今日（YYYY-MM-DD。期限の計算に使う）")
