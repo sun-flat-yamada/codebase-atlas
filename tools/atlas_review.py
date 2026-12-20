@@ -476,10 +476,12 @@ def audit(
     today: _dt.date,
     now_iso: str,
     commit: str,
+    expired: dict[str, str] | None = None,
 ) -> list[dict]:
     """監査で追記する記録（生成器の名前で、未確認か要再確認だけ）。
 
     current: 単位ごとのいまの {"evidence_hash", "item_versions"}。
+    expired: 人・運用由来の根拠の期限を過ぎた単位 → 理由（atlas_ops.expired_units。#119）。
     """
     out: list[dict] = []
     states = {u["id"]: latest[u["id"]]["status"] for u in units if u["id"] in latest}
@@ -513,6 +515,8 @@ def audit(
             reviewed = _dt.datetime.fromisoformat(s["reviewed_at"].replace("Z", "+00:00")).date()
             if (today - reviewed).days > days:
                 add(u["id"], "stale", f"確認から {days} 日を過ぎた（外部境界・運用前提の単位）", s)
+        if states.get(u["id"]) in REVIEWED and u["id"] in (expired or {}):
+            add(u["id"], "stale", (expired or {})[u["id"]], s)
     for unit, root in sorted(tainted_by_disputes(units, states).items()):
         if states.get(unit) in REVIEWED:
             add(unit, "stale", f"入力の単位 {root} が否認された", latest[unit])

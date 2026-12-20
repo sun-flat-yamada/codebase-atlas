@@ -39,6 +39,7 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
   human         人間用ナレッジ（render: 台帳から章を作り直す。項目を書くたびにも作る。#42）
   skills        区画ごとの Agent Skills を項目から作り直す（ATLAS_SKILLS=on のとき。既定は off。#117）
   pointer       解析対象の入口に貼る数行（束の場所と使い方だけ。正本は写さない。#12 D21）を出す・確かめる
+  ops           人・運用由来の根拠（add・verify・retire・list。運用の章は human-knowledge/07-operations.md。#119）
   deliver       納品用の設計書（render・baseline・feedback。様式は formats/<名前>/。#120）
   review        人の確認状態（record・audit・check・states・map・from-comments・stats・campaign。
                 正本は review/status.review.jsonl。#38 ほか）
@@ -76,6 +77,7 @@ import atlas_ci  # noqa: E402
 import atlas_deliver  # noqa: E402
 import atlas_graph  # noqa: E402
 import atlas_human  # noqa: E402
+import atlas_ops  # noqa: E402
 import atlas_plan  # noqa: E402
 import atlas_review  # noqa: E402
 import atlas_skills  # noqa: E402
@@ -1253,6 +1255,16 @@ def read_ledger(repo: Path) -> list[dict]:
     return [json.loads(x) for x in ledger.read_text(encoding="utf-8").splitlines() if x.strip()]
 
 
+def read_ops(repo: Path) -> tuple[list[dict], list[str]]:
+    """人・運用由来の事実の全版（facts/human.jsonl。#119）と、JSON として読めない行。"""
+    path = repo / atlas_ops.OPS_FILE
+    return atlas_ops.parse(path.read_text(encoding="utf-8")) if path.is_file() else ([], [])
+
+
+def ops_facts(repo: Path) -> dict[str, dict]:
+    return atlas_ops.fold(read_ops(repo)[0])
+
+
 def read_items(repo: Path) -> list[dict]:
     """AI 用の項目（ai-knowledge/items/<区画>/<ID>.md）を、人間用の投影に要る欄だけ読む。"""
     items = []
@@ -1298,7 +1310,15 @@ def rendered_human(repo: Path) -> dict[str, str]:
     facts = with_verify_state(repo, read_ledger(repo))
     states = json.loads(rendered_review_states(repo)[REVIEW_STATES_JSON])["items"]  # 確認状態を添える（#113）
     return atlas_human.render(
-        facts, read_items(repo), model, lock_configs(repo), part_edges, make_id, states, review_units(repo)
+        facts,
+        read_items(repo),
+        model,
+        lock_configs(repo),
+        part_edges,
+        make_id,
+        states,
+        review_units(repo),
+        ops_facts(repo),
     )
 
 
@@ -1364,6 +1384,133 @@ def human_problems(repo: Path) -> list[str]:
     if not facts and not items:
         return []
     return atlas_human.human_problems(human_on_disk(repo), rendered_human(repo), facts, items)
+
+
+# ---- 人・運用由来の根拠と運用の章（#119） ---------------------------------------------------------------
+
+
+def ops_problems(repo: Path) -> list[str]:
+    """人・運用由来の事実の形・結び先と、コードの根拠との食い違いを判断待ちのキューに積んだか。"""
+    records, problems = read_ops(repo)
+    if not records and not problems:
+        return []
+    units = {u["id"] for u in review_units(repo)}
+    code = {f["id"] for f in read_ledger(repo)}
+    for n, r in enumerate(records, 1):
+        problems += atlas_ops.fact_problems(r, f"{atlas_ops.OPS_FILE}:{n}", units, code)
+    asked = set(queue_items(queue_events(repo, "decision", own_dir(repo))))
+    for f in ops_facts(repo).values():
+        if f.get("contradicts"):
+            qid = queue_id("decision", atlas_ops.contradiction_subject(f), f.get("unit", ""))
+            if qid not in asked:
+                problems.append(f"{f['id']}: コードの根拠との食い違いを判断待ちに積んでいません（ops add が積む）")
+    return problems
+
+
+def ops_actor(by: str) -> str:
+    if not atlas_review.REVIEWER_RE.match(by) or atlas_review.is_machine(by):
+        raise InputError(f"記録する人は人の名前（user:<名前>・github:<名前> など）です: {by}")
+    return by
+
+
+def append_ops(repo: Path, cfg: dict[str, str], record: dict) -> None:
+    """1 版を追記する。秘密情報の検査を通らなければ書かない（#27）。"""
+    found = scan_text(cfg, dumps_line(record))
+    if found:
+        raise InputError(f"秘密情報らしいものがあります（{', '.join(sorted({f['rule'] for f in found}))}）。書きません")
+    path = repo / atlas_ops.OPS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(dumps_line(record) + "\n")
+    rebuild_human(repo)
+
+
+def cmd_ops_add(args: argparse.Namespace) -> int:
+    """人・運用由来の事実を 1 つ足す（同じ区画・同じ題なら新しい版）。食い違う相手があれば判断待ちに積む。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    working_run(repo, load_state(repo))  # 事実の台帳は解析用ブランチで足す（本線には直接積まない）
+    if own_dir(repo) != repo:
+        raise InputError("人・運用由来の事実は区画のブランチではなく解析用ブランチで足します")
+    record = atlas_ops.make_fact(
+        part=args.part,
+        kind=args.kind,
+        title=args.title,
+        claim=args.claim,
+        steps=args.step,
+        by=ops_actor(args.by),
+        source_kind=args.source_kind,
+        cite=args.cite,
+        verified_on=args.verified_on or _dt.date.today().isoformat(),
+        recorded_at=now_iso(),
+        expires_days=args.expires_days,
+        unit=args.unit or "",
+        contradicts=args.contradicts,
+    )
+    units = {u["id"] for u in review_units(repo)}
+    problems = atlas_ops.fact_problems(record, "ops add", units, {f["id"] for f in read_ledger(repo)})
+    if problems:
+        raise InputError("記録できません:\n  " + "\n  ".join(problems))
+    append_ops(repo, cfg, record)
+    print(f"recorded {record['id']}")
+    if record.get("contradicts"):
+        cmd_queue_add(
+            argparse.Namespace(
+                repo=str(repo),
+                kind="decision",
+                subject=atlas_ops.contradiction_subject(record),
+                candidate=["人・運用由来の根拠を正とする", "コードの根拠を正とする", "両方を条件つきで残す"],
+                recommend="",
+                evidence=[record["id"], *record["contradicts"]],
+                unit=record.get("unit", ""),
+            )
+        )
+    return 0
+
+
+def cmd_ops_verify(args: argparse.Namespace) -> int:
+    """確かめ直した日を記録する（中身は前の版のまま。期限はそこから数え直す）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    current = ops_facts(repo).get(args.id)
+    if current is None:
+        raise InputError(f"人・運用由来の事実がありません: {args.id}")
+    record = {
+        **current,
+        "verified_on": args.verified_on or _dt.date.today().isoformat(),
+        "source": {**current["source"], "by": ops_actor(args.by), **({"cite": args.cite} if args.cite else {})},
+        "recorded_at": now_iso(),
+    }
+    problems = atlas_ops.fact_problems(record, "ops verify")
+    if problems:
+        raise InputError("記録できません:\n  " + "\n  ".join(problems))
+    append_ops(repo, cfg, record)
+    print(f"verified {args.id} {record['verified_on']}（期限 {atlas_ops.expires_on(record).isoformat()}）")
+    return 0
+
+
+def cmd_ops_retire(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    if args.id not in ops_facts(repo):
+        raise InputError(f"人・運用由来の事実がありません: {args.id}")
+    record = {"id": args.id, "retired": True, "by": ops_actor(args.by), "reason": args.reason, "recorded_at": now_iso()}
+    problems = atlas_ops.fact_problems(record, "ops retire")
+    if problems:
+        raise InputError("記録できません:\n  " + "\n  ".join(problems))
+    append_ops(repo, cfg, record)
+    print(f"retired {args.id}")
+    return 0
+
+
+def cmd_ops_list(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    today_ = _dt.date.fromisoformat(args.today) if args.today else _dt.date.today()
+    for f in ops_facts(repo).values():
+        due = atlas_ops.expires_on(f)
+        mark = "期限切れ" if due < today_ else "有効"
+        print(f"{f['id']}\t{f['kind']}\t{mark}\t{due.isoformat()}\t{f['title']}")
+    return 0
 
 
 # ---- 納品用の設計書（#120） ------------------------------------------------------------------------
@@ -1903,11 +2050,21 @@ def cmd_review_audit(args: argparse.Namespace) -> int:
     today_ = _dt.date.fromisoformat(args.today) if args.today else _dt.date.today()
     units = review_units(repo)
     latest = atlas_review.fold(review_statements(repo))
-    added = atlas_review.audit(units, latest, unit_current(repo, cfg, commit), today_, now_iso(), commit)
+    ops = ops_facts(repo)
+    added = atlas_review.audit(
+        units, latest, unit_current(repo, cfg, commit), today_, now_iso(), commit, atlas_ops.expired_units(ops, today_)
+    )
     append_statements(repo, added)
     report = repo / "review" / "audit" / f"{today_.isoformat()}.md"
     report.parent.mkdir(parents=True, exist_ok=True)
-    report.write_text(atlas_review.audit_report(today_.isoformat(), added, latest, units), encoding="utf-8")
+    late = [
+        f"- {f['id']} {f['title']}（期限 {atlas_ops.expires_on(f).isoformat()}）"
+        for f in atlas_ops.expired(ops, today_)
+    ]
+    text = atlas_review.audit_report(today_.isoformat(), added, latest, units)
+    text += "\n## 期限を過ぎた人・運用由来の根拠（確かめ直して ops verify で記録する）\n\n"
+    text += "\n".join(late or ["- なし"]) + "\n"
+    report.write_text(text, encoding="utf-8")
     write_review_states(repo)
     for s in added:
         print(f"{s['unit']}\t{s['status']}\t{s['reason']}")
@@ -3529,6 +3686,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
         for path in touched.splitlines()[:20]:
             problems.append(f"走行のブランチが解析対象のファイルを変えています: {path}（{ATLAS_DIR}/ の外は変えない）")
     problems += atlas_plan.plan_problems(repo, rendered_plan(repo))  # 計画の正本は 1 つ（#41）
+    problems += ops_problems(repo)  # 人・運用由来の根拠の形と、食い違いを判断待ちに積んだか（#119）
     problems += human_problems(repo)  # 人間用は台帳からの投影で、AI 用と一致する（#42・G-AIK-COVER）
     problems += review_problems(repo, cfg)  # 確認の台帳は追記だけで、表示と合う（#25・#38）
     problems += skills_problems(repo, cfg)  # Skills は項目からの投影で、形と大きさの上限に収まる（#117）
@@ -4404,6 +4562,37 @@ def build_parser() -> argparse.ArgumentParser:
     dfb.add_argument("--status", choices=atlas_deliver.FEEDBACK_STATUSES[1:], help="閉じ方（resolve）")
     dfb.add_argument("--note", help="対応の内容か、却下の理由（resolve。却下では必須）")
     dfb.set_defaults(func=cmd_deliver_feedback)
+
+    op = sub.add_parser("ops", help="人・運用由来の根拠（add・verify・retire・list。正本は facts/human.jsonl。#119）")
+    ops_ = op.add_subparsers(dest="ops_command", required=True)
+    oa = with_repo(ops_.add_parser("add", help="人・運用由来の事実を足す（同じ区画・題なら新しい版）"))
+    oa.add_argument("--part", required=True, help="区画")
+    oa.add_argument("--kind", required=True, choices=atlas_ops.KINDS)
+    oa.add_argument("--title", required=True)
+    oa.add_argument("--claim", required=True, help="中身（1〜2 文）")
+    oa.add_argument("--step", action="append", default=[], help="手順（runbook。繰り返す）")
+    oa.add_argument("--by", required=True, help="出典の人（user:<名前>・github:<名前> など）")
+    oa.add_argument("--source-kind", required=True, choices=atlas_ops.SOURCE_KINDS)
+    oa.add_argument("--cite", required=True, help="出典（聞き取りの日と相手、運用記録の場所など）")
+    oa.add_argument("--verified-on", help="最後に確かめた日（YYYY-MM-DD。既定: 今日）")
+    oa.add_argument("--expires-days", type=int, default=atlas_ops.DEFAULT_EXPIRY_DAYS)
+    oa.add_argument("--unit", help="結ぶ確認の単位（期限切れで監査が要再確認にする）")
+    oa.add_argument("--contradicts", action="append", default=[], help="食い違うコードの根拠の事実（F-…。繰り返す）")
+    oa.set_defaults(func=cmd_ops_add)
+    ov = with_repo(ops_.add_parser("verify", help="確かめ直した日を記録する"))
+    ov.add_argument("--id", required=True)
+    ov.add_argument("--by", required=True)
+    ov.add_argument("--verified-on", help="確かめた日（YYYY-MM-DD。既定: 今日）")
+    ov.add_argument("--cite", help="新しい出典（省くと前のまま）")
+    ov.set_defaults(func=cmd_ops_verify)
+    orr = with_repo(ops_.add_parser("retire", help="取り下げる（行は消さない）"))
+    orr.add_argument("--id", required=True)
+    orr.add_argument("--by", required=True)
+    orr.add_argument("--reason", required=True)
+    orr.set_defaults(func=cmd_ops_retire)
+    ol = with_repo(ops_.add_parser("list", help="いまの版と期限"))
+    ol.add_argument("--today", help="今日（YYYY-MM-DD）")
+    ol.set_defaults(func=cmd_ops_list)
 
     rv = sub.add_parser("review", help="人の確認状態（正本は review/status.review.jsonl）")
     rvs = rv.add_subparsers(dest="review_command", required=True)
