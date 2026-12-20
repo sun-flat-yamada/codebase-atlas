@@ -28,6 +28,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 
 import atlas_plan
+import atlas_review
 import atlas_unit
 
 GENERATOR = "atlas_human/1"  # 章立て・書式を変えたら上げる
@@ -77,10 +78,23 @@ def presence_mentions(presence: str, config: str) -> bool:
     return bool(re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(config)}(?![A-Za-z0-9_.-])", presence or ""))
 
 
+# 人の確認状態の印（#113）。確認済み・修正して確認は印を付けない。否認は載せたうえで使わないと明示する。
+STATE_MARK = {
+    "unreviewed": "〔未確認〕",
+    "stale": "〔要再確認〕",
+    "disputed": "〔否認・使わない〕",
+    "not_applicable": "〔対象外〕",
+}
+
+
+def state_mark(state: str | None) -> str:
+    return STATE_MARK.get(state or "", "")
+
+
 def fact_line(f: dict) -> str:
     refs = ", ".join(f"{r['path']}:{r['start']}-{r['end']}" for r in f.get("refs", []))
     cond = f"〔{f['presence']}〕" if f.get("presence") else ""
-    return f"- {f['claim']}（{refs}）{cond}{atlas_unit.impact_note(f)}[[{f['id']}]]"
+    return f"- {state_mark(f.get('review_state'))}{f['claim']}（{refs}）{cond}{atlas_unit.impact_note(f)}[[{f['id']}]]"
 
 
 def chapter(make_id: Callable[[str, str, str], str], rel: str, part: str, title: str, facts: list[str]) -> list[str]:
@@ -146,13 +160,24 @@ def render(
     configs: list[str],
     part_edges: Counter,
     make_id: Callable[[str, str, str], str],
+    states: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """台帳の事実・AI 用の項目・計画の正本から、人間用の章を決定的に作る（パス → 中身）。
 
     items: ``{"id", "part", "title", "summary", "type", "presence", "derived_from", "path"}`` の list。
+    states: 項目 ID → 人の確認状態（review/states.json の items）。None なら確認状態を出さない。
     """
     # 古い記録や手で足した事実にも欄をそろえる（種類が無ければ note）。
-    facts = sorted(({"kind": "note", "claim": "", "refs": [], **f} for f in facts), key=lambda f: f["id"])
+    fstates = atlas_review.fact_states(items, states) if states is not None else {}
+    facts = sorted(
+        (
+            {"kind": "note", "claim": "", "refs": [], **f, "review_state": fstates.get(f["id"], "unreviewed")}
+            if states is not None
+            else {"kind": "note", "claim": "", "refs": [], **f}
+            for f in facts
+        ),
+        key=lambda f: f["id"],
+    )
     items = sorted(items, key=lambda i: (i["part"], i["id"]))
     parts = sorted({i["part"] for i in items} | {id_part(f["id"]) for f in facts})
     planned = {p["id"]: p for p in (model or {}).get("partitions", [])}
@@ -172,7 +197,8 @@ def render(
             lines += ["この区画の項目はまだありません。", ""]
         for i in items_of[part]:
             cond = f"〔{i['presence']}〕" if i.get("presence") else ""
-            lines.append(f"- {i['title']}（{i['type']}）{cond}[[{i['id']}]]: {i['summary']}")
+            mark = state_mark(states.get(i["id"], "unreviewed")) if states is not None else ""
+            lines.append(f"- {mark}{i['title']}（{i['type']}）{cond}[[{i['id']}]]: {i['summary']}")
         lines += ["", "## 事実", ""]
         if not facts_of[part]:
             lines += ["この区画の事実はまだありません。", ""]
@@ -250,6 +276,7 @@ def render(
         "",
         f"- 断面: {', '.join(c[:12] for c in commits) or '（まだありません）'}",
         f"- AI 用の項目: {len(items)}・事実: {len(facts)}・区画: {len(parts)}",
+        *state_counts(items, states),
         "",
         "## 章",
         "",
@@ -264,9 +291,27 @@ def render(
         "",
         "- 各事実の末尾の [[F-…]] は台帳の ID、[[AIK-…]] は AI 用の項目の ID。根拠は（path:開始-終了）。",
         "- 〔…〕は、その事実が効く構成の条件（presence）。無ければすべての構成で同じ。",
+        *(
+            [
+                "- 〔未確認〕〔要再確認〕は人の確認がまだのもの（根拠のコードで裏を取ってから使う）。"
+                "〔否認・使わない〕は人が否認したもの（載せるが使わない）。印の無いものは確認済み。"
+                "状態の正本は review/status.review.jsonl、一覧は review/states.md。"
+            ]
+            if states is not None
+            else []
+        ),
     ]
     out[ENTRY] = finish(lines)
     return out
+
+
+def state_counts(items: list[dict], states: dict[str, str] | None) -> list[str]:
+    """入口に出す、項目の確認状態ごとの件数（#113）。"""
+    if states is None:
+        return []
+    counts = Counter(states.get(i["id"], "unreviewed") for i in items)
+    order = sorted(counts, key=lambda s: (atlas_review.RANK[s], s))
+    return ["- 項目の確認状態: " + ("、".join(f"{atlas_review.LABEL[s]} {counts[s]}" for s in order) or "—")]
 
 
 def human_problems(

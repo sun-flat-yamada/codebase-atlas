@@ -1281,7 +1281,8 @@ def rendered_human(repo: Path) -> dict[str, str]:
             model = None
     _, part_edges = read_graph_summary(repo)
     facts = with_verify_state(repo, read_ledger(repo))
-    return atlas_human.render(facts, read_items(repo), model, lock_configs(repo), part_edges, make_id)
+    states = json.loads(rendered_review_states(repo)[REVIEW_STATES_JSON])["items"]  # 確認状態を添える（#113）
+    return atlas_human.render(facts, read_items(repo), model, lock_configs(repo), part_edges, make_id, states)
 
 
 def with_verify_state(repo: Path, facts: list[dict]) -> list[dict]:
@@ -1612,6 +1613,7 @@ def write_review_states(repo: Path) -> None:
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text, encoding="utf-8", newline="\n")
     write_skills(repo)  # 確認状態が変わると Skills の表（否認を外す）も変わる
+    rebuild_human(repo)  # 人間用の章は確認状態の印を持つ（#113）
 
 
 def review_base_text(repo: Path, base: str) -> str | None:

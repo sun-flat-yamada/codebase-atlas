@@ -266,6 +266,8 @@ Windows の UTF-16 など）でも、ファイルごとに、ファイルの中�
 
 人間用の章は、AI 用と同じ事実の台帳から Python で投影する（`tools/atlas_human.py`。`templates/` には置かない）。
 章は手で直さず、人が足す説明は `human-knowledge/notes/` に書く。作り直しは `atlas_run.py human render`。
+項目と事実には人の確認状態の印（〔未確認〕〔要再確認〕〔否認・使わない〕〔対象外〕）を付け、入口に状態ごとの件数を出す（#113。
+[review-status-and-audit.md](review-status-and-audit.md) の「使うときの表示」）。確認を記録するたびにも作り直す。
 
 | 章 | 中身 |
 |----|------|
