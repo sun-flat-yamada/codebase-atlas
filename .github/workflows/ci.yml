@@ -120,3 +120,9 @@ jobs:
         run: |
           docker compose -f .devcontainer/compose.yaml logs egress || true
           docker compose -f .devcontainer/compose.yaml exec -T egress cat /var/log/squid/access.log || true
+      - name: Configuration views with the real pp-trace (tools/atlas_view.py, #35)
+        if: success()
+        run: >-
+          docker run --rm -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD:/workspaces/codebase-atlas:ro"
+          -w /workspaces/codebase-atlas codebase-atlas-analysis:ci
+          python3 -m unittest -v tests.test_atlas_view
