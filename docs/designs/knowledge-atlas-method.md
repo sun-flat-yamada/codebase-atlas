@@ -1,6 +1,6 @@
 # Proposal: 既存コードから AI 用と人間用の 2 系統のナレッジを自律で作り、進化させ続ける
 
-**状態**: 提案（解析用コンテナは実装済み。ほかは段階的に実装する）
+**状態**: 段階 1〜6 の大部分を実装済み（下の「段階的な導入」）。残りは段階ごとに Issue 番号で示す
 **考え方を借りる既存の規約**: GP-1〜GP-5（段階パイプライン・コードグラフ・分析・トレーサビリティ・UNKNOWN）・GP-6（監査）・GP-9（機械可読）・GP-14（図）・GP-16（敵対的検証）・GP-105（Playbook）・GP-106（Tier と HOLD）・GP-108（graphify）・SB-1（裏取り）・SB-5（非破壊）
 **ワークフロー**: 既存の仕様生成パイプライン（`init.sh`・Phase 0〜4・`gates.sh`）とは独立したコードベース調査ワークフローとして動かす（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。ここに出てくる GP・SB は考え方を借りる元で、既存のゲートや規約をこのために書き換えない。
 **詳細**: [investigation-workflow.md](investigation-workflow.md)（独立したワークフロー・置き場・ゲート）・[configuration-views.md](configuration-views.md)（条件コンパイル）・[review-status-and-audit.md](review-status-and-audit.md)（自動の取り込み・確認状態・定期監査）・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)（100 万〜800 万行と自律走行）・[planned-exploration.md](planned-exploration.md)（計画してから調べ、途中で軌道修正する）・[../analysis-devcontainer.md](../analysis-devcontainer.md)（解析用コンテナ）
@@ -230,15 +230,30 @@ flowchart LR
 
 ## 段階的な導入
 
-| 段階 | 内容 | 状態 |
-|------|------|------|
-| 1 | 解析用コンテナ（clang 一式・pp-trace・bear・TypeScript・graphify）と CI でのビルド確認 | **この PR で実装** |
-| 1b | 調査の置き場の雛形と入口（解析ランナー #18 を広げる）、調査用のゲートの枠（[investigation-workflow.md](investigation-workflow.md)） | 未着手 |
-| 2 | 構成ビューの生成器（`tools/`、Python 標準ライブラリ）と C/C++ の Playbook | 未着手 |
-| 3 | AI 用バンドルのテンプレートと `G-AIK-*` ゲート | 未着手 |
-| 4 | 差分更新（影響範囲の判定と作業リストの生成） | 未着手 |
-| 5 | 自律走行（作業リスト・予算・Decision Queue を使った止まらない走行）と評価の題材 | 未着手 |
-| 6 | 確認状態・使うときの表示・定期監査・変更開発での確認・確認キャンペーン（[review-status-and-audit.md](review-status-and-audit.md) の段階 A〜E） | 未着手 |
+| 段階 | 内容 | 実装した部分 | 残り |
+|------|------|------|------|
+| 1 | 解析用コンテナ（clang 一式・pp-trace・bear・TypeScript・graphify）と CI でのビルド確認 | 実装済み（`.devcontainer/`。PR #11） | なし |
+| 1b | 調査の置き場の雛形と入口、調査用のゲートの枠（[investigation-workflow.md](investigation-workflow.md)） | 実装済み（`atlas_run.py` の `init`・`start`・`milestone`・`finish`・`gate`。#49・#65・#37） | なし |
+| 2 | 構成ビューの生成器（`tools/`、Python 標準ライブラリ）と C/C++ の Playbook | 生成器は実装済み（`atlas_view.py`。#35）。静的索引（`atlas_clangd.py`。#36） | ゲート `G-PRESENCE`・`G-NEVER-BUILT` と TypeScript（#140）、C/C++ の Playbook（#141） |
+| 3 | AI 用バンドルのテンプレートと `G-AIK-*` ゲート | 実装済み（項目・`index.json`・入口・`G-AIK-*`・ID の検査。#42・#43）。Agent Skills の投影（#117） | なし |
+| 4 | 差分更新（影響範囲の判定と作業リストの生成） | 実装済み（作業リスト `units worklist`。#112。差分から単位への対応付け `review map`。#26） | 根拠のハッシュにマクロ・型の定義を入れる（#125） |
+| 5 | 自律走行（作業リスト・予算・Decision Queue を使った止まらない走行）と評価の題材 | 実装済み（予算・判断待ちと未検証のキュー・再開・利用量。#19・#50・#51。モデルの割り振り #29。A/B の道具 #30） | 固定の題材での実測（#29・#30）と大規模での答え合わせ（#34） |
+| 6 | 確認状態・使うときの表示・定期監査・変更開発での確認・確認キャンペーン（[review-status-and-audit.md](review-status-and-audit.md) の段階 A〜E） | 実装済み（A〜E。#25・#24・#38・#26・#113・#114・#115・#116）。人・運用由来の根拠（#119）、C4 のモデル（#118）、納品用の設計書（#120） | なし |
+
+### 研究記録の推奨の扱い
+
+[調査記録](../research/2026-12-knowledge-from-code.md) の「採用を勧めるもの」の扱い（研究記録は書き換えないので、ここに書く）。
+
+| 推奨 | 扱い |
+|---|---|
+| 1. 保存形式を OKF 準拠の Markdown 束に統一する | 項目名を OKF の `type`・`generated.at`・`verified` に対応付けられるように選んだ。変換するかは未決（#142） |
+| 2. AGENTS.md を短く保ち、束への参照だけを書く | 採用（`atlas_run.py pointer`。#12 D21・D22） |
+| 3. 手順の知識を Agent Skills で渡す | 採用。既定は切（#117・#12 D25） |
+| 4. 探索の土台に codebase-memory-mcp、精密な参照に Serena | 未決（#142）。いまは graphify（`GP-108`）と clangd の静的索引（#36）を使う |
+| 5. wiki 生成と差分更新は OpenWiki を土台か手本にする | 未決（#142）。差分更新は自前で作った（#112・#26） |
+| 6. アーキテクチャ図は Structurizr DSL を生成対象にする | 採用（`human-knowledge/c4/`。#118）。最上位（区画と外部境界）は計画レビューで人が決める |
+| 7. ADR・用語集・ドメインモデルは下書きとして人の確認状態で区別する | 採用（ADR #44、用語の候補 #28、確認状態 #38） |
+| 8. 評価は過去の issue で A/B を取る | 道具は実装（#30）。実測は残り |
 
 ## 決めてほしいこと
 

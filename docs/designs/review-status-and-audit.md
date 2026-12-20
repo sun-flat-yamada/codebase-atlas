@@ -1,6 +1,6 @@
 # Proposal: ナレッジを自動で束に入れ、人の確認状態を単位ごとに持ち、定期監査で古さを直す
 
-**状態**: 提案。台帳・検証器・根拠のハッシュ・監査・変更からの対応付けは `tools/atlas_review.py`（`atlas_run.py review`）で実装した（下の「実装」）
+**状態**: 段階 A〜E を実装済み（`tools/atlas_review.py`・`atlas_campaign.py`・`atlas_ci.py`。`atlas_run.py review`。下の「実装」）。根拠のハッシュにマクロ・型の定義を入れる所は残り（#125）
 **関連する規約**: GP-4（根拠 path:line）・GP-6（監査）・GP-9（機械可読）・GP-14（図）・GP-16（敵対的検証）・GP-106（Tier と HOLD）・SB-5（非破壊）
 **ワークフロー**: 既存の仕様生成パイプライン（`init.sh`・Phase 0〜4・`gates.sh`）とは独立したコードベース調査ワークフローとして動かす（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。ここに出てくる GP・SB は考え方を借りる元で、既存のゲートや規約をこのために書き換えない。
 **関連する文書**: [knowledge-atlas-method.md](knowledge-atlas-method.md)（2 系統のナレッジ）・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)（自律走行）・[configuration-views.md](configuration-views.md)（構成）
@@ -309,13 +309,13 @@ flowchart LR
 
 ## 段階的な導入
 
-| 段階 | 内容 |
-|------|------|
-| A | 単位の一覧（`units.json`）と確認の台帳の書式、項目の `units:`・`verified` の分割。台帳の書式を検査する道具 |
-| B | 使うときの表示（`index.json` の状態、人間用ページの表示、AI 用入口の約束） |
-| C | 定期監査（決定的な検出と報告。作り直しは差分更新の段階 4 とつなぐ） |
-| D | 変更開発での確認（bot のコメントと、マージ時の台帳への追記） |
-| E | 確認キャンペーン（計画の書式・割り当て・一括の記録・進捗） |
+| 段階 | 内容 | 状態 |
+|------|------|------|
+| A | 単位の一覧（`units.json`）と確認の台帳の書式、項目の `units:`・`verified` の分割。台帳の書式を検査する道具 | 実装済み（#25・#24） |
+| B | 使うときの表示（`index.json` の状態、人間用ページの表示、AI 用入口の約束） | 実装済み（#38・#113・`pointer`） |
+| C | 定期監査（決定的な検出と報告。作り直しは差分更新の段階 4 とつなぐ） | 実装済み（`review audit`。#38。CI の雛形と作業リスト #114・#112） |
+| D | 変更開発での確認（bot のコメントと、マージ時の台帳への追記） | 実装済み（`review map --comment`・`review from-comments`。#26・#115） |
+| E | 確認キャンペーン（計画の書式・割り当て・一括の記録・進捗） | 実装済み（`review campaign`。#116） |
 
 [knowledge-atlas-method.md](knowledge-atlas-method.md) の段階 3（AI 用バンドル）と段階 4（差分更新）のあとに入れる。
 

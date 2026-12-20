@@ -1,6 +1,6 @@
 # Proposal: 100 万〜800 万行規模に耐え、自律で止まらずに走り切る
 
-**状態**: 提案（未実装）
+**状態**: 実装済み（区画 `plan partition`・並列 `shard`・再開 `resume`・単位の記録 `units`・予算とキュー。#23・#49・#50・#51・#19）。800 万行規模での答え合わせは残り（#34）
 **関連する規約**: GP-2（コードグラフ）・GP-10（縦串）・GP-15（並列）・GP-16（敵対的検証）・GP-17（work-plan）・GP-18（ロードマップ）・GP-28（中断耐性）・GP-101（進捗の正本）・GP-103（ゲートの適用単位）・GP-106（Tier と HOLD）・GP-108（graphify）・SB-11（分母消化）・SB-12（高影響宣言の独立検証）
 **ワークフロー**: 既存の仕様生成パイプライン（`init.sh`・Phase 0〜4・`gates.sh`）とは独立したコードベース調査ワークフローとして動かす（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。ここに出てくる GP・SB は考え方を借りる元で、既存のゲートや規約をこのために書き換えない。
 **全体の設計**: [knowledge-atlas-method.md](knowledge-atlas-method.md)
