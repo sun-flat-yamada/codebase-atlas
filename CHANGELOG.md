@@ -8,6 +8,16 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- `atlas_run.py plan units` (#34) builds one unit definition per file from the plan's partitions and the
+  configuration views (`tools/atlas_units.py`): each file is read in the first `--view` whose build includes it, and
+  its `presence` is that configuration only. Dependencies come from `#include` (or `--graph`), cycles are cut
+  deterministically, files over the token budget are split at declarations, and files left out are recorded with the
+  reason in `01-plan/plan/units-report.json`. Hand-written definitions are kept.
+- `units set-model` writes a unit's model and effort into its definition (#34), so a held unit redone with a larger
+  model keeps its input fingerprint on later passes.
+- The verifier is given the unit's configuration (#34): the view, presence, the lock entry and the lines that
+  configuration does not compile, plus the reasons of the previous rejection. With `ATLAS_VERIFY_RECHECK=impact`
+  (default for new installs) a pass on a unit with high-impact claims is confirmed by a second check of those claims.
 - S0 pilot of #34 on mimalloc (`bench/s0-mimalloc/`, report in `docs/evaluations/2026-12-21-s0-mimalloc.md`):
   the investigation workflow ran end to end on 78 units (1,105 facts, 77 units verified), with the steps,
   the unit builder and a scorer that checks the knowledge against reference documents held out of the snapshot.
@@ -181,6 +191,14 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- A rejected output is no longer verified again until it is redone (#34): in S0 two wrong units passed on a re-roll.
+  Rejection reasons are kept up to 2,000 characters instead of 500, and a redo shows the previous output so that only
+  the rejected claims change. A verdict that contradicts its own problem list is treated as a verifier failure.
+- `plan sync-units` and `approve-plan` refuse a unit that reads one configuration view but claims a wider `presence`
+  (#34). Existing definitions need `presence` set to the `view` (or `plan units --force`).
+- `units pending --plan` accepts the folder of unit definitions; a run can be started again on the same day after an
+  abandoned or merged one (`-2` is appended); a `finish` that fails its gate leaves no commit; `upgrade-tool` reports
+  and records the version with its commit (`0.1.0+<commit>`); `verify` in a shard writes only inside the shard (#34).
 - Found on the mimalloc S0 pilot (#34): `G-NEVER-BUILT` is checked only when a knowledge run (explore, update,
   audit) finishes; units read the view at the same place `atlas_view.py build --materialize` writes it;
   `units order` puts dependencies first; graphify no longer calls an LLM unless `GRAPHIFY_BACKEND` is set, and a

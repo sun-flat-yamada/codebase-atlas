@@ -53,6 +53,10 @@ python3 -I bench/s0-mimalloc/score.py "$WORK/target" "$WORK/answer-key" $W/sourc
 `run_units.sh` は依存の順（`units order`）に `ask` を呼び、1 段目に落ちたら 3 回までやり直す。保留（held）になった単位は
 キューで「作り直す」に決めてから `--redo` で作り直す（S0 では Opus で通し、`OVERRIDES` に名前を書いて次の周も Opus にした）。
 
+S0 の後に、`make_units.py` の役は本体の `atlas_run.py plan units --view dbg-secure --include 'src/*.[ch]' --include 'include/*.[ch]'`
+に移した（同じ 78 単位。依存は `make_units.py` が落としていた分を含む 381 辺）。保留の単位のモデルは `OVERRIDES` でなく
+`atlas_run.py units set-model` で計画に書く。このフォルダのスクリプトは、S0 の結果を再現するために残す。
+
 ## 採点（`score.py`。LLM を使わない）
 
 | 軸 | 何を数えるか | 正解の出所 |

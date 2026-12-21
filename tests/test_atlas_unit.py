@@ -392,12 +392,12 @@ class StructuredOutputTest(UnitPipelineCase):
         self.assertIn("渡していない範囲", second["stdin"])
         invalid, done = self.records()[-2:]
         self.assertEqual(invalid["input_fingerprint"], done["input_fingerprint"])
-        self.assertEqual(atlas_run.retry_feedback([done]), "")
+        self.assertEqual(atlas_run.retry_feedback([done]), ("", False))
         rejected = {"status": "rejected", "error": "F-x: 根拠と逆"}
-        self.assertIn("検証役が差し戻した理由", atlas_run.retry_feedback([done, rejected]))
-        self.assertIn("F-x: 根拠と逆", atlas_run.retry_feedback([done, rejected]))
+        self.assertIn("検証役が差し戻した理由", atlas_run.retry_feedback([done, rejected])[0])
+        self.assertIn("F-x: 根拠と逆", atlas_run.retry_feedback([done, rejected])[0])
         held = {"status": "held", "error": "3 回合わなかった: F-x: 根拠と逆"}
-        self.assertIn("保留になった理由", atlas_run.retry_feedback([done, held]))
+        self.assertIn("保留になった理由", atlas_run.retry_feedback([done, held])[0])
 
 
 class FingerprintTest(UnitPipelineCase):
