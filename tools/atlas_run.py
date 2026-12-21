@@ -107,7 +107,7 @@ DECISIONS_FILE = "00-setup/decisions.md"  # 分母を縮める判断の記録（
 DENOMINATOR_FILE = "denominator.json"  # runs/<走行>/ に置く。完了のゲートが前の走行と比べる
 DENOMINATOR_KINDS = {"configurations": "config", "partitions": "partition", "units": "unit"}
 ADR_HEAD_RE = re.compile(r"^## ADR-(\d+):")
-ADR_DROP_RE = re.compile(r"(config|partition|unit|never-built):([^\s,、，]+)")
+ADR_DROP_RE = re.compile(r"(config|partition|unit|never-built|file):([^\s,、，]+)")
 PRESENCE_FILE = "00-setup/presence.json"  # 構成ごとの通る行の表（atlas_view.py presence の出力。#35・#140）
 GATE_LIST_MAX = 20  # 1 つの検査で並べる指摘の上限（残りは件数だけ）
 PLAYBOOK_COUNTS = ("ep", "bnd", "mod")
@@ -146,7 +146,7 @@ QUEUE_FILES = {"decision": "queue/decisions.jsonl", "verification": "queue/verif
 # 項目の ID（#43）。<種類>-<区画>-<ハッシュ 10 桁>。区画は #23 の安定した区画名（分けないときは all）。
 # 種類と区画を含めるので、並列の区画どうしでぶつからず、同じ入力（種類・区画・鍵）からは同じ ID になる。
 ID_KINDS = {"fact": "F", "aik": "AIK", "human": "HK", "unit": "UNIT"}
-ID_RE = re.compile(r"^(F|AIK|HK|UNIT)-[a-z0-9][a-z0-9.-]*$")
+ID_RE = re.compile(r"^(F|FH|AIK|HK|UNIT)-[a-z0-9][a-z0-9.-]*$")
 UNITS_FILE = "review/units.jsonl"
 REF_RE = re.compile(r"\[\[([A-Z]+-[a-z0-9][a-z0-9.-]*)\]\]")
 QUEUE_PREFIX = {"decision": "DQ", "verification": "VQ"}
@@ -432,6 +432,8 @@ def load_config(repo: Path) -> dict[str, str]:
         raise InputError(f"ATLAS_SOURCE_ENCODING_MAP: {e}") from e
     atlas_unit.SOURCE_ENCODINGS = encodings
     atlas_unit.SOURCE_ENCODING_MAP = table
+    if cfg.get("ATLAS_PLAN_COVERAGE", "off") not in ("on", "off"):  # 綴り違いで検査が消えないように
+        raise InputError(f"ATLAS_PLAN_COVERAGE は on か off です: {cfg['ATLAS_PLAN_COVERAGE']}")
     cfg["SOURCE_PATH"] = str(repo.parent)
     cfg["ATLAS_ROOT"] = str(repo)
     return cfg
@@ -760,6 +762,8 @@ ATLAS_VERIFY=required
 # 高影響の主張（全称・唯一・不在・外部との境界）のある単位の合格を、もう 1 回確かめるか（impact か off。#34）。
 # 無い設定（この行の無い古い導入）は off。
 ATLAS_VERIFY_RECHECK=impact
+# 断面のソースのファイルが、どれかの単位か外した理由の記録に入っているかを、完了のときに調べる（on / off。G-COVER）
+ATLAS_PLAN_COVERAGE=on
 # AI 用の入口（ai-knowledge/AGENTS.md）の行数の上限（G-AIK-SIZE）。
 ATLAS_ENTRY_MAX_LINES=150
 # 区画ごとの Agent Skills（ai-knowledge/skills/<名前>/SKILL.md）も作るか（on か off。#117・D25）。
@@ -796,6 +800,7 @@ DECISIONS_TEMPLATE = """# 調査の判断の記録（ADR）
 2. 節は 判断日・背景・選択肢・決定・理由・影響 と、外す項目を機械で読める形で書く 1 行
    `- **分母から外す**: config:<構成> partition:<区画> unit:<単位>`（種類:名前 を空白か読点で区切る）。
    どの構成でも通らない範囲（G-NEVER-BUILT）を外すときは never-built:<パスか glob>。
+   単位に入れないソースのファイル（G-COVER）を外すときは file:<パスか glob>。
 
 <!-- 記載例:
 ## ADR-1: 構成 legacy-x を調査の対象から外す
@@ -1255,7 +1260,9 @@ def assemble(repo: Path, branch: str) -> list[str]:
             shutil.copyfile(f, dest)
     # キュー: 区画が積んだ追記を、区画の名前の順に本体へ足す（同じ ID は 1 回だけ）。
     for kind, rel in QUEUE_FILES.items():
-        known = {e["id"] for e in queue_events(repo, kind) if e["op"] == "add"}
+        events = queue_events(repo, kind)
+        known = {e["id"] for e in events if e["op"] == "add"}
+        same = {dumps_line(e) for e in events}  # 同じ追記（決着・開き直しも）を 2 度足さない（#165）
         for shard in shards:
             f = shards_root / shard / rel
             if not f.is_file():
@@ -1264,9 +1271,10 @@ def assemble(repo: Path, branch: str) -> list[str]:
                 if not line.strip():
                     continue
                 event = json.loads(line)
-                if event["op"] == "add" and event["id"] in known:
+                if (event["op"] == "add" and event["id"] in known) or dumps_line(event) in same:
                     continue
                 known.add(event["id"])
+                same.add(dumps_line(event))
                 append_event(repo, kind, event)
     # 単位の記録: 区画の units.jsonl を、区画の名前の順に走行の記録へ足す。
     run_units = repo / "runs" / run_id(branch) / "units.jsonl"
@@ -1569,8 +1577,12 @@ def ops_problems(repo: Path) -> list[str]:
         return []
     units = {u["id"] for u in review_units(repo)}
     code = {f["id"] for f in read_ledger(repo)}
+    # 形はすべての版で、結び先（単位・食い違う相手）はいまの版だけで確かめる。追記だけの台帳なので、過去の版の
+    # 結び先を調べると、作り直しで ID が変わったあと、新しい版や取り下げでも直せなくなる（#175）
+    current = {id(f) for f in atlas_ops.fold(records).values()}
     for n, r in enumerate(records, 1):
-        problems += atlas_ops.fact_problems(r, f"{atlas_ops.OPS_FILE}:{n}", units, code)
+        live = (units, code) if id(r) in current else (None, None)
+        problems += atlas_ops.fact_problems(r, f"{atlas_ops.OPS_FILE}:{n}", *live)
     asked = set(queue_items(queue_events(repo, "decision", own_dir(repo))))
     for f in ops_facts(repo).values():
         if f.get("contradicts"):
@@ -1578,6 +1590,13 @@ def ops_problems(repo: Path) -> list[str]:
             if qid not in asked:
                 problems.append(f"{f['id']}: コードの根拠との食い違いを判断待ちに積んでいません（ops add が積む）")
     return problems
+
+
+def require_ops_branch(repo: Path) -> None:
+    """人・運用由来の事実の台帳は、解析用ブランチで書く（本線には直接積まない。足す・確かめ直す・取り下げるのどれも）。"""
+    working_run(repo, load_state(repo))
+    if own_dir(repo) != repo:
+        raise InputError("人・運用由来の事実は区画のブランチではなく解析用ブランチで書きます")
 
 
 def ops_actor(by: str) -> str:
@@ -1602,9 +1621,7 @@ def cmd_ops_add(args: argparse.Namespace) -> int:
     """人・運用由来の事実を 1 つ足す（同じ区画・同じ題なら新しい版）。食い違う相手があれば判断待ちに積む。"""
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
-    working_run(repo, load_state(repo))  # 事実の台帳は解析用ブランチで足す（本線には直接積まない）
-    if own_dir(repo) != repo:
-        raise InputError("人・運用由来の事実は区画のブランチではなく解析用ブランチで足します")
+    require_ops_branch(repo)
     record = atlas_ops.make_fact(
         part=args.part,
         kind=args.kind,
@@ -1645,6 +1662,7 @@ def cmd_ops_verify(args: argparse.Namespace) -> int:
     """確かめ直した日を記録する（中身は前の版のまま。期限はそこから数え直す）。"""
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
+    require_ops_branch(repo)
     current = ops_facts(repo).get(args.id)
     if current is None:
         raise InputError(f"人・運用由来の事実がありません: {args.id}")
@@ -1665,6 +1683,7 @@ def cmd_ops_verify(args: argparse.Namespace) -> int:
 def cmd_ops_retire(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
+    require_ops_branch(repo)
     if args.id not in ops_facts(repo):
         raise InputError(f"人・運用由来の事実がありません: {args.id}")
     record = {"id": args.id, "retired": True, "by": ops_actor(args.by), "reason": args.reason, "recorded_at": now_iso()}
@@ -1920,7 +1939,8 @@ def unit_current(repo: Path, cfg: dict[str, str], commit: str) -> dict[str, dict
     for u in review_units(repo):
         fs, versions = unit_facts(repo, u["id"], facts, items)
         digest = atlas_review.evidence_hash(fs, read, commit, symbols, with_definitions)[0]
-        out[u["id"]] = {"evidence_hash": digest, "item_versions": versions}
+        old = atlas_review.evidence_hash(fs, read, commit, symbols, with_definitions, legacy=True)[0]
+        out[u["id"]] = {"evidence_hash": digest, "evidence_hash_legacy": old, "item_versions": versions}
     return out
 
 
@@ -2763,7 +2783,8 @@ def all_records(repo: Path) -> list[dict]:
         paths.append(own)
     out: list[dict] = []
     for path in paths:
-        out += [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+        run = path.parent.name if path.parent.parent.name == "runs" else ""  # 区画の記録は、いまの走行のもの
+        out += [{"run": run, **r} for r in parse_jsonl(path.read_text(encoding="utf-8"))]
     return sorted(out, key=lambda r: str(r.get("at", "")))
 
 
@@ -2781,7 +2802,9 @@ def find_output(repo: Path, branch: str, unit: str) -> dict | None:
 
 
 def views_root(repo: Path) -> Path:
-    """構成ビューの置き場（機械ごと。作り直せる派生物なので、git の管理の外に置く）。"""
+    """構成ビューの置き場（作り直せる派生物なので git の管理の外）。ATLAS_VIEWS_DIR で変えられる（#163）。"""
+    if given := os.environ.get("ATLAS_VIEWS_DIR", ""):
+        return Path(native_path(given)).resolve()
     return state_path(repo).parent / "atlas-work" / "views"
 
 
@@ -2792,6 +2815,58 @@ def view_dir(repo: Path, name: str) -> Path:
     読む側が views/<構成>/<パス> を見ていて合わなかった）。
     """
     return views_root(repo) / name / "view"
+
+
+def view_mismatch(view: atlas_unit.SourceText, source: atlas_unit.SourceText | None) -> bool:
+    """構成ビューのファイルが、断面のファイルから通らない行を空白にしたものでないか（別の断面で作ったビュー。#163）。"""
+    if source is None or len(view.lines) != len(source.lines):
+        return True
+    return any(v != s and v != "" for v, s in zip(view.lines, source.lines, strict=True))
+
+
+def require_view_matches(repo: Path, cfg: dict[str, str], spec: dict, view_root: Path, commit: str) -> None:
+    """単位が読む構成ビューが、走行の断面から作ったものか。違えば読ませない。"""
+    name = str(spec.get("view", "") or "")
+    if not name:
+        return
+    source, cache = Path(native_path(cfg["SOURCE_PATH"])), {}
+    for rel in sorted({atlas_unit.norm_path(s["path"]) for s in spec["sources"]}):
+        path = view_root / rel
+        if path.is_file() and view_mismatch(
+            atlas_unit.inspect_source(path.read_bytes(), rel=rel), source_text_at(source, commit, rel, cache)
+        ):
+            raise InputError(
+                f"構成ビュー {name} の {rel} が断面 {commit[:7]} と合いません"
+                "（別の断面で作ったビュー。atlas_view.py build --materialize で作り直す）"
+            )
+
+
+def dead_lines(presence: dict, view: str, rel: str) -> set[int]:
+    """presence.json で、構成 view では通らない行（確定できなかった構成なら空）。"""
+    return {
+        n
+        for row in presence.get("files", {}).get(rel, [])
+        if view not in row["configs"] and view not in presence.get("unknown", {}).get(rel, [])
+        for n in range(row["lines"][0], row["lines"][1] + 1)
+    }
+
+
+def view_text(
+    repo: Path, view: str, rel: str, source: atlas_unit.SourceText | None, presence: dict | None
+) -> atlas_unit.SourceText | None:
+    """根拠の検査で読む、構成 view のファイルの中身。この機械に構成ビューが無ければ、断面と presence.json から作り直す。
+
+    presence.json はコミットされるので、構成ビューを持たない CI や別の機械でも根拠を確かめられる（#163）。
+    作り直した中身が作ったときと違えば、根拠のハッシュが合わずに分かる。
+    """
+    path = view_dir(repo, view) / rel
+    if view_dir(repo, view).is_dir():
+        return atlas_unit.inspect_source(path.read_bytes(), rel=rel) if path.is_file() else None
+    if source is None or presence is None:
+        return None
+    dead = dead_lines(presence, view, rel)
+    lines = ["" if n in dead else x for n, x in enumerate(source.lines, 1)]
+    return atlas_unit.SourceText(lines, source.encoding, tuple(n for n in source.lossy if n not in dead))
 
 
 def unit_view_root(repo: Path, spec: dict, source: Path) -> Path:
@@ -2850,14 +2925,7 @@ def prepare_unit(
 ) -> dict:
     """単位の文脈（前置きと本文）と入力指紋を決定的に作り、.atlas-work/ に置く（#17・#14）。秘密は伏せる（#27）。"""
     prefix = atlas_unit.build_prefix(repo, spec)
-    summaries: dict[str, dict] = {}
-    dep_hashes: dict[str, str] = {}
-    for dep in spec.get("depends_on", []):
-        out = find_output(repo, branch, dep)
-        if out is None:
-            raise InputError(f"下位の単位 {dep} がまだ終わっていません（先に作る）")
-        summaries[dep] = {"title": out.get("title", ""), "summary": out.get("summary", "")}
-        dep_hashes[dep] = atlas_unit.sha256_text(atlas_unit.canonical(atlas_unit.dependency_view(out)))
+    summaries, dep_hashes = dependency_inputs(repo, branch, spec)
     body, meta = atlas_unit.build_body(spec, view_root, summaries)
     prefix, prefix_red = atlas_unit.redact(prefix, scan_text(cfg, prefix))
     body, body_red = atlas_unit.redact(body, scan_text(cfg, body))
@@ -2879,7 +2947,25 @@ def prepare_unit(
         "meta": meta,
         "fingerprint": fp,
         "context_sha256": context_sha,
+        "depends_sha256": depends_digest(dep_hashes),
     }
+
+
+def dependency_inputs(repo: Path, branch: str, spec: dict) -> tuple[dict[str, dict], dict[str, str]]:
+    """下位の単位の要約と、入力指紋に入れる出力の投影のハッシュ。"""
+    summaries: dict[str, dict] = {}
+    hashes: dict[str, str] = {}
+    for dep in spec.get("depends_on", []):
+        out = find_output(repo, branch, dep)
+        if out is None:
+            raise InputError(f"下位の単位 {dep} がまだ終わっていません（先に作る）")
+        summaries[dep] = {"title": out.get("title", ""), "summary": out.get("summary", "")}
+        hashes[dep] = atlas_unit.sha256_text(atlas_unit.canonical(atlas_unit.dependency_view(out)))
+    return summaries, hashes
+
+
+def depends_digest(hashes: dict[str, str]) -> str:
+    return atlas_unit.sha256_text(atlas_unit.canonical(hashes))
 
 
 def write_unit_outputs(repo: Path, branch: str, spec: dict, output: dict, view_root: Path, model: str) -> str:
@@ -2960,6 +3046,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
     require_snapshot(repo, branch)
     source = source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
     view_root = unit_view_root(repo, spec, source) if spec else source
+    if spec:
+        require_view_matches(repo, cfg, spec, view_root, run_snapshot(repo, branch) or source_snapshot(repo.parent))
     shown = source if spec else redacted_tree(cfg, repo, source)  # 自分で読むファイルの秘密も伏せる（#153）
     add_dirs = list(dict.fromkeys([shown, repo, *(Path(d).resolve() for d in args.add_dir)]))
     for d in [] if spec else add_dirs:  # 単位の定義で動かすときは、どこも読ませない
@@ -2981,6 +3069,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
             and st.get("gen") == "done"
             and st.get("verify") != "rejected"
             and st.get("fp") == ctx["fingerprint"]
+            # 伏せ字の中だけが変わったときなど、指紋は同じでも残りに数える単位は作り直す（残りが消えなくなる）
+            and not UnitProgress(repo, cfg, branch).outdated(unit)
         ):
             print(f"skip {unit}（入力指紋が前回と同じ: {ctx['fingerprint'][:12]}）")
             return 0
@@ -3035,6 +3125,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
         "session_id": (result or {}).get("session_id", ""),
         "context_sha256": ctx.get("context_sha256") or args.context_sha256 or "",
         "input_fingerprint": ctx.get("fingerprint") or args.input_fingerprint or "",
+        "sources_sha256": ctx.get("meta", {}).get("sources_sha256", ""),
+        "depends_sha256": ctx.get("depends_sha256", ""),
         "truncated": bool(ctx.get("meta", {}).get("truncated")),
         "redactions": ctx.get("meta", {}).get("redactions", []),
         "stage1": stage1,
@@ -3425,6 +3517,97 @@ def unit_finished(st: dict, cfg: dict[str, str], impact: bool) -> bool:
     return not needs_verify or st.get("verify") == "verified"
 
 
+class UnitProgress:
+    """単位ごとの次の仕事（"" = 終わった・generate・verify）。pending・resume・完了のゲートが同じ答えを使う。
+
+    前の走行で終わった単位も、この走行の断面で読む根拠が変わっていれば終わっていない（#172）。差分更新（update）では、
+    下位の単位の出力が変わったときも作り直す。
+    """
+
+    def __init__(self, repo: Path, cfg: dict[str, str], branch: str) -> None:
+        self.repo, self.cfg, self.branch = repo, cfg, branch
+        self.kind = load_state(repo)["runs"].get(run_branch(branch), {}).get("kind", "")
+        self.snapshot = run_snapshot(repo, run_branch(branch))
+        self.impact = impact_units(repo)
+        self.records: dict[str, list[dict]] = {}
+        for r in all_records(repo):
+            self.records.setdefault(str(r.get("unit", "")), []).append(r)
+        self.specs: dict[str, dict] = {}
+        for path in sorted((repo / atlas_plan.UNITS_DIR).glob("*.json")):
+            try:
+                spec = atlas_unit.load_spec(path)
+            except (atlas_unit.UnitError, json.JSONDecodeError):
+                continue  # 定義の形は unit_graph_problems が調べる
+            self.specs[spec["unit"]] = spec
+        self.cache: dict = {}
+
+    def state(self, unit: str) -> dict:
+        return unit_state(self.records.get(unit, []))
+
+    def step(self, unit: str) -> str:
+        st = self.state(unit)
+        if not unit_finished(st, self.cfg, unit in self.impact):
+            return next_step(st)
+        return "generate" if self.outdated(unit) else ""
+
+    def outdated(self, unit: str) -> str:
+        """作ったときと、いま読む入力が違うなら理由。作っていない・比べられないなら空。"""
+        spec = self.specs.get(unit)
+        made = [r for r in self.records.get(unit, []) if r.get("phase", "generate") == "generate"]
+        if spec is None or not made or made[-1]["status"] != "done":
+            return ""
+        last = made[-1]
+        before = self.commit_of(last)
+        moved = bool(self.snapshot and before and before != self.snapshot)
+        if last.get("sources_sha256"):
+            now = self.inputs(spec) if moved or spec.get("view") else {}
+            if now and now["sources_sha256"] != last["sources_sha256"]:
+                return "読む根拠（コードか構成ビュー）が、作ったときと変わった"
+            if now and self.kind == "update" and now["depends_sha256"] != last.get("depends_sha256"):
+                return "下位の単位の出力が変わった"
+            if now or not moved:
+                return ""
+        # ハッシュの無い前の記録と、構成ビューの無い機械: 元のコードの行で比べる
+        if moved and not last.get("truncated"):
+            source, view = Path(native_path(self.cfg["SOURCE_PATH"])), str(spec.get("view", "") or "")
+            table = load_presence(self.repo) if view else None
+            for s in spec["sources"]:
+                first, last_line = int(s["start"]), int(s["end"])
+                texts = [source_lines_at(source, c, s["path"], self.cache) or [] for c in (before, self.snapshot)]
+                a, b = (t[first - 1 : last_line] for t in texts)
+                dead = dead_lines(table, view, s["path"]) if table else set()  # 通らない行の変更は読む中身に入らない
+                if len(a) != len(b) or any(
+                    x != y and first + k not in dead for k, (x, y) in enumerate(zip(a, b, strict=True))
+                ):
+                    return f"根拠のコードが変わった: {s['path']}:{s['start']}-{s['end']}"
+        return ""
+
+    def commit_of(self, record: dict) -> str:
+        run = record.get("run", "")
+        if run not in self.cache:
+            path = self.repo / "runs" / run / "run.json"
+            data = json.loads(path.read_text(encoding="utf-8")) if run and path.is_file() else {}
+            self.cache[run] = data.get("source_commit", "")
+        return self.cache[run]
+
+    def inputs(self, spec: dict) -> dict:
+        try:
+            root = unit_view_root(self.repo, spec, Path())
+            if root == Path():
+                root = source_export(self.repo, self.snapshot)
+            summaries, hashes = dependency_inputs(self.repo, self.branch, spec)
+            meta = atlas_unit.build_body(spec, root, summaries)[1]
+        except (InputError, atlas_unit.UnitError):
+            return {}  # この機械に構成ビューが無い・下位の単位がまだ無い
+        return {"sources_sha256": meta["sources_sha256"], "depends_sha256": depends_digest(hashes)}
+
+
+def run_branch(branch: str) -> str:
+    """区画のブランチ（shard/<名前>/<走行>/<区画>）なら、その走行のブランチ。"""
+    parts = branch.split("/")
+    return f"run/{parts[1]}/{parts[2]}" if len(parts) == 4 and parts[0] == "shard" else branch
+
+
 def impact_units(repo: Path) -> set[str]:
     """高影響の宣言（impact）を持つ事実がある単位（組み立てた台帳と、いまの区画の台帳から）。"""
     return {f.get("unit", "") for root in {repo, own_dir(repo)} for f in read_ledger(root) if f.get("impact")}
@@ -3452,10 +3635,11 @@ def hold_unit(repo: Path, branch: str, unit: str, reason: str) -> None:
     base = own_dir(repo)
     subject = f"単位 {unit} が検査に合わず保留になった"
     qid = queue_id("verification", subject, unit)
-    if qid in queue_items(queue_events(repo, "verification", base)):
+    existing = queue_items(queue_events(repo, "verification", base)).get(qid)
+    if existing is not None and existing["resolution"] is None:
         return
     event = {
-        "op": "add",
+        "op": "reopen" if existing else "add",  # 決着した後にまた保留になったら、同じ ID で開き直す（#165）
         "id": qid,
         "kind": "verification",
         "subject": subject,
@@ -3568,6 +3752,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         raise InputError(f"単位 {unit} の項目がありません: {item_id}")
     source = source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
     view_root = unit_view_root(repo, spec, source)
+    require_view_matches(repo, cfg, spec, view_root, run_snapshot(repo, branch) or source_snapshot(repo.parent))
     # 読ませるのは秘密を伏せた写しだけ。調査の置き場（生成役の文脈と記録）は読ませない（#153）
     shown_source = redacted_tree(cfg, repo, source)
     shown_view = shown_source if view_root == source else redacted_tree(cfg, repo, view_root)
@@ -3944,6 +4129,7 @@ def cmd_plan_units(args: argparse.Namespace) -> int:
     for path, spec in wanted.items():
         write_json(path, spec)
     report["kept_by_hand"] = sorted(kept)
+    report.update(include=globs, exclude=args.exclude)  # 完了のゲート（G-COVER）が同じ範囲を数える（#155）
     write_json(repo / atlas_units.REPORT, report)
     print(
         f"units {len(wanted)}（ファイル {len(files)}・分けたファイル {len(report['split_files'])}・"
@@ -4276,6 +4462,48 @@ def adr_problems(repo: Path, cfg: dict[str, str], branch: str) -> list[str]:
     return problems
 
 
+def coverage_problems(repo: Path, cfg: dict[str, str], commit: str) -> list[str]:
+    """G-COVER: 断面のソースのファイルが、どれかの単位の根拠か、外した理由の記録にあるか（ATLAS_PLAN_COVERAGE=on）。
+
+    数えるファイルは plan units と同じ（既定の拡張子か --include。SOURCE_EXCLUDE と --exclude を除く）。外した理由は、
+    plan units の報告（left_out）か、ADR の「分母から外す」の file:<パスか glob>。設定に行の無い古い導入では調べない。
+    """
+    if cfg.get("ATLAS_PLAN_COVERAGE", "off") != "on" or not commit:
+        return []
+    covered: set[str] = set()
+    for path in (repo / atlas_plan.UNITS_DIR).glob("*.json"):
+        spec = json.loads(path.read_text(encoding="utf-8"))
+        covered |= {atlas_unit.norm_path(s["path"]) for s in spec.get("sources", [])}
+    if not covered:
+        return []  # まだ単位を作っていない
+    report_path = repo / atlas_units.REPORT
+    report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+    globs = report.get("include") or list(atlas_units.DEFAULT_GLOBS)
+    outside = atlas_graph.compile_exclude(cfg.get("SOURCE_EXCLUDE", ""))
+    decisions = repo / DECISIONS_FILE
+    drops, _ = adr_drops(decisions.read_text(encoding="utf-8") if decisions.is_file() else "")
+    dropped = [d.split(":", 1)[1] for d in drops if d.startswith("file:")]
+    left = [
+        f
+        for mode, _, f in tree_entries(Path(native_path(cfg["SOURCE_PATH"])), commit)
+        if mode in ("100644", "100755")
+        and f not in covered
+        and f not in report.get("left_out", {})
+        and atlas_units.matches(f, globs)
+        and not atlas_units.matches(f, report.get("exclude", []))
+        and not atlas_graph.is_excluded(f, outside)
+        and not any(f == g or fnmatch.fnmatchcase(f, g) for g in dropped)  # app/[id]/x.ts のような名前もある
+    ]
+    return capped(
+        [
+            f"どの単位にも入らないファイルがあります（G-COVER）: {f}"
+            f"（単位を足すか、{DECISIONS_FILE} の ADR で「分母から外す」に file:{f} と書く）"
+            for f in sorted(left)
+        ],
+        "G-COVER",
+    )
+
+
 # ---- 構成で変わる範囲のゲート（G-PRESENCE・G-NEVER-BUILT。#140） ---------------------------------------
 
 
@@ -4301,16 +4529,22 @@ def capped(problems: list[str], what: str) -> list[str]:
 def presence_problems(repo: Path, facts: list[dict]) -> list[str]:
     """G-PRESENCE: 構成で変わる範囲（どれかの構成で通らない行）を根拠に持つ事実に、presence があるか。
 
-    presence.json が無い（構成が 1 つ・まだ作っていない）なら調べない。
-    all は「すべての構成」なので、変わる範囲には使えない。
+    presence.json が無いうちは調べない（構成が複数なら、完了のゲートが無いことを知らせる。#178）。
+    all は「すべての構成」なので、変わる範囲には使えない。構成の名前を書いた条件は、その構成で根拠の行が
+    1 行でも通ることを確かめる（通らない構成を書いた事実は誤り）。
     """
     table = load_presence(repo)
     if table is None:
         return []
+    known = set(lock_configs(repo))
+    known |= {c for rows in table.get("files", {}).values() for r in rows for c in r["configs"]} if known else set()
     problems = []
     for f in sorted(facts, key=lambda x: x["id"]):
         cond = str(f.get("presence", "") or "").strip()
-        if cond and cond != "all":
+        if cond and cond.lower() != "all":
+            problems += [
+                f"{f['id']} の presence {cond} {why}（G-PRESENCE）" for why in presence_mismatch(cond, f, table, known)
+            ]
             continue
         for ref in f.get("refs", []):
             rows = atlas_view.overlapping(table, ref["path"], int(ref["start"]), int(ref["end"]))
@@ -4324,10 +4558,48 @@ def presence_problems(repo: Path, facts: list[dict]) -> list[str]:
     return capped(problems, "G-PRESENCE")
 
 
+PRESENCE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def presence_mismatch(cond: str, fact: dict, table: dict, known: set[str]) -> list[str]:
+    """presence の条件が、定義した構成と presence.json に合わない理由。
+
+    通るかを突き合わせるのは、構成の名前だけか、それを || でつないだ条件のとき。ほかの書き方は名前だけを確かめる。
+    """
+    names = PRESENCE_NAME_RE.findall(cond)
+    strange = sorted(set(names) - known) if known else []
+    if strange:
+        return [f"に、構成の一覧に無い名前があります: {', '.join(strange)}"]
+    if not all(PRESENCE_NAME_RE.fullmatch(x.strip()) for x in cond.split("||")):
+        return []
+    refs = fact.get("refs", [])
+    out = []
+    for name in dict.fromkeys(names):
+        # 根拠が複数あれば、どれかの行が通ればよい（構成ごとの枝を並べて引く主張もある）
+        if refs and all(
+            set(range(int(r["start"]), int(r["end"]) + 1)) <= dead_lines(table, name, r["path"]) for r in refs
+        ):
+            where = "、".join(f"{r['path']}:{r['start']}-{r['end']}" for r in refs)
+            out.append(f"は合いません: {where} は {name} では 1 行も通りません")
+    return out
+
+
+def only_dead(repo: Path, table: dict, rel: str, start: int, end: int, cache: dict) -> bool:
+    """引用した行が、どの構成でも通らない行とディレクティブの行だけか（#define などを挟む範囲は表では分かれる）。"""
+    if rel not in cache:
+        commit = run_snapshot(repo, run_branch(current_branch(repo))) or source_snapshot(repo.parent)
+        lines = source_lines_at(repo.parent, commit, rel, {}) or []
+        dead = {n for p, a, b in atlas_view.never_built(table) if p == rel for n in range(a, b + 1)}
+        cache[rel] = dead | atlas_view.directive_lines(lines)
+    return all(n in cache[rel] for n in range(start, end + 1))
+
+
 def never_built_problems(repo: Path, facts: list[dict]) -> list[str]:
     """G-NEVER-BUILT: どの構成でも通らない範囲が、ナレッジ（その範囲を根拠に持つ事実）か ADR で扱われているか。
 
     ADR は decisions.md の「分母から外す」に never-built:<パスか glob> と書く（そのファイルの範囲をまとめて外す）。
+    扱ったと数えるのは、その範囲（前後の #if・#endif の行までは含めてよい）だけを根拠にした事実。通らない範囲を
+    たまたま含む関数全体を引いた事実では、通らないコードのことは何も言っていない（#178）。
     """
     table = load_presence(repo)
     if table is None:
@@ -4339,15 +4611,18 @@ def never_built_problems(repo: Path, facts: list[dict]) -> list[str]:
     for f in facts:
         for ref in f.get("refs", []):
             cited.setdefault(ref["path"], []).append((int(ref["start"]), int(ref["end"])))
-    problems = []
+    problems, cache = [], {}
     for rel, a, b in atlas_view.never_built(table):
-        if any(fnmatch.fnmatchcase(rel, g) for g in globs):
+        if any(rel == g or fnmatch.fnmatchcase(rel, g) for g in globs):
             continue
-        if any(s <= b and a <= e for s, e in cited.get(rel, [])):
+        if any(a - 1 <= s <= b and a <= e <= b + 1 for s, e in cited.get(rel, [])):
+            continue
+        if any(s <= b and a <= e and only_dead(repo, table, rel, s, e, cache) for s, e in cited.get(rel, [])):
             continue
         problems.append(
             f"どの構成でも通らない範囲が扱われていません（G-NEVER-BUILT）: {rel}:{a}-{b}"
-            f"（ナレッジに書くか、{DECISIONS_FILE} の ADR で「分母から外す」に never-built:{rel} と書く）"
+            f"（その範囲だけを、直前の #if の行から引いた事実を書くか、{DECISIONS_FILE} の ADR で"
+            f"「分母から外す」に never-built:{rel} と書く）"
         )
     return capped(problems, "G-NEVER-BUILT")
 
@@ -4381,6 +4656,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
         for path in touched.splitlines()[:20]:
             problems.append(f"走行のブランチが解析対象のファイルを変えています: {path}（{ATLAS_DIR}/ の外は変えない）")
     problems += atlas_plan.plan_problems(repo, rendered_plan(repo))  # 計画の正本は 1 つ（#41）
+    problems += unit_graph_problems(repo)  # 承認の後に単位の定義を直しても、依存の輪や無い依存先を通さない（#162）
     problems += ops_problems(repo)  # 人・運用由来の根拠の形と、食い違いを判断待ちに積んだか（#119）
     problems += human_problems(repo)  # 人間用は台帳からの投影で、AI 用と一致する（#42・G-AIK-COVER）
     problems += review_problems(repo, cfg)  # 確認の台帳は追記だけで、表示と合う（#25・#38）
@@ -4400,20 +4676,28 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
     presence_by_fact = {f["id"]: f.get("presence", "") for f in facts}
     problems += presence_problems(repo, facts)  # 構成で変わる根拠には presence（G-PRESENCE。#140）
     missing_views: set[str] = set()
+    stale_views: set[str] = set()
+    table = load_presence(repo)
     for f in facts:
         for ref in f.get("refs", []):
             view = str(f.get("view", "") or "")
-            if view and NAME_RE.match(view):  # 構成の名前: この機械の構成ビューで読む（#15）
-                if not view_dir(repo, view).is_dir():
+            original = source_text_at(source, snapshot, ref["path"], cache) if snapshot else None
+            if view and NAME_RE.match(
+                view
+            ):  # 構成の名前: この機械の構成ビューか、presence.json からの復元で読む（#15）
+                here = view_dir(repo, view).is_dir()
+                if not here and table is None:
                     missing_views.add(view)
                     continue
-                path = view_dir(repo, view) / ref["path"]
-                text = atlas_unit.inspect_source(path.read_bytes(), rel=ref["path"]) if path.is_file() else None
+                text = view_text(repo, view, ref["path"], original, table)
+                if here and text is not None and original is not None and view_mismatch(text, original):
+                    stale_views.add(view)
+                    continue
             elif view:  # 前の書き方（機械のパス）
                 path = Path(view) / ref["path"]
                 text = atlas_unit.inspect_source(path.read_bytes(), rel=ref["path"]) if path.is_file() else None
             else:
-                text = source_text_at(source, snapshot, ref["path"], cache) if snapshot else None
+                text = original
             lines = None if text is None else text.lines
             where = f"{f['id']} {ref['path']}:{ref['start']}-{ref['end']}"
             if lines is None or int(ref["end"]) > len(lines) or int(ref["start"]) < 1:
@@ -4431,7 +4715,12 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
                 problems.append(f"根拠の中身が変わりました（作り直す）: {where}")
     for view in sorted(missing_views):  # 根拠の捏造とは分けて知らせる（機械を変えたら作り直せばよい）
         problems.append(
-            f"構成ビュー {view} がこの機械にありません（構成ビューを作ってから根拠を確かめる）: {views_root(repo)}"
+            f"構成ビュー {view} がこの機械にありません（構成ビューを作るか、{PRESENCE_FILE} をコミットしてから"
+            f"根拠を確かめる。置き場は ATLAS_VIEWS_DIR で指定できる）: {views_root(repo)}"
+        )
+    for view in sorted(stale_views):
+        problems.append(
+            f"構成ビュー {view} が走行の断面と合いません（別の断面で作ったビュー。作り直す）: {views_root(repo)}"
         )
     # 高影響の宣言（#47・IV-1）: 検証範囲の記録欄が空なら止める。完了までに独立検証（検証役の合格）が要る。
     for f in facts:
@@ -4460,23 +4749,31 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
             if not list((repo / "ai-knowledge" / "items").glob(f"*/{r['item_id']}.md")):
                 problems.append(f"単位 {r['unit']} の項目がありません: {r['item_id']}")
     if layer == "finish" and run.get("kind") in ("explore", "update", "audit"):
-        records = unit_records(repo, branch)
-        impact = impact_units(repo)
+        progress = UnitProgress(repo, cfg, branch)
         for spec_path in sorted((repo / "01-plan" / "units").glob("*.json")):
             unit = json.loads(spec_path.read_text(encoding="utf-8")).get("unit", spec_path.stem)
-            st = unit_state(all_unit_records(repo, unit) or [r for r in records if r["unit"] == unit])
-            if not unit_finished(st, cfg, unit in impact):
-                where = (st.get("gen") or "未生成") + (f"・{st['verify']}" if st.get("verify") else "")
+            st = progress.state(unit)
+            if progress.step(unit):
+                where = progress.outdated(unit) or (st.get("gen") or "未生成") + (
+                    f"・{st['verify']}" if st.get("verify") else ""
+                )
                 problems.append(f"未消化の単位: {unit}（{where}）")
         open_ = [i for i in queue_items(queue_events(repo, "decision")).values() if i["resolution"] is None]
         if open_:
             problems.append(f"判断待ちが {len(open_)} 件残っています（queue list で確かめる）")
+    if layer == "finish" and run.get("kind") != "setup":
+        problems += coverage_problems(repo, cfg, snapshot)  # 計画に入らないファイルを黙って落とさない（#155）
     if layer == "finish":
         problems += adr_problems(repo, cfg, branch)  # 分母を黙って縮めない（#44）
     if layer == "finish" and run.get("kind") in ("explore", "update", "audit"):
         # どの構成でも通らない範囲を黙って捨てない（#140）。ナレッジを作る走行だけで見る: setup・plan の走行は
         # まだ事実を作らないので、ここで求めると構成を確定した直後に全範囲の ADR を書かせることになる（#34 S0）。
         problems += never_built_problems(repo, facts)
+        if facts and len(lock_configs(repo)) > 1 and load_presence(repo) is None:
+            problems.append(  # 表が無いと、どの行が構成で変わるかを誰も確かめていない（#178）
+                f"構成が複数ありますが {PRESENCE_FILE} がありません（G-PRESENCE）。atlas_view.py presence で作って"
+                "コミットする（構成で変わる行が無い対象なら、files が空になる）"
+            )
     return problems
 
 
@@ -4605,12 +4902,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
     # 続ける単位: 計画した単位と、この走行で記録のある単位のうち、終わっていないもの（#51）。
     # 終わったかは unit_finished で決める（検証役の合格まで要るか・保留は終わりとみなす）。
     units = sorted(set(planned_units(repo)) | set(unit_status(unit_records(repo, branch))))
-    impact = impact_units(repo)
+    progress = UnitProgress(repo, cfg, branch)
     print(f"resumed {branch}")
     for u in units:
-        st = unit_state(all_unit_records(repo, u))
-        if not unit_finished(st, cfg, u in impact):
-            print(f"pending {u}\t{next_step(st)}")
+        if step := progress.step(u):
+            print(f"pending {u}\t{step}")
     return 0
 
 
@@ -4668,7 +4964,9 @@ def cmd_units_worklist(args: argparse.Namespace) -> int:
             specs.append(atlas_unit.load_spec(path))
         except (atlas_unit.UnitError, json.JSONDecodeError) as e:
             raise InputError(str(e)) from e
-    result = atlas_review.update_worklist(changed, added, renames, read_ledger(repo), specs, referrers)
+    progress = UnitProgress(repo, cfg, branch)
+    outdated = {s["unit"]: why for s in specs if (why := progress.outdated(s["unit"]))}
+    result = atlas_review.update_worklist(changed, added, renames, read_ledger(repo), specs, referrers, outdated)
     # 予算: これまでに終えた生成の単位あたりの見積もり費用 × 作り直す単位の数 と、残りの予算（#112・#20）
     records = all_records(repo)
     done = [r for r in records if r.get("phase", "generate") == "generate" and r.get("status") == "done"]
@@ -4707,7 +5005,7 @@ def cmd_units_pending(args: argparse.Namespace) -> int:
     """計画した単位のうち終わっていないものと、次にすること（generate か verify）を、計画の順に出す。"""
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
-    working_run(repo, load_state(repo))
+    branch = working_run(repo, load_state(repo))
     plan = Path(args.plan)
     if plan.is_dir():  # 単位の定義のフォルダ（01-plan/units）なら、units order と同じ順（#34 S0）
         planned = [unit for _, unit, _ in ordered_specs(repo, plan)]
@@ -4716,15 +5014,13 @@ def cmd_units_pending(args: argparse.Namespace) -> int:
     else:
         raise InputError(f"計画がありません: {plan}")
     seen: set[str] = set()
-    impact = impact_units(repo)
+    progress = UnitProgress(repo, cfg, branch)
     for u in planned:
         if not u or u.startswith("#") or u in seen:
             continue
         seen.add(u)
-        st = unit_state(all_unit_records(repo, u))
-        if unit_finished(st, cfg, u in impact):
-            continue
-        print(f"{u}\t{next_step(st)}")
+        if step := progress.step(u):
+            print(f"{u}\t{step}")
     return 0
 
 
@@ -4813,7 +5109,8 @@ def queue_items(events: list[dict]) -> dict[str, dict]:
             item["resolution"] = e
         elif e["op"] == "reopen" and item["resolution"] is not None:
             item["resolution"] = None
-            item["evidence"] = e.get("evidence") or item.get("evidence")
+            for key in ("evidence", "candidates", "recommendation"):  # 渡されたものだけ新しくする
+                item[key] = e.get(key) or item.get(key)
             item["reopened"] = e.get("run", "")
     return items
 
@@ -4860,15 +5157,18 @@ def render_queue(repo: Path) -> str:
 
 
 def md_cell(value: object) -> str:
-    """表の 1 マス。| と改行で表が崩れないようにする（#50。型の Foo | Bar や論理和が入りうる）。"""
-    return str(value).replace("\r\n", "\n").replace("|", "\\|").replace("\n", "<br>")
+    """表の 1 マス。| と改行で表が崩れないようにする（#50。型の Foo | Bar や論理和が入りうる）。
+
+    もとの値の | の直前にある \\ は、足した \\ と組になって | を区切りに戻すので、先に 2 つにする（#165）。
+    """
+    text = str(value).replace("\r\n", "\n").replace("\n", "<br>")
+    return re.sub(r"(\\*)\|", lambda m: m.group(1) * 2 + "\\|", text)
 
 
 def commit_queue(repo: Path, base: Path, kind: str, message: str) -> None:
     """走行のあいだのキューの追記は、すぐコミットする（次の単位が止まって書きかけを捨てても消えない。#50）。"""
-    cfg = load_config(repo)
-    if current_branch(repo) == mainline(cfg):
-        return  # 本線では人が決めた記録を人がコミットする
+    if not current_branch(repo).startswith(("run/", "shard/")):
+        return  # 本線や開発のブランチでは、人が決めた記録を人がコミットする（#165）
     rel = str((base / QUEUE_FILES[kind]).relative_to(repo))
     git(repo, "add", "--", rel)
     git(repo, "commit", "-q", "-m", message, "--", rel)
@@ -4897,6 +5197,8 @@ def cmd_queue_add(args: argparse.Namespace) -> int:
             {
                 "op": "reopen",
                 "id": qid,
+                "candidates": args.candidate,
+                "recommendation": args.recommend or "",
                 "evidence": args.evidence,
                 "unit": args.unit or "",
                 "run": branch,
@@ -4977,18 +5279,61 @@ def front_matter(text: str) -> tuple[dict[str, object], int]:
             return data, n
         m = re.match(r"^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$", line)
         if m:
-            key, value = m.group(1), m.group(2).split(" #", 1)[0].strip()
+            key, value = m.group(1), strip_comment(m.group(2))
             if value.startswith("[") and value.endswith("]"):
-                data[key] = [v.strip().strip("'\"") for v in value[1:-1].split(",") if v.strip()]
+                data[key] = [yaml_scalar(v) for v in split_flow(value[1:-1])]
             elif value:
-                data[key] = value.strip("'\"")
+                data[key] = yaml_scalar(value)
             else:
                 data[key] = []
             continue
         m = re.match(r"^\s+-\s+(.*)$", line)
         if m and key and isinstance(data.get(key), list):
-            data[key].append(m.group(1).split(" #", 1)[0].strip().strip("'\""))  # type: ignore[union-attr]
+            data[key].append(yaml_scalar(strip_comment(m.group(1))))  # type: ignore[union-attr]
     return {}, 0
+
+
+# 引用符で始まる値（"..." は JSON と同じエスケープ、'...' は '' が 1 つの '）か、それ以外の 1 文字
+YAML_PIECE_RE = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^']|'')*'|.", re.S)
+
+
+def strip_comment(value: str) -> str:
+    """行末の注釈（空白 + #）を外す。引用符の中の # は値の一部（#152）。"""
+    value = value.strip()
+    if value[:1] in ('"', "'", "["):
+        out = ""
+        for m in YAML_PIECE_RE.finditer(value):
+            if m.group() == "#" and out[-1:].isspace():
+                break
+            out += m.group()
+        return out.strip()
+    return ("" if value.startswith("#") else value.split(" #", 1)[0]).strip()
+
+
+def split_flow(text: str) -> list[str]:
+    """[a, "b, c"] の中身を、引用符の外の , で分ける。引用符は要素の先頭だけで開く（don't の ' は地の文）。"""
+    parts, at = [""], 0
+    while at < len(text):
+        m = YAML_PIECE_RE.match(text, at)
+        piece = m.group() if m and not parts[-1].strip() else text[at]
+        at += len(piece)
+        if piece == ",":
+            parts.append("")
+        else:
+            parts[-1] += piece
+    return [p.strip() for p in parts if p.strip()]
+
+
+def yaml_scalar(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        try:
+            return str(json.loads(value))
+        except json.JSONDecodeError:
+            return value[1:-1]
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return value.strip("'\"")
 
 
 def as_list(value: object) -> list[str]:
@@ -5018,6 +5363,11 @@ def check_ids(repo: Path) -> list[str]:
                 ident = str(json.loads(line).get("id", ""))
                 define(ident, f"facts/ledger.jsonl:{n}")
                 facts.add(ident)
+    for ident in sorted(
+        {str(r.get("id", "")) for r in read_ops(repo)[0]}
+    ):  # 版を重ねる台帳なので ID ごとに 1 回（#152）
+        define(ident, atlas_ops.OPS_FILE)
+        facts.add(ident)
     units: set[str] = set()
     units_file = repo / UNITS_FILE
     if units_file.is_file():

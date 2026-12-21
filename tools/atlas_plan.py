@@ -757,9 +757,18 @@ def measure(
         triggers.append("fail_rate")
     # 予算の比: 消化（見積もり費用 / 予算）と進み具合（終えた単位 / 計画した単位）
     planned = set(model["units"])
-    finished = {
-        r["unit"] for r in history if r.get("status") in ("done", "verified", "held") and r.get("unit") in planned
-    }
+    # 終えたかは単位の最後の状態で決める（一度できても、その後に差し戻された・不合格になった単位は数えない。#155）
+    gen: dict[str, str] = {}
+    rejected: set[str] = set()
+    for r in history:
+        unit = r.get("unit", "")
+        if r.get("phase", "generate") == "verify":
+            if r.get("status") in ("verified", "rejected"):
+                (rejected.add if r["status"] == "rejected" else rejected.discard)(unit)
+        elif r.get("status") not in ("paused", "failed"):  # 呼べなかっただけの記録では、前の成果は消えない
+            gen[unit] = str(r.get("status"))
+            rejected.discard(unit)
+    finished = {u for u, s in gen.items() if u in planned and u not in rejected and s in ("done", "held")}
     progress = len(finished) / len(planned) if planned else 0.0
     cost = sum(float(r.get("cost_usd") or 0) for r in history)
     total = float(model["budget"].get("total_usd") or 0)
@@ -776,8 +785,8 @@ def measure(
             stalled = len(last)
             triggers.append("stall")
     # 全体の停止: 直近の生成と検証の結果のうち、失敗・保留・検証役の不合格の率（#20。根拠が全面的にずれたときも止める）
-    gen = [r for r in records if r.get("status") not in ("paused",)]
-    window = gen[-int(c["breaker_window"]) :]
+    tail = [r for r in records if r.get("status") not in ("paused",)]
+    window = tail[-int(c["breaker_window"]) :]
     bad = sum(1 for r in window if r["status"] in ("invalid", "held", "failed", "rejected"))
     breaker = round(bad / len(window), 6) if window else 0.0
     stop = len(window) >= int(c["breaker_window"]) and breaker > c["breaker_rate"]

@@ -191,6 +191,24 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Gate and ledger fixes from the re-check of merged changes (#181):
+  - A unit finished in an earlier run counts as unfinished once the code or view it reads has changed (#172): `units
+    pending`, `resume`, the worklist and the finish gate now share one answer, and `plan measure` uses the latest state (#155).
+  - `G-COVER` (#155): with `ATLAS_PLAN_COVERAGE=on` (new installs), finishing fails for source files that no unit reads and
+    nobody left out. Leave a file out with `file:<path or glob>` in an ADR. Older installs can add the line.
+  - `G-PRESENCE` rejects unknown configuration names, any spelling of `all`, and a configuration in which none of the cited
+    lines are built; `finish` asks for `presence.json` when there are several configurations. `G-NEVER-BUILT` no longer
+    accepts a citation that merely contains the dead range (#178).
+  - A view built from another snapshot is refused, and machines without views (CI) check view evidence by rebuilding it from
+    the snapshot and `presence.json` (#163). `atlas_view.py` copies bytes, so views of
+    non-UTF-8 files match it (#168).
+  - Reviews no longer go stale when only a fact's ID changes; quoted front-matter values keep `#` and `,`; items may be
+    derived from human facts (`FH-`) (#152).
+  - Unit definitions are checked at every milestone, and the impact recorded downstream includes the implied kinds (#162).
+  - Reopened decisions carry their new choices, a unit held again is queued again, table cells survive `\|`, and queue
+    commits are made only on run and shard branches (#165).
+  - `ops verify` and `ops retire` refuse to write on the mainline, and old versions of a human fact no longer need a living
+    target (#175).
 - Isolation and safety fixes from the re-check of merged changes (#181):
   - `resume` no longer discards uncommitted work outside the run (#164): it stops when the target's files or another
     branch have uncommitted changes, and only clears half-written files under `codebase-atlas/` on the run's branch.
