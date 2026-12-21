@@ -86,6 +86,7 @@ import atlas_ops  # noqa: E402
 import atlas_plan  # noqa: E402
 import atlas_review  # noqa: E402
 import atlas_skills  # noqa: E402
+import atlas_surface  # noqa: E402
 import atlas_unit  # noqa: E402
 import atlas_units  # noqa: E402
 import atlas_view  # noqa: E402
@@ -106,9 +107,10 @@ APPROVAL_FILE = "01-plan/plan-approval.json"
 LESSONS_FILE = "review/lessons.md"  # この解析対象に固有の教訓（LL-N。#48）
 DECISIONS_FILE = "00-setup/decisions.md"  # 分母を縮める判断の記録（ADR。#44）
 DENOMINATOR_FILE = "denominator.json"  # runs/<走行>/ に置く。完了のゲートが前の走行と比べる
-DENOMINATOR_KINDS = {"configurations": "config", "partitions": "partition", "units": "unit"}
+DENOMINATOR_KINDS = {"configurations": "config", "partitions": "partition", "units": "unit", "surface": "surface"}
 ADR_HEAD_RE = re.compile(r"^## ADR-(\d+):")
-ADR_DROP_RE = re.compile(r"(config|partition|unit|never-built|file):([^\s,、，]+)")
+ADR_DROP_LINE_RE = re.compile(r"分母から外す\**\s*[:：]")
+ADR_DROP_RE = re.compile(r"(config|partition|unit|never-built|file|surface):([^\s,、，]+)")
 PRESENCE_FILE = "00-setup/presence.json"  # 構成ごとの通る行の表（atlas_view.py presence の出力。#35・#140）
 GATE_LIST_MAX = 20  # 1 つの検査で並べる指摘の上限（残りは件数だけ）
 PLAYBOOK_COUNTS = ("ep", "bnd", "mod")
@@ -804,6 +806,8 @@ DECISIONS_TEMPLATE = """# 調査の判断の記録（ADR）
    `- **分母から外す**: config:<構成> partition:<区画> unit:<単位>`（種類:名前 を空白か読点で区切る）。
    どの構成でも通らない範囲（G-NEVER-BUILT）を外すときは never-built:<パスか glob>。
    単位に入れないソースのファイル（G-COVER）を外すときは file:<パスか glob>。
+   公開 API・設定項目などの名前（G-SURFACE）を外すときは surface:<種類>/<名前か glob>、
+   宣言のファイルごと外すときは surface:<種類>@<パスか glob>。
 
 <!-- 記載例:
 ## ADR-1: 構成 legacy-x を調査の対象から外す
@@ -840,6 +844,8 @@ def begin_run(repo: Path, cfg: dict[str, str], kind: str, model: str) -> str:
     require_clean(repo)
     require_mainline_intact(repo, cfg)
     check_prerequisites(repo, kind)
+    if kind in ("explore", "update"):
+        check_surface_drift(repo, cfg)
     source = Path(native_path(cfg["SOURCE_PATH"]))
     commit = source_snapshot(source)
     branch = f"run/{cfg['ATLAS_NAME']}/{kind}-{today()}-{commit[:7]}"
@@ -1082,6 +1088,13 @@ def cmd_approve_plan(args: argparse.Namespace) -> int:
     git(repo, "add", APPROVAL_FILE)
     git(repo, "commit", "-q", "-m", f"atlas: approve plan ({args.by})")
     print(f"approved {PLAN_FILE} by {args.by}")
+    if (repo / atlas_plan.PLAN_MODEL).is_file() and not atlas_plan.load_model(repo).get("surface"):
+        # 書かれなかった名前は、書いた主張の検査では見つからない。黙って数えないままにしない（#151）
+        print(
+            "note: 計画に名前の分母（公開 API・設定項目など）がありません。plan surface で固定しない限り、"
+            "述べていない名前があっても完了のゲートは止めません",
+            file=sys.stderr,
+        )
     return 0
 
 
@@ -4183,6 +4196,161 @@ def cmd_plan_sync_units(args: argparse.Namespace) -> int:
     return sync_units(repo, atlas_plan.load_model(repo))
 
 
+def playbook_surface(cfg: dict[str, str]) -> str:
+    """Playbook の名前の分母（gate-snippets.sh list-surface）。無い Playbook では InputError。"""
+    script = playbook_dir(cfg) / "gate-snippets.sh"
+    if not script.is_file():
+        raise InputError("Playbook がありません（ATLAS_PLAYBOOK を決めるか、--list に一覧のファイルを渡す）")
+    proc = subprocess.run(
+        ["bash", str(script), "list-surface", str(source_dir(cfg))],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=playbook_env(cfg),
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise InputError(
+            f"Playbook {cfg.get('ATLAS_PLAYBOOK', '')} の list-surface が一覧を出しません"
+            "（無い Playbook では --list に 種類<TAB>名前<TAB>path:行<TAB>decl|def のファイルを渡す）"
+        )
+    return proc.stdout
+
+
+def view_reader(repo: Path, view: str, source: Path) -> tuple:
+    """構成ビューの（ファイルの行を返す関数, その構成で通らない行かを返す関数）。"""
+    root = unit_view_root(repo, {"view": view}, source)
+    skipped: dict[str, list[tuple[int, int]]] = {}
+    for sk in atlas_unit.load_skipped({"view": view}, root):
+        skipped.setdefault(sk["path"], []).append((sk["start"], sk["end"]))
+    cache: dict[str, list[str] | None] = {}
+
+    def read(rel: str) -> list[str] | None:
+        if rel not in cache:
+            cache[rel] = atlas_unit.read_lines(root, rel) if (root / rel).is_file() else None
+        return cache[rel]
+
+    def dead(rel: str, line: int) -> bool:
+        return any(a <= line <= b for a, b in skipped.get(rel, []))
+
+    return read, dead
+
+
+def cmd_plan_surface(args: argparse.Namespace) -> int:
+    """名前の分母（公開 API・設定項目など）を固定し、漏れなく述べる単位を作る（#151）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    working_run(repo, load_state(repo))
+    model = atlas_plan.load_model(repo)
+    try:
+        text = Path(args.list).read_text(encoding="utf-8") if args.list else playbook_surface(cfg)
+        kinds = atlas_surface.parse(text)
+    except atlas_surface.SurfaceError as e:
+        raise InputError(str(e)) from e
+    if not kinds:
+        raise InputError("分母の一覧に宣言（decl）がありません")
+    if args.per_unit < 1:
+        raise InputError("--per-unit は 1 以上にしてください")
+    views = [(view, *view_reader(repo, view, source_dir(cfg))) for view in dict.fromkeys(args.view)]
+    conventions = "01-plan/rules/conventions.md"
+    prefix = [conventions] if (repo / conventions).is_file() else []
+    # 全部を作れてから、前の分母と単位を入れ替える（途中で失敗しても、いまの計画を壊さない）
+    files: dict[str, str] = {}
+    recorded: dict[str, dict] = {}
+    report: list[str] = []
+    shown = ", ".join(v[0] for v in views)
+    for kind, rows in sorted(kinds.items()):
+        tsv = atlas_surface.to_tsv(kind, rows)
+        files[f"{atlas_surface.SURFACE_DIR}/{kind}.tsv"] = tsv
+        count = len(atlas_surface.names(rows))
+        # 正本に入れるので、計画の承認が分母にも付く
+        recorded[kind] = {
+            "from": "list" if args.list else "playbook",
+            "names": count,
+            "sha256": atlas_surface.digest(tsv),
+        }
+        units: list[dict] = []
+        hidden = atlas_surface.names(rows)
+        for i, (view, read, dead) in enumerate(views):  # 2 つ目以降のビューは、前のビューで見えない名前だけを受け持つ
+            made, hidden = atlas_surface.build_units(
+                kind,
+                [r for r in rows if r["name"] in hidden],
+                read,
+                dead,
+                lambda rel: atlas_plan.partition_of(rel, model["partitions"]),
+                view,
+                prefix,
+                args.per_unit,
+                f"{view}-" if i else "",
+            )
+            units += made
+        for spec in units:
+            path = f"{atlas_plan.UNITS_DIR}/{atlas_unit.slug(spec['unit'])}.json"
+            if path in files:
+                raise InputError(f"単位のファイル名が重なります（パスの記号だけが違うヘッダ）: {spec['unit']}")
+            files[path] = json.dumps(spec, ensure_ascii=False, indent=1) + "\n"
+        report.append(f"surface {kind}: 名前 {count}・単位 {len(units)}・構成 {shown} で見えない名前 {len(hidden)}")
+        if hidden:
+            report.append(f"  見えない名前（--view を足して別の構成で述べるか、ADR で外す）: {', '.join(hidden)}")
+    if not (repo / atlas_surface.PROMPT_FILE).is_file():
+        files[atlas_surface.PROMPT_FILE] = atlas_surface.DEFAULT_PROMPT
+    # 前に作ったものを除くのは、この命令が作ったものだけ（ほかの種類の単位には触れない）
+    for path in (repo / atlas_plan.UNITS_DIR).glob("*.json"):
+        if json.loads(path.read_text(encoding="utf-8")).get("type") == atlas_surface.UNIT_TYPE:
+            path.unlink()
+    for path in (repo / atlas_surface.SURFACE_DIR).glob("*.tsv"):
+        path.unlink()
+    for rel, body in files.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(body, encoding="utf-8", newline="\n")
+    model["surface"] = recorded
+    model["units"] = planned_units(repo)
+    atlas_plan.write_model(repo, model)
+    print("\n".join(report))
+    return 0
+
+
+def check_surface_drift(repo: Path, cfg: dict[str, str]) -> None:
+    """知識を作る走行の前に、Playbook から作った名前の分母が、いまの断面の一覧と同じか（#151）。
+
+    分母と単位は行番号を固定しているので、断面が進んだら、増えた名前は数えられず、ずれた宣言は根拠に引けない。
+    """
+    if not (repo / atlas_plan.PLAN_MODEL).is_file():
+        return
+    recorded = atlas_plan.load_model(repo).get("surface") or {}
+    if not any(m.get("from") == "playbook" for m in recorded.values()):
+        return
+    try:
+        now = atlas_surface.parse(playbook_surface(cfg))
+    except atlas_surface.SurfaceError as e:
+        raise InputError(str(e)) from e
+    digests = {k: atlas_surface.digest(atlas_surface.to_tsv(k, rows)) for k, rows in now.items()}
+    if digests != {k: m.get("sha256") for k, m in recorded.items()}:
+        raise InputError(
+            "名前の分母（公開 API・設定項目など）が、いまの断面の一覧と違います。"
+            "plan の走行で plan surface を作り直し、承認してから始めてください"
+        )
+
+
+def surface_problems(repo: Path, facts: list[dict]) -> list[str]:
+    """G-SURFACE: 計画に固定した名前の分母（#151）。計画に分母が無ければ調べない。"""
+    if not (repo / atlas_plan.PLAN_MODEL).is_file():
+        return []
+    recorded = atlas_plan.load_model(repo).get("surface") or {}
+    # 分母を変えられるのは承認のある plan の走行だけ。知識を作る走行の中で作り直した分母は使わない
+    rel = f"{ATLAS_DIR}/{atlas_plan.PLAN_MODEL}"
+    main = mainline(load_config(repo))
+    if git_ok(repo, "cat-file", "-e", f"{main}:{rel}"):
+        approved = json.loads(git(repo, "show", f"{main}:{rel}")).get("surface") or {}
+        if approved != recorded:
+            return [
+                "名前の分母が、本線の承認した計画と違います（G-SURFACE）: "
+                "plan の走行で plan surface を作り直して承認する"
+            ]
+    decisions = repo / DECISIONS_FILE
+    drops, _ = adr_drops(decisions.read_text(encoding="utf-8") if decisions.is_file() else "")
+    return capped(atlas_surface.problems(repo, facts, recorded, drops), "G-SURFACE")
+
+
 def churn_counts(source: Path, commit: str, commits: int) -> dict[str, int]:
     """変化: 断面から遡って直近 commits 個のコミットでの変更回数（git でなければ空。他の選び方に配分し直す）。"""
     if commits <= 0 or not git_ok(source, "rev-parse", "HEAD"):
@@ -4372,6 +4540,7 @@ def denominator(repo: Path, cfg: dict[str, str]) -> dict:
     """走行の分母: 構成・区画・単位の名前（減ったら ADR を求める）と、Playbook の数（記録だけ）。"""
     partitions: list[str] = []
     superseded: dict[str, list[str]] = {}
+    surface: list[str] = []
     if (repo / atlas_plan.PLAN_MODEL).is_file():
         try:
             model = atlas_plan.load_model(repo)
@@ -4379,11 +4548,16 @@ def denominator(repo: Path, cfg: dict[str, str]) -> dict:
             model = {}
         partitions = sorted(p["id"] for p in model.get("partitions", []))
         superseded = {s["id"]: list(s.get("superseded_by", [])) for s in model.get("superseded_partitions", [])}
+        kinds = atlas_surface.load(repo) if model.get("surface") else {}
+        surface = [f"{kind}/{name}" for kind, rows in sorted(kinds.items()) for name in atlas_surface.names(rows)]
     record: dict[str, object] = {
         "configurations": lock_configs(repo),
         "partitions": partitions,
-        "units": planned_units(repo),
+        # 名前の分母から作った単位は、分け方が変わるだけで名前が変わる。減ったかは名前（surface）で見る（#151）
+        "units": sorted(set(planned_units(repo)) - atlas_surface.unit_names(repo / atlas_plan.UNITS_DIR)),
     }
+    if surface:
+        record["surface"] = surface
     if superseded:
         record["partition_superseded"] = dict(sorted(superseded.items()))  # 分けた区画は減ったと数えない（#23）
     if cfg.get("ATLAS_PLAYBOOK"):
@@ -4438,8 +4612,9 @@ def adr_drops(text: str) -> tuple[set[str], list[str]]:
             if m:
                 numbers.append(int(m.group(1)))
             continue
-        if in_adr and "分母から外す" in line:
-            found = ADR_DROP_RE.findall(line.split("分母から外す", 1)[1])
+        drop_line = ADR_DROP_LINE_RE.search(line) if in_adr else None  # 文の中の「分母から外す」は項目の行ではない
+        if drop_line:
+            found = ADR_DROP_RE.findall(line[drop_line.end() :])
             if not found:
                 problems.append(f"{DECISIONS_FILE}:{n}: 分母から外す項目を 種類:名前 で書いてください")
             drops |= {f"{k}:{v}" for k, v in found}
@@ -4482,7 +4657,10 @@ def adr_problems(repo: Path, cfg: dict[str, str], branch: str) -> list[str]:
     decisions = repo / DECISIONS_FILE
     drops, problems = adr_drops(decisions.read_text(encoding="utf-8") if decisions.is_file() else "")
     for kind, name in denominator_drops(before, now):
-        if f"{kind}:{name}" not in drops:
+        excused = f"{kind}:{name}" in drops
+        if kind == "surface":
+            excused = atlas_surface.dropped(*name.split("/", 1), set(), drops)
+        if not excused:
             problems.append(
                 f"分母から {kind}:{name} が減りましたが ADR がありません（前の走行 {prev_id}。{DECISIONS_FILE}）"
             )
@@ -4801,6 +4979,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
                 f"構成が複数ありますが {PRESENCE_FILE} がありません（G-PRESENCE）。atlas_view.py presence で作って"
                 "コミットする（構成で変わる行が無い対象なら、files が空になる）"
             )
+        problems += surface_problems(repo, facts)  # 書かなかった名前は、書いた主張の検査では見つからない（#151）
     return problems
 
 
@@ -5608,6 +5787,18 @@ def build_parser() -> argparse.ArgumentParser:
     with_repo(pls.add_parser("sync-units", help="単位の一覧を 01-plan/units に合わせる")).set_defaults(
         func=cmd_plan_sync_units
     )
+    pf = with_repo(pls.add_parser("surface", help="公開 API・設定項目などの名前の分母を固定し、単位を作る（#151）"))
+    pf.add_argument(
+        "--view",
+        action="append",
+        required=True,
+        help="単位が読む構成ビューの名前（繰り返せる。2 つ目以降は、前のビューで見えない名前だけを受け持つ）",
+    )
+    pf.add_argument(
+        "--list", help="分母の一覧（種類・名前・path:行・decl|def のタブ区切り）。既定は Playbook の list-surface"
+    )
+    pf.add_argument("--per-unit", type=int, default=atlas_surface.PER_UNIT, help="1 単位で述べる名前の数")
+    pf.set_defaults(func=cmd_plan_surface)
     ps = with_repo(pls.add_parser("sample", help="観点サンプリング（決定的）"))
     ps.add_argument("--graph", required=True)
     ps.add_argument("--seed", type=int, default=0)

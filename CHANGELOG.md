@@ -18,6 +18,16 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 - The verifier is given the unit's configuration (#34): the view, presence, the lock entry and the lines that
   configuration does not compile, plus the reasons of the previous rejection. With `ATLAS_VERIFY_RECHECK=impact`
   (default for new installs) a pass on a unit with high-impact claims is confirmed by a second check of those claims.
+- Surface denominators for the investigation workflow (#151): `atlas_run.py plan surface --view <config>` fixes the
+  names that must each be described (public API, settings) in `01-plan/surface/<kind>.tsv`, from the Playbook's new
+  optional `list-surface` or a `--list` file, and plans `surface` units of up to 20 names with their declarations and
+  definitions. Stage 1 rejects a unit whose claims leave out or abbreviate a name, do not cite a line where it appears,
+  or list more than six names in one claim, and hands the missing names to the retry. The final gate `G-SURFACE`
+  fails for every name that no cited fact mentions unless an ADR drops it (`surface:<kind>/<name glob>` or
+  `surface:<kind>@<path glob>`). The denominator can change only in an approved plan run, a name that disappears from
+  it needs an ADR, and `start explore` / `start update` refuse to begin when the Playbook's listing of the current
+  snapshot no longer matches it. `approve-plan` warns when a plan has no surface denominator. The c-cpp Playbook lists
+  functions, function-like macros and, with `OPTION_ENUM`, the enumerators of an options enum.
 - S0 pilot of #34 on mimalloc (`bench/s0-mimalloc/`, report in `docs/evaluations/2026-12-21-s0-mimalloc.md`):
   the investigation workflow ran end to end on 78 units (1,105 facts, 77 units verified), with the steps,
   the unit builder and a scorer that checks the knowledge against reference documents held out of the snapshot.
@@ -262,6 +272,8 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 - `units pending --plan` accepts the folder of unit definitions; a run can be started again on the same day after an
   abandoned or merged one (`-2` is appended); a `finish` that fails its gate leaves no commit; `upgrade-tool` reports
   and records the version with its commit (`0.1.0+<commit>`); `verify` in a shard writes only inside the shard (#34).
+- An ADR sentence that merely mentions 「分母から外す」 (for example in its decision line) is no longer read as a
+  malformed list of dropped items; only the `**分母から外す**:` line is (#151).
 - Found on the mimalloc S0 pilot (#34): `G-NEVER-BUILT` is checked only when a knowledge run (explore, update,
   audit) finishes; units read the view at the same place `atlas_view.py build --materialize` writes it;
   `units order` puts dependencies first; graphify no longer calls an LLM unless `GRAPHIFY_BACKEND` is set, and a
