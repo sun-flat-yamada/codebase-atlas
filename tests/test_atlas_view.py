@@ -20,6 +20,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import atlas_run  # noqa: E402
 import atlas_view  # noqa: E402
 
 # 引数のファイル名で、出力と終了コードを決める偽の pp-trace（環境変数 FAKE_PP に JSON で渡す）。
@@ -116,6 +117,9 @@ class FakeCase(unittest.TestCase):
         out = self.root / "views"
         atlas_view.write(out / "cfg-a", self.run_build(self.PLAN), self.src, materialize=True)
         view = (out / "cfg-a" / "view" / "a.c").read_text(encoding="utf-8").splitlines()
+        # 調査ランナーが読む置き場と同じ（atlas_run.view_dir。#34 S0 で食い違っていた）
+        with mock.patch.object(atlas_run, "views_root", return_value=out):
+            self.assertTrue((atlas_run.view_dir(self.root, "cfg-a") / "a.c").is_file())
         self.assertEqual(view, ['#include "h.h"', "#ifdef A", "int a;", "#else", "", "#endif", "int all;"])
         plan_b = {"a.c": {"enter": ["$S/h.h"], "ranges": [["$S/a.c", 2, 4]]}, "b.c": {"enter": ["$S/h.h"]}, "bad.c": {}}
         atlas_view.write(out / "cfg-b", self.run_build(plan_b), self.src, materialize=False)

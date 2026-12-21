@@ -2602,6 +2602,15 @@ def views_root(repo: Path) -> Path:
     return state_path(repo).parent / "atlas-work" / "views"
 
 
+def view_dir(repo: Path, name: str) -> Path:
+    """構成 name の構成ビュー本体（atlas_view.py build --materialize が views/<構成>/view/ に作る写し）。
+
+    views/<構成>/ の直下は skipped.json などの記録で、原典と同じ相対パスのファイルは view/ の下にある（#34 S0 で、
+    読む側が views/<構成>/<パス> を見ていて合わなかった）。
+    """
+    return views_root(repo) / name / "view"
+
+
 def unit_view_root(repo: Path, spec: dict, source: Path) -> Path:
     """単位が読む構成ビュー。view は構成の名前で、置き場はこの機械の views_root（#15。台帳に機械のパスを残さない）。
 
@@ -2611,9 +2620,12 @@ def unit_view_root(repo: Path, spec: dict, source: Path) -> Path:
     if name:
         if not NAME_RE.match(name):
             raise InputError(f"view は構成の名前（英小文字・数字・ハイフン）にしてください: {name}")
-        path = views_root(repo) / name
+        path = view_dir(repo, name)
         if not path.is_dir():
-            raise InputError(f"構成ビュー {name} がこの機械にありません: {path}（構成ビューを作ってから進める）")
+            raise InputError(
+                f"構成ビュー {name} がこの機械にありません: {path}"
+                "（atlas_view.py build --materialize で構成ビューを作ってから進める）"
+            )
         return path
     if spec.get("view_root"):
         return Path(native_path(spec["view_root"])).resolve()
@@ -2889,10 +2901,36 @@ def cmd_units_order(args: argparse.Namespace) -> int:
             prefix = atlas_unit.build_prefix(repo, spec)
         except (atlas_unit.UnitError, json.JSONDecodeError) as e:
             raise InputError(f"{path}: {e}") from e
-        rows.append((atlas_unit.sha256_text(prefix), spec["unit"], path))
-    for prefix_sha, unit, path in sorted(rows):
+        rows.append((atlas_unit.sha256_text(prefix), spec["unit"], path, list(spec.get("depends_on", []))))
+    for prefix_sha, unit, path in dependency_order(rows):
         print(f"{prefix_sha[:12]}\t{unit}\t{path}")
     return 0
+
+
+def dependency_order(rows: list[tuple[str, str, Path, list[str]]]) -> list[tuple[str, str, Path]]:
+    """下位の単位（depends_on）を先に並べ、その中で前置きが同じ単位を続ける（決定的。#17・#34）。
+
+    ask は下位の単位が終わっていないと止まる（prepare_unit）ので、前置きの順だけで並べると帰りがけ順の計画が
+    途中で止まる（#34 S0 で見つけた）。並べる単位の外の依存先は数えない（前の走行で終わったもの）。
+    """
+    names = {r[1] for r in rows}
+    waiting = {r[1]: {d for d in r[3] if d in names and d != r[1]} for r in rows}
+    ready = sorted((r[0], r[1], r[2]) for r in rows if not waiting[r[1]])
+    by_name = {r[1]: (r[0], r[1], r[2]) for r in rows}
+    out: list[tuple[str, str, Path]] = []
+    while ready:
+        row = ready.pop(0)
+        out.append(row)
+        for name, deps in waiting.items():
+            if row[1] in deps:
+                deps.discard(row[1])
+                if not deps:
+                    ready.append(by_name[name])
+                    ready.sort()
+    if len(out) != len(rows):
+        stuck = sorted(names - {r[1] for r in out})
+        raise InputError(f"下位の単位の依存が輪になっています: {', '.join(stuck[:10])}（計画で 1 つの単位にまとめる）")
+    return out
 
 
 def body_source(body: str, line: int) -> str:
@@ -3826,10 +3864,10 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
         for ref in f.get("refs", []):
             view = str(f.get("view", "") or "")
             if view and NAME_RE.match(view):  # 構成の名前: この機械の構成ビューで読む（#15）
-                if not (views_root(repo) / view).is_dir():
+                if not view_dir(repo, view).is_dir():
                     missing_views.add(view)
                     continue
-                path = views_root(repo) / view / ref["path"]
+                path = view_dir(repo, view) / ref["path"]
                 text = atlas_unit.inspect_source(path.read_bytes(), rel=ref["path"]) if path.is_file() else None
             elif view:  # 前の書き方（機械のパス）
                 path = Path(view) / ref["path"]
@@ -3894,7 +3932,10 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
             problems.append(f"判断待ちが {len(open_)} 件残っています（queue list で確かめる）")
     if layer == "finish":
         problems += adr_problems(repo, cfg, branch)  # 分母を黙って縮めない（#44）
-        problems += never_built_problems(repo, facts)  # どの構成でも通らない範囲を黙って捨てない（#140）
+    if layer == "finish" and run.get("kind") in ("explore", "update", "audit"):
+        # どの構成でも通らない範囲を黙って捨てない（#140）。ナレッジを作る走行だけで見る: setup・plan の走行は
+        # まだ事実を作らないので、ここで求めると構成を確定した直後に全範囲の ADR を書かせることになる（#34 S0）。
+        problems += never_built_problems(repo, facts)
     return problems
 
 
