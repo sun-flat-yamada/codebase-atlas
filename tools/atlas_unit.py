@@ -611,8 +611,11 @@ def stage1_problems(output: object, spec: dict, included: list[dict], view_root:
     for i, claim in enumerate(output.get("claims", [])):
         impact = claim_impact(claim)
         if impact and not str(claim.get("scope", "")).strip():
+            # 文から拾ったときは拾った語を示す。示さないと、やり直しで別の主張の同じ語に引っかかり続ける（#34 S0）
+            hit = "" if claim.get("impact") else IMPACT_PATTERNS[impact].search(str(claim.get("text", "")))
+            word = f"。文の「{hit.group(0)}」で判定" if hit else ""
             problems.append(
-                f"claims[{i}]: 高影響の主張（{IMPACT_LABEL[impact]}）に検証範囲（scope）がありません。"
+                f"claims[{i}]: 高影響の主張（{IMPACT_LABEL[impact]}{word}）に検証範囲（scope）がありません。"
                 "どこまで確かめたかを書くか、言い切らない文にする（IV-1）"
             )
         for ref in claim.get("source_refs", []):
