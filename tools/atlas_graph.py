@@ -445,7 +445,7 @@ def render_inventory(graph: Graph, depth: int, exclude: re.Pattern | None, build
 
 def list_source_files(source: Path, exclude: re.Pattern | None) -> list[str]:
     """解析対象のファイル一覧（相対パス）。git なら追跡中のファイル、そうでなければ隠しディレクトリを除いて走査する。"""
-    tracked = _git(source, "ls-files", "-z")
+    tracked = _git(source, "ls-files", "-z") if in_work_tree(source) else None
     if tracked is not None:
         files = [normalize_path(f) for f in tracked.split("\0") if f]
     else:
@@ -501,7 +501,18 @@ def _git(source: Path, *argv: str) -> str | None:
     return r.stdout.strip()
 
 
+def in_work_tree(source: Path) -> bool:
+    """git の作業ツリーの中か。.git の中（調査ランナーの断面の写し atlas-work/source/ など）は作業ツリーではない。
+
+    .git の中でも rev-parse HEAD と ls-files は外側のリポジトリに答えてしまう。そのまま使うと、断面の写しの
+    source_commit が外側の HEAD になり、ファイル一覧に外側の codebase-atlas/ が混ざる（#34 S0 で見つけた）。
+    """
+    return _git(source, "rev-parse", "--is-inside-work-tree") == "true"
+
+
 def source_state(source: Path) -> tuple[str, bool | None]:
+    if not in_work_tree(source):
+        return "not-a-git-repository", None
     commit = _git(source, "rev-parse", "HEAD")
     if commit is None:
         return "not-a-git-repository", None
@@ -532,6 +543,19 @@ def split_command(value: str) -> list[str]:
     if Path(value).is_file():
         return [value]
     return shlex.split(value, posix=os.name != "nt")
+
+
+def graphify_env() -> dict[str, str]:
+    """graphify に渡す環境。LLM の後段（コミュニティの名付けなど）は既定で切る（GRAPHIFY_BACKEND=none）。
+
+    graphify は API キーが無いと `claude -p` を呼んでコミュニティに名前を付ける。コードグラフは決定的な数え方で、
+    LLM に送る文脈は調査ランナーが秘密情報を伏せてから送る（#27）ので、ここから黙って送らない（#34 S0 で見つけた）。
+    使いたい人は GRAPHIFY_BACKEND を明示して渡す。
+    """
+    env = dict(os.environ)
+    if not env.get("GRAPHIFY_BACKEND", "").strip():
+        env["GRAPHIFY_BACKEND"] = "none"
+    return env
 
 
 def find_graphify(explicit: str | None) -> list[str]:
@@ -613,13 +637,14 @@ def cmd_build(args: argparse.Namespace) -> int:
     graphify = find_graphify(args.graphify)
 
     before = source_fingerprint(source)
+    env = graphify_env()
     extract = [*graphify, "extract", str(source), "--code-only", "--out", str(out)]
     print("$ " + " ".join(extract), flush=True)
-    subprocess.run(extract, check=True)
+    subprocess.run(extract, check=True, env=env)
     if not args.no_report:
         report = [*graphify, "cluster-only", str(out)]
         print("$ " + " ".join(report), flush=True)
-        subprocess.run(report, check=True, cwd=str(out))
+        subprocess.run(report, check=True, cwd=str(out), env=env)
     after = source_fingerprint(source)
     if before != after:
         raise InputError("解析の前後で解析対象の状態が変わりました。解析対象を変更しない前提が崩れています")
@@ -633,6 +658,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         "tool": "graphify",
         "graphify_version": version,
         "mode": "code-only",
+        "llm_backend": env["GRAPHIFY_BACKEND"],
         "source_path": str(source),
         "source_commit": after[0],
         "source_dirty": after[1],
