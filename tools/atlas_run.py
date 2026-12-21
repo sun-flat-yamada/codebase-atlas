@@ -2788,7 +2788,10 @@ def cmd_ask(args: argparse.Namespace) -> int:
             return 0
         extra = ["--append-system-prompt-file", str(ctx["prefix_path"])]
         extra += ["--json-schema", atlas_unit.canonical(atlas_unit.ITEM_SCHEMA)]
-        prompt = (prompt + "\n\n" if prompt else "") + ctx["body"] + retry_feedback(all_unit_records(repo, unit))
+        # 理由は検証役（LLM）の文で、コードの行を引くことがある。本文と同じく秘密を伏せてから足す（#27）
+        feedback = retry_feedback(all_unit_records(repo, unit))
+        feedback, _ = atlas_unit.redact(feedback, scan_text(cfg, feedback))
+        prompt = (prompt + "\n\n" if prompt else "") + ctx["body"] + feedback
     else:
         prompt, red = atlas_unit.redact(prompt, scan_text(cfg, prompt))  # 秘密は伏せてから送る（#27）
         ctx = {"meta": {"redactions": red}} if red else {}
@@ -2906,6 +2909,9 @@ def retry_feedback(records: list[dict]) -> str:
     elif status == "rejected":
         # 検証役の差し戻しも同じ: 理由を渡さないと、同じ言い過ぎを繰り返して保留になる（#34 S0）
         heading = "前の出力を検証役が差し戻した理由（直して出し直す）"
+    elif status == "held":
+        # 保留を人が「作り直す」に決めた後の --redo。保留の理由（最後の誤り）を渡す
+        heading = "前の出力が保留になった理由（直して出し直す）"
     else:
         return ""
     reasons = [r.strip() for r in str(records[-1]["error"]).split("; ") if r.strip()]
@@ -2935,6 +2941,9 @@ def dependency_order(rows: list[tuple[str, str, Path, list[str]]]) -> list[tuple
     途中で止まる（#34 S0 で見つけた）。並べる単位の外の依存先は数えない（前の走行で終わったもの）。
     """
     names = {r[1] for r in rows}
+    if len(names) != len(rows):
+        dup = sorted(n for n, k in Counter(r[1] for r in rows).items() if k > 1)
+        raise InputError(f"同じ名前の単位が複数あります: {', '.join(dup[:10])}")
     waiting = {r[1]: {d for d in r[3] if d in names and d != r[1]} for r in rows}
     ready = sorted((r[0], r[1], r[2]) for r in rows if not waiting[r[1]])
     by_name = {r[1]: (r[0], r[1], r[2]) for r in rows}
