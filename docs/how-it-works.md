@@ -270,6 +270,7 @@ tier を撤去しても、**層（layer）＝何を書いた文書か**と**深�
 #       oracle-plsql（Oracle の PL/SQL のパッケージ・トリガー・表。アプリ側の Playbook と --playbook を並べて併用する）
 #       vb6（Visual Basic 6.0 のフォーム・モジュール + ADO / DAO。VBA から書き出したフォームを含む）
 #       angular-typescript（TypeScript + Angular 2〜21 の SPA。Angular CLI / Nx。サーバー側の Playbook と併用できる）
+#       c-cpp（C・C++ のライブラリとアプリケーション。CMake と構成ごとの compile_commands.json。構成ビューと組み合わせる）
 ```
 
 **これは今回の改修でいちばん構造的な追加**なので、なぜ必要かを説明する。

@@ -1,0 +1,357 @@
+#!/bin/bash
+# =============================================================================
+# gate-snippets.sh — 列挙コマンド（c-cpp / GP-105）
+# =============================================================================
+#
+# gates.sh・調査ワークフロー（atlas_run.py）が「独立ソースの実数」を得るために呼ぶ。数え方はスタック依存なので
+# コマンド本体をここに分離する（gates.sh 本体はスタック非依存に保つ）。
+#
+# 使い方: bash gate-snippets.sh <subcommand> <source-path>
+#   ep | bnd | mod | tu   → 数値 1 行を出力（数えられない場合は "unknown"）
+#   list-ep               → 公開ヘッダの関数の宣言・定義（path:行<TAB>名前<TAB>decl|def）
+#   ep-export             → 公開の印（EXPORT_MACRO）の付いた関数の宣言の名前の数（経路B。EXPORT_MACRO が無ければ unknown）
+#   ep-diff               → 公開 API の 2 経路（公開ヘッダにある関数 / 公開の印の付いた関数）の名前の差分
+#   list-bnd              → 外部のヘッダ（`#include <...>`）の取り込み（path:行<TAB>ヘッダ）
+#   bnd-diff              → 外部のヘッダの 2 経路（`<>` で取り込む名前 / 断面の中に同じ名前のファイルが無い取り込み）の差分
+#   list-mod              → ビルドの定義に書かれたターゲット（path:行<TAB>名前<TAB>種類）
+#   mod-cc                → compile_commands.json に翻訳単位を持つターゲットの数（経路B。CMake の生成物の置き場から読む）
+#   mod-diff              → ターゲットの 2 経路（ビルドの定義 / compile_commands.json）の名前の差分
+#   list-tu               → compile_commands.json の翻訳単位のファイル（重複を除く。断面からの相対）
+#   public-headers        → 公開ヘッダと判定したファイル（PUBLIC_HEADERS か、CMake の install(FILES …)）
+#   stack                 → ビルドの仕組み・言語・ファイル数（Phase 0 の確認用）
+#   scope                 → ディレクトリごとの C・C++ のファイル数（同梱ライブラリ・生成物を見つけて SCAN_EXCLUDE を決める）
+#   idents-function | idents-target | idents-table → 識別子の抽出（G-IDENT 用。出典の綴りで出す）
+#
+# 環境変数（未設定なら生成先の 00-ingestion/gate-config.env の同名の行を読む。Phase 4 の再実行で付け忘れないように。
+# 調査ワークフローでは atlas.config.env の PLAYBOOK_<名前> で渡す）:
+#   SCAN_EXCLUDE      : 走査から外すパスの POSIX ERE（`./` 始まりの相対パスに当てる。例: '^\./(third_party|vendor)/'）
+#   PUBLIC_HEADERS    : 公開ヘッダのパスの POSIX ERE（未設定なら CMake の install(FILES …) に書かれたヘッダ。
+#                       それも無ければ '^\./include/'）
+#   EXPORT_MACRO      : 公開の印のマクロ名（例: MYLIB_API・mi_decl_export）。未設定なら ep-export は unknown
+#   COMPILE_COMMANDS  : 構成の compile_commands.json（ファイルかディレクトリ。断面からの相対か絶対パス）。
+#                       未設定なら断面直下と build/ の compile_commands.json を探す
+#
+# 実測検証（2026-12-21）: mimalloc（microsoft/mimalloc。C11・CMake）の 2 つの構成
+#   ── Release（単一の翻訳単位 src/static.c がほかの .c を #include する）と Debug＋MI_SECURE（ファイルごとの翻訳単位）。
+#   値は enumeration.md の実行記録を参照。
+#
+# 【前提】走査はすべて LC_ALL=C のバイト列で行う。ビルドの置き場（build・out・cmake-build-*・_deps）と .git は見ない。
+#   宣言の読み取りは字句を軽く読むだけで、プリプロセッサは通さない（`#if` の両側を数える。構成ごとの違いは構成ビューで見る）。
+#
+# 【重要】このスクリプト自体の正しさを検証すること（GP-6（ゲートのコマンド自体を検証する））。
+#   件数が期待と桁違いなら、データを疑う前にコマンドを疑う。
+# =============================================================================
+set -uo pipefail
+export LC_ALL=C
+
+SUB="${1:-}"
+SELF="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")"
+SRC="${2:-}"
+[ -n "$SRC" ] && [ -d "$SRC" ] || { echo "unknown"; exit 0; }
+# 【シンボリックリンクを物理パスに解決する】find は引数のリンクを辿らない（他の Playbook と同じ対処）。
+SRC="$(CDPATH= cd -- "$SRC" 2>/dev/null && pwd -P)" || { echo "unknown"; exit 0; }
+[ -n "$SRC" ] || { echo "unknown"; exit 0; }
+
+# gate-config.env から値だけを取り出す（source しない。引用符つき・export つき・行末コメントつき・CRLF のどれでも。最後の行が勝つ）
+cfg_get() { # $1 = キー
+  local gc
+  gc="$(dirname -- "$SELF")/../00-ingestion/gate-config.env"
+  [ -f "$gc" ] || return 0
+  tr -d '\r' < "$gc" | awk -v q="'" -v key="$1" '
+    $0 ~ "^[ \t]*(export[ \t]+)?" key "=" {
+      v = $0; sub("^[ \t]*(export[ \t]+)?" key "=", "", v); c = substr(v, 1, 1)
+      if (c == q || c == "\"") { v = substr(v, 2); i = index(v, c); if (i > 0) v = substr(v, 1, i - 1) }
+      else sub(/[ \t#].*$/, "", v)
+      last = v }
+    END { printf "%s", last }'
+}
+for _k in SCAN_EXCLUDE PUBLIC_HEADERS EXPORT_MACRO COMPILE_COMMANDS; do
+  eval "[ -n \"\${$_k+x}\" ] || $_k=\"\$(cfg_get $_k)\""
+done
+export SCAN_EXCLUDE="${SCAN_EXCLUDE:-}" PUBLIC_HEADERS="${PUBLIC_HEADERS:-}" EXPORT_MACRO="${EXPORT_MACRO:-}"
+export COMPILE_COMMANDS="${COMPILE_COMMANDS:-}"
+
+TMPD="$(mktemp -d)" || { echo "unknown"; exit 0; }
+trap 'rm -rf "$TMPD"' EXIT
+# 出力のパスは解析対象からの相対（`./` 始まり）にする。引用（path:line）にそのまま使えるように。
+cd "$SRC" || { echo "unknown"; exit 0; }
+
+# 走査対象のファイル一覧（1 行 1 パス）。ビルドの置き場と SCAN_EXCLUDE を外す。
+list_files() { # $1 = headers | sources | all
+  local pat
+  case "$1" in
+    headers) pat='\.(h|hh|hpp|hxx|h\+\+|inl|ipp|tcc)$' ;;
+    sources) pat='\.(c|cc|cpp|cxx|c\+\+|m|mm)$' ;;
+    *) pat='\.(h|hh|hpp|hxx|h\+\+|inl|ipp|tcc|c|cc|cpp|cxx|c\+\+|m|mm)$' ;;
+  esac
+  find . \( -name .git -o -name build -o -name 'build-*' -o -name out -o -name 'cmake-build-*' -o -name _deps \
+            -o -name node_modules \) -prune -o -type f -print 2>/dev/null \
+    | grep -E "$pat" \
+    | sort \
+    | { if [ -n "$SCAN_EXCLUDE" ]; then grep -vE -- "$SCAN_EXCLUDE" || true; else cat; fi; }
+}
+
+# ファイル単位の関数の宣言・定義（ファイルの外側の段だけ）: stdin = ファイル一覧 → path:行<TAB>名前<TAB>decl|def<TAB>文
+# 字句を軽く読む: 注釈・文字列・プリプロセッサの行（継続行を含む）を除き、`;` か `{` までを 1 つの文にする。
+# 名前は、文の中で最初に `(` が続く語（前に型などの語があるもの）。`(名前)(…)`（マクロ避けの括弧。落とし穴 6）と C++ の operator
+# （落とし穴 8）も読む。#if は評価しない（両側を読む。落とし穴 12）。
+# extern "C" { と namespace { の中はファイルの外側の段として読む。
+decls() {
+  local f
+  while IFS= read -r f; do
+    awk -v path="$f" '
+function flush(endch,   s, i, c, d, name, word, seen, rest) {
+  s = stmt; gsub(/[ \t]+/, " ", s)
+  if (s ~ /^ *$/) { stmt = ""; return }
+  if (s ~ /^ *(typedef|using|static_assert|_Static_assert|friend|template *<)/) { stmt = ""; return }
+  d = 0; name = ""; word = ""; seen = 0
+  for (i = 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (c ~ /[A-Za-z0-9_~:]/) { word = word c; continue }
+    if (d == 0 && word == "operator") {
+      rest = substr(s, i); match(rest, /^ *(\(\)|[^(]+)/)
+      name = "operator" substr(rest, 1, RLENGTH); gsub(/ /, "", name); break
+    }
+    if (c == "(") {
+      if (d == 0 && word == "" && seen && match(substr(s, i), /^\( *[A-Za-z_][A-Za-z0-9_]* *\) *\(/)) {
+        name = substr(s, i + 1, RLENGTH); sub(/^ */, "", name); sub(/[ )].*$/, "", name); break
+      }
+      if (d == 0 && word != "" && seen && word !~ /^(__attribute__|__declspec|alignas|_Alignas|__pragma|_Pragma|decltype|noexcept|throw|sizeof|__asm__|asm)$/ && word !~ /^[0-9]/) { name = word; break }
+      if (d == 0 && word != "") seen = 1
+      d++; word = ""; continue
+    }
+    if (c == ")") { d--; word = ""; continue }
+    if (c == "=" && d == 0) break
+    if (word != "" && d == 0) seen = 1
+    word = ""
+  }
+  if (name != "" && name !~ /^(if|for|while|switch|return|sizeof|defined)$/) {
+    sub(/^.*::/, "", name)
+    print path ":" sline "\t" name "\t" (endch == "{" ? "def" : "decl") "\t" s
+  }
+  stmt = ""
+}
+BEGIN { depth = 0; stmt = ""; incom = 0; tdepth = 0; cont = 0 }
+{
+  sub(/\r$/, "")
+  line = $0; out = ""; i = 1
+  while (i <= length(line)) {
+    c = substr(line, i, 1); c2 = substr(line, i, 2)
+    if (incom) { if (c2 == "*/") { incom = 0; i += 2 } else i++; continue }
+    if (c2 == "/*") { incom = 1; i += 2; continue }
+    if (c2 == "//") break
+    if (c == "\"" || c == "\047") {
+      q = c; i++
+      while (i <= length(line) && substr(line, i, 1) != q) { if (substr(line, i, 1) == "\\") i++; i++ }
+      out = out q q; i++; continue
+    }
+    out = out c; i++
+  }
+  if (cont) { cont = (out ~ /\\$/); next }
+  if (out ~ /^[ \t]*#/) { cont = (out ~ /\\$/); next }
+  for (j = 1; j <= length(out); j++) {
+    c = substr(out, j, 1)
+    if (depth == 0) {
+      if (stmt !~ /[^ \t]/ && c ~ /[^ \t]/) sline = FNR
+      if (c == ";") { flush(";"); continue }
+      if (c == "{") {
+        t = stmt; gsub(/[ \t]+/, " ", t)
+        if (t ~ /extern *"" *$/ || t ~ /^ *(inline +)?namespace( [A-Za-z_0-9:]*)? *$/) { stmt = ""; tdepth++; continue }
+        if (t ~ /\)[^;]*$/ && t !~ /^ *(struct|class|union|enum)[ {]/ && t !~ /= *$/) flush("{"); else stmt = ""
+        depth++; continue
+      }
+      if (c == "}") { if (tdepth > 0) { tdepth--; stmt = ""; continue } }
+      stmt = stmt c
+    } else {
+      if (c == "{") depth++
+      else if (c == "}") { depth--; if (depth == 0) stmt = "" }
+    }
+  }
+  if (depth == 0 && stmt ~ /[^ \t]/) stmt = stmt " "
+}' "$f"
+  done
+}
+
+# 公開ヘッダ: PUBLIC_HEADERS（ERE）→ CMake の install(FILES …) に書かれたヘッダ → ./include/ の順に決める。
+public_headers() {
+  if [ -n "$PUBLIC_HEADERS" ]; then
+    list_files headers | grep -E -- "$PUBLIC_HEADERS" || true
+    return
+  fi
+  cmake_files | while IFS= read -r cf; do
+    d="$(dirname -- "$cf")"
+    tr -d '\r' < "$cf" | awk '
+      /install[ \t]*\([ \t]*FILES/ { on = 1 }
+      on { print; if ($0 ~ /\)/) on = 0 }' \
+      | grep -oE '[A-Za-z0-9_./${}-]+\.(h|hh|hpp|hxx)' \
+      | grep -v '\$' | while IFS= read -r h; do
+          [ -f "$d/$h" ] && echo "$d/$h"
+        done
+  done | sed 's|/\./|/|g' | sort -u > "$TMPD/pub"
+  if [ -s "$TMPD/pub" ]; then cat "$TMPD/pub"; else list_files headers | grep -E '^\./include/' || true; fi
+}
+
+# CMake の定義ファイル（CMakeLists.txt と *.cmake。ビルドの置き場は除く）
+cmake_files() {
+  find . \( -name .git -o -name build -o -name 'build-*' -o -name out -o -name 'cmake-build-*' -o -name _deps \) -prune \
+      -o -type f \( -name CMakeLists.txt -o -name '*.cmake' \) -print 2>/dev/null | sort \
+    | { if [ -n "$SCAN_EXCLUDE" ]; then grep -vE -- "$SCAN_EXCLUDE" || true; else cat; fi; }
+}
+
+# ビルドの定義に書かれたターゲット: path:行<TAB>名前<TAB>種類（library|executable）
+# IMPORTED・ALIAS・INTERFACE（翻訳単位を持たない）は除く。名前に変数（${…}）があればそのまま出す（展開しない。落とし穴 3）。
+targets_text() {
+  cmake_files | while IFS= read -r cf; do
+    tr -d '\r' < "$cf" | awk -v P="$cf" '
+      { s = $0; sub(/#.*/, "", s) }
+      match(s, /(^|[^A-Za-z0-9_])add_(library|executable)[ \t]*\(/) {
+        kind = (s ~ /add_library/) ? "library" : "executable"
+        rest = substr(s, RSTART + RLENGTH); line = FNR
+        while (rest !~ /\)/ && (getline nxt) > 0) { sub(/#.*/, "", nxt); rest = rest " " nxt }
+        sub(/\).*/, "", rest); n = split(rest, a, /[ \t]+/); name = ""; skip = 0
+        for (k = 1; k <= n; k++) { if (a[k] == "") continue; if (name == "") { name = a[k]; continue }
+          if (a[k] ~ /^(IMPORTED|ALIAS|INTERFACE)$/) skip = 1 }
+        if (name != "" && !skip) print P ":" line "\t" name "\t" kind
+      }'
+  done
+}
+
+# 構成の compile_commands.json を探す
+cc_file() {
+  local c
+  if [ -n "$COMPILE_COMMANDS" ]; then
+    c="$COMPILE_COMMANDS"
+    [ -d "$c" ] && c="$c/compile_commands.json"
+    [ -f "$c" ] && { echo "$c"; return; }
+    return
+  fi
+  for c in ./compile_commands.json ./build/compile_commands.json; do
+    [ -f "$c" ] && { echo "$c"; return; }
+  done
+}
+
+# compile_commands.json の項目: directory<TAB>file<TAB>出力とコマンドをつないだ文字列（1 項目 1 行）
+# JSON を 1 文字ずつ読む（キーの順序・改行の位置・arguments の配列のどれにもよらない）。
+cc_entries() {
+  local c; c="$(cc_file)"; [ -n "$c" ] || return 1
+  tr -d '\r' < "$c" | tr '\n' ' ' | awk '
+    { s = $0; L = length(s); depth = 0; str = 0
+      for (i = 1; i <= L; i++) {
+        ch = substr(s, i, 1)
+        if (str) {
+          if (ch == "\\") { nx = substr(s, i + 1, 1); buf = buf (nx == "/" ? "/" : nx); i++; continue }
+          if (ch == "\"") { str = 0
+            if (expect_key) { key = buf; expect_key = 0 }
+            else if (key == "directory") dir = buf
+            else if (key == "file") file = buf
+            else rest = rest " " buf
+            continue }
+          buf = buf ch; continue }
+        if (ch == "\"") { str = 1; buf = ""; continue }
+        if (ch == "{") { depth++; if (depth == 1) { dir = ""; file = ""; rest = "" } ; expect_key = 1; continue }
+        if (ch == "}") { if (depth == 1) printf "%s\t%s\t%s\n", dir, file, rest; depth--; continue }
+        if (ch == ",") { if (depth == 1 && !inarr) expect_key = 1; continue }
+        if (ch == "[") { if (depth == 1) inarr = 1; continue }
+        if (ch == "]") { inarr = 0; continue }
+        if (ch == ":") continue
+      } }'
+}
+
+# 翻訳単位のファイル（断面の中なら ./ 始まりの相対。外なら絶対パス）。tu は項目の数、list-tu は重複を除いたファイル（落とし穴 1・2）
+cc_files() {
+  cc_entries | awk -F'\t' -v S="$SRC" '{ f = $2; if (f !~ /^\//) f = $1 "/" f
+      while (f ~ /\/\.\//) sub(/\/\.\//, "/", f)
+      while (f ~ /\/[^\/]+\/\.\.\//) sub(/\/[^\/]+\/\.\.\//, "/", f)
+      if (index(f, S "/") == 1) f = "." substr(f, length(S) + 1)
+      print f }'
+}
+
+ep_a() { public_headers | decls | cut -f2 | sort -u; }
+ep_b() {
+  [ -n "$EXPORT_MACRO" ] || return 1
+  list_files all | decls | awk -F'\t' -v M="$EXPORT_MACRO" '{ s = " " $4 " "; if (s ~ ("[^A-Za-z0-9_]" M "[^A-Za-z0-9_]")) print $2 }' | sort -u
+}
+mod_a() { targets_text | cut -f2 | sort -u; }
+mod_b() { cc_entries | grep -oE 'CMakeFiles/[^/ ]+\.dir/' | sed -E 's|CMakeFiles/||; s|\.dir/$||' | sort -u; }
+bnd_list() {
+  list_files all | while IFS= read -r f; do
+    tr -d '\r' < "$f" | awk -v P="$f" 'match($0, /^[ \t]*#[ \t]*include[ \t]*<[^>]+>/) {
+        h = substr($0, RSTART, RLENGTH); sub(/^[^<]*</, "", h); sub(/>$/, "", h); print P ":" FNR "\t" h }'
+  done
+}
+# 経路B: 書き方（<> か ""）によらず、断面の中に同じ名前のファイルが無い取り込み（＝外から来るヘッダ）の名前（落とし穴 11）
+bnd_b() {
+  list_files all | sed 's|^\./||' > "$TMPD/tree"
+  list_files all | while IFS= read -r f; do
+    tr -d '\r' < "$f" | awk 'match($0, /^[ \t]*#[ \t]*include[ \t]*[<"][^>"]+[>"]/) {
+        h = substr($0, RSTART, RLENGTH); sub(/^[^<"]*[<"]/, "", h); sub(/[>"]$/, "", h)
+        while (h ~ /^\.\.?\//) sub(/^\.\.?\//, "", h)   # 相対の ../ は外して名前の末尾で比べる
+        print h }'
+  done | sort -u | awk 'FILENAME == T { have[$0] = 1; n = split($0, p, "/"); for (i = 1; i <= n; i++) {
+        s = p[i]; for (j = i + 1; j <= n; j++) s = s "/" p[j]; have[s] = 1 } ; next }
+      !($0 in have) { print }' T="$TMPD/tree" "$TMPD/tree" -
+}
+count() { awk 'END { print (NR ? NR : "unknown") }'; }
+
+case "$SUB" in
+  ep) ep_a | count ;;
+  list-ep) public_headers | decls | cut -f1-3 ;;
+  ep-export) { ep_b || true; } | count ;;
+  ep-diff)
+    ep_a > "$TMPD/a"
+    if ep_b > "$TMPD/b"; then
+      echo "## 経路A（公開ヘッダ）のみ"; comm -23 "$TMPD/a" "$TMPD/b"
+      echo "## 経路B（公開の印 ${EXPORT_MACRO}）のみ"; comm -13 "$TMPD/a" "$TMPD/b"
+    else
+      echo "unknown（EXPORT_MACRO が未設定）"
+    fi
+    ;;
+  bnd) bnd_list | cut -f2 | sort -u | count ;;
+  list-bnd) bnd_list ;;
+  bnd-diff)
+    bnd_list | cut -f2 | sort -u > "$TMPD/a"; bnd_b > "$TMPD/b"
+    echo "## 経路A（<> で取り込む）のみ"; comm -23 "$TMPD/a" "$TMPD/b"
+    echo "## 経路B（断面の中に無い）のみ"; comm -13 "$TMPD/a" "$TMPD/b"
+    ;;
+  mod) mod_a | count ;;
+  list-mod) targets_text ;;
+  mod-cc) { mod_b || true; } | count ;;
+  mod-diff)
+    mod_a > "$TMPD/a"; mod_b > "$TMPD/b" || true
+    if [ -s "$TMPD/b" ]; then
+      echo "## 経路A（ビルドの定義）のみ"; comm -23 "$TMPD/a" "$TMPD/b"
+      echo "## 経路B（compile_commands.json）のみ"; comm -13 "$TMPD/a" "$TMPD/b"
+    else
+      echo "unknown（compile_commands.json が無いか、CMake の生成物の置き場の名前が無い）"
+    fi
+    ;;
+  tu) { cc_entries || true; } | count ;;
+  list-tu) { cc_files || true; } | sort -u ;;
+  public-headers) public_headers ;;
+  stack)
+    echo "CMakeLists.txt: $(cmake_files | grep -c 'CMakeLists.txt$' || true)"
+    echo "Makefile: $(find . -name .git -prune -o -type f \( -name Makefile -o -name GNUmakefile -o -name 'Makefile.am' \) -print 2>/dev/null | grep -c . || true)"
+    echo "meson.build: $(find . -name .git -prune -o -type f -name meson.build -print 2>/dev/null | grep -c . || true)"
+    echo "Kconfig: $(find . -name .git -prune -o -type f -name 'Kconfig*' -print 2>/dev/null | grep -c . || true)"
+    echo "sources (.c): $(list_files sources | grep -c '\.c$' || true) / (C++): $(list_files sources | grep -cE '\.(cc|cpp|cxx|c\+\+|mm)$' || true)"
+    echo "headers: $(list_files headers | grep -c . || true) / public: $(public_headers | grep -c . || true)"
+    echo "compile_commands.json: $(cc_file || true)"
+    ;;
+  scope)
+    list_files all | awk -F/ '{ d = (NF > 3 ? $2 "/" $3 : $2); n[d]++ } END { for (d in n) print n[d] "\t" d }' | sort -rn
+    ;;
+  # 識別子の抽出（G-IDENT 用。GP-20 ルール5 / FB-11）。出力を 01-code-graph/identifiers/<種別>.txt に保存する。
+  idents-function) ep_a | grep -v '^operator' || true ;;
+  idents-target) mod_a | grep -v '\$' || true ;;
+  idents-table)
+    # C・C++ のライブラリに DB の表は無いのが普通。埋め込みの SQL（CREATE TABLE の文字列）があれば表の名前を出す（無ければ空）
+    list_files all | while IFS= read -r f; do
+      grep -ohiE 'create[[:space:]]+table[[:space:]]+(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?["`]?[A-Za-z_][A-Za-z0-9_]*' "$f" 2>/dev/null \
+        | sed -E 's/.*[[:space:]]["`]?//'
+    done | sort -u
+    ;;
+  *)
+    echo "usage: bash gate-snippets.sh <ep|bnd|mod|tu|list-ep|ep-export|ep-diff|list-bnd|bnd-diff|list-mod|mod-cc|mod-diff|list-tu|public-headers|stack|scope|idents-function|idents-target|idents-table> <source-path>" >&2
+    exit 2
+    ;;
+esac

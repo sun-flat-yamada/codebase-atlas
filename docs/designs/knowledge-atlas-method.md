@@ -234,7 +234,7 @@ flowchart LR
 |------|------|------|------|
 | 1 | 解析用コンテナ（clang 一式・pp-trace・bear・TypeScript・graphify）と CI でのビルド確認 | 実装済み（`.devcontainer/`。PR #11） | なし |
 | 1b | 調査の置き場の雛形と入口、調査用のゲートの枠（[investigation-workflow.md](investigation-workflow.md)） | 実装済み（`atlas_run.py` の `init`・`start`・`milestone`・`finish`・`gate`。#49・#65・#37） | なし |
-| 2 | 構成ビューの生成器（`tools/`、Python 標準ライブラリ）と C/C++ の Playbook | 生成器（`atlas_view.py`。#35）・ゲート `G-PRESENCE`・`G-NEVER-BUILT`（#140）・静的索引（`atlas_clangd.py`。#36） | TypeScript のビルド時定数（#145）、C/C++ の Playbook（#141） |
+| 2 | 構成ビューの生成器（`tools/`、Python 標準ライブラリ）と C/C++ の Playbook | 生成器（`atlas_view.py`。#35）・ゲート `G-PRESENCE`・`G-NEVER-BUILT`（#140）・静的索引（`atlas_clangd.py`。#36）・C/C++ の Playbook（`playbooks/c-cpp/`。mimalloc で実測。#141） | TypeScript のビルド時定数（#145） |
 | 3 | AI 用バンドルのテンプレートと `G-AIK-*` ゲート | 実装済み（項目・`index.json`・入口・`G-AIK-*`・ID の検査。#42・#43）。Agent Skills の投影（#117） | なし |
 | 4 | 差分更新（影響範囲の判定と作業リストの生成） | 実装済み（作業リスト `units worklist`。#112。差分から単位への対応付け `review map`。#26） | 根拠のハッシュにマクロ・型の定義を入れる（#125） |
 | 5 | 自律走行（作業リスト・予算・Decision Queue を使った止まらない走行）と評価の題材 | 実装済み（予算・判断待ちと未検証のキュー・再開・利用量。#19・#50・#51。モデルの割り振り #29。A/B の道具 #30） | 固定の題材での実測（#29・#30）と大規模での答え合わせ（#34） |
