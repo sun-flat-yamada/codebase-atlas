@@ -684,7 +684,8 @@ DEFAULT_VERIFIER_PROMPT = """あなたは検証役です。生成役とは別に
 fail の理由には、主張のどの語が、どの path:行 のコードと合わないかを書きます。
 
 次は fail にしません: 主張が触れていない細部や例外の書き落とし（「すべて」「だけ」「常に」などと言い切っていて、
-その例外が反例になるときは fail）、抜粋からは分からないと断っている記述、言い回しの好み。
+その例外が反例になるときは fail）、抜粋からは分からないと断っている記述、言い回しの好み、
+[REDACTED:…]（秘密を伏せた所）の中身が確かめられないこと。
 """
 
 
@@ -699,12 +700,21 @@ def compact_ranges(ranges: list[tuple[int, int]]) -> str:
     return "・".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
 
 
-def verifier_context(spec: dict, lock: object, source_root: Path, view_root: Path, cited: list[str]) -> str:
+def verifier_context(
+    spec: dict,
+    lock: object,
+    source_root: Path,
+    view_root: Path,
+    cited: list[str],
+    shown: tuple[Path, Path] | None = None,
+) -> str:
     """検証役に渡す、この単位の構成（#34 S0）。構成ビューを使わない単位では空。
 
     生成役は 1 つの構成のビューを読む。検証役が構成を知らないと、ヘッダの既定値から「この枝は通る」と推し量り、
     正しい主張を差し戻す。通るかどうかはビルドから決めた skipped.json で判断させる。
+    shown は、実際に読ませる元のファイルと構成ビューの写し（秘密を伏せたもの。#153）。無ければ元の場所。
     """
+    shown_source, shown_view = shown or (source_root, view_root)
     if view_root == source_root:
         return ""
     name = str(spec.get("view", "") or "")
@@ -713,8 +723,8 @@ def verifier_context(spec: dict, lock: object, source_root: Path, view_root: Pat
         "",
         f"生成役は、構成 {name or '（名前なし）'} の構成ビューだけを読んでこの項目を書きました。",
         f"- 構成の条件（presence）: {spec.get('presence') or '（指定なし）'}",
-        f"- 構成ビュー: {view_root}（この構成のビルドで通らない行を空白にした写し。行番号は元のファイルと同じ）",
-        f"- 元のファイル: {source_root}",
+        f"- 構成ビュー: {shown_view}（この構成のビルドで通らない行を空白にした写し。行番号は元のファイルと同じ）",
+        f"- 元のファイル: {shown_source}",
     ]
     config = lock_subset(lock, [name]) if name and isinstance(lock, dict) else None
     if config:

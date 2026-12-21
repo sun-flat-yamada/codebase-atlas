@@ -123,9 +123,19 @@ class LedgerTest(ReviewCase):
         self.record()
         path = self.repo / atlas_review.STATUS_FILE
         text = path.read_text("utf-8")  # 正しい記録を 1 行作っておき、本線で人が書き足した形にする
+        units = self.repo / atlas_run.UNITS_FILE
+        units_text = units.read_text("utf-8")
         sh(self.repo, "git", "stash", "-q", "-u")
         self.assertEqual(run("abandon", "--repo", str(self.repo), "--reason", "test")[0], 0)
         path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "review: unknown unit")
+        self.assertIn(
+            "review/units.jsonl にありません", run("check-mainline", "--repo", str(self.repo))[1]
+        )  # 単位の一覧に無い（#159）
+        sh(self.repo, "git", "reset", "-q", "--hard", "HEAD~1")
+        units.write_text(units_text, encoding="utf-8")
         path.write_text(text, encoding="utf-8")
         sh(self.repo, "git", "add", "-A")
         sh(self.repo, "git", "commit", "-q", "-m", "review: confirm")
@@ -138,27 +148,47 @@ class LedgerTest(ReviewCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("確認台帳", out)
         self.assertIn("消えたか書き換わりました", out)
+        rc, out, _ = self.rv("check")  # 本線の上の review check も、コミット済みの書き換えを見つける（#159）
+        self.assertEqual(rc, 1, out)
+        self.assertIn("消えたか書き換わりました", out)
 
     def test_review_projections_ride_with_a_review_on_the_mainline(self):
         """確認の記録と同じコミットなら、人間用の印と Skills の作り直しを本線に積める（#113・#117）。"""
         self.record()
-        path = self.repo / atlas_review.STATUS_FILE
-        text = path.read_text("utf-8")
-        sh(self.repo, "git", "stash", "-q", "-u")
-        self.assertEqual(run("abandon", "--repo", str(self.repo), "--reason", "test")[0], 0)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-        chapter = self.repo / "human-knowledge" / "README.md"
-        chapter.parent.mkdir(parents=True, exist_ok=True)
-        chapter.write_text("確認状態の印\n", encoding="utf-8")
         sh(self.repo, "git", "add", "-A")
-        sh(self.repo, "git", "commit", "-q", "-m", "review: confirm")
-        self.assertEqual(run("check-mainline", "--repo", str(self.repo))[0], 0)
+        sh(self.repo, "git", "commit", "-q", "-m", "review")
+        rc, _, err = run("milestone", "--repo", str(self.repo))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(run("abandon", "--repo", str(self.repo), "--reason", "test")[0], 0)
+        self.record("disputed", "--notes", "締め日が違う", "--action", "regenerate")
+        chapter = self.repo / "human-knowledge" / "02-partitions" / "net.md"
+        self.assertIn("〔否認・使わない〕", chapter.read_text("utf-8"))
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "review: dispute")
+        rc, out, _ = run("check-mainline", "--repo", str(self.repo))
+        self.assertEqual(rc, 0, out)
+        # Skills を後から有効にしても、有効でなかったころのコミットを不合格にしない
+        cfg = self.repo / atlas_run.CONFIG_FILE
+        kept = cfg.read_text("utf-8")
+        cfg.write_text(kept.replace("ATLAS_SKILLS=off", "ATLAS_SKILLS=on"), encoding="utf-8")
+        rc, out, _ = run("check-mainline", "--repo", str(self.repo))
+        self.assertEqual(rc, 0, out)
+        cfg.write_text(kept, encoding="utf-8")
+        # 確認の記録と同じコミットでも、台帳からの投影と合わない手直しは通さない（#159）
+        self.record()
+        good = chapter.read_text("utf-8")
+        chapter.write_text(good + "手で足した行\n", encoding="utf-8")
+        sh(self.repo, "git", "commit", "-q", "-am", "review: confirm and edit")
+        rc, out, _ = run("check-mainline", "--repo", str(self.repo))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("本線の投影", out)
+        self.assertEqual(len(sh(self.repo, "git", "worktree", "list").splitlines()), 1)  # 一時の作業ツリーを残さない
+        sh(self.repo, "git", "reset", "-q", "--hard", "HEAD~1")
         chapter.write_text("確認なしで直した\n", encoding="utf-8")
         sh(self.repo, "git", "commit", "-q", "-am", "edit human")
         rc, out, _ = run("check-mainline", "--repo", str(self.repo))
         self.assertEqual(rc, 1, out)
-        self.assertIn("human-knowledge/README.md", out)
+        self.assertIn("human-knowledge/02-partitions/net.md", out)
 
     def test_unreadable_base_fails_closed(self):
         self.record()

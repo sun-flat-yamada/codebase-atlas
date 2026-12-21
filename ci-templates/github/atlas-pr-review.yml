@@ -8,7 +8,9 @@
 # - PR を開いた・更新したとき: その変更で確認をお願いしたい単位を、PR に 1 つのコメントで示す（更新のたびに置き換える）。
 # - PR をマージしたとき: レビュー担当が PR に書いた `/atlas-review <単位> <状態> ...` の行を、
 #   書いた人の名前（github:<login>）で確認の台帳に追記し、本線に積む。ボットと、リポジトリの権限
-#   （OWNER・MEMBER・COLLABORATOR）が無い人のコメントは読まない。
+#   （OWNER・MEMBER・COLLABORATOR）が無い人のコメントは読まない。PR のレビューの本文に書いた行も読む。
+#   コメントの後に積まれたコミットは見ていないので、その行は記録せずに知らせる（マージ後にもう一度コメントして
+#   手動で記録し直す）。
 # - 手動（workflow_dispatch）: マージ済みの PR の確認を記録し直す（コメントを直したとき。記録済みは重ねない）。
 #
 # pull_request_target で動くが、PR のコードは取り出さず実行もしない（git の差分を取るだけ）。
@@ -25,8 +27,7 @@ on:
         required: true
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read # 書く権限は、要るジョブにだけ付ける
 
 env:
   ATLAS_MAINLINE: __ATLAS_MAINLINE__
@@ -36,6 +37,9 @@ env:
 jobs:
   map:
     if: github.event_name == 'pull_request_target' && github.event.action != 'closed'
+    permissions:
+      contents: read
+      pull-requests: write # PR のコメントを書く
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -63,6 +67,14 @@ jobs:
           marker='<!-- codebase-atlas:review-map -->'
           id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
             --jq ".[] | select(.user.type == \"Bot\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)
+          # この head がいつから PR にあるか。コメントより後に積まれたコミットを確認済みにしないために残す
+          since=""
+          if [ -n "$id" ]; then
+            since=$(gh api "repos/$GITHUB_REPOSITORY/issues/comments/$id" --jq .body \
+              | tr -d '\r' | sed -n "s/^<!-- codebase-atlas:head $HEAD_SHA since \([0-9TZ:-]*\) -->\$/\1/p" | head -n 1)
+          fi
+          [ -n "$since" ] || since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          printf '\n<!-- codebase-atlas:head %s since %s -->\n' "$HEAD_SHA" "$since" >> "$RUNNER_TEMP/atlas-comment.md"
           if [ -n "$id" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$RUNNER_TEMP/atlas-comment.md" > /dev/null
           else
@@ -73,6 +85,9 @@ jobs:
     if: >-
       (github.event_name == 'pull_request_target' && github.event.action == 'closed' && github.event.pull_request.merged)
       || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write # 本線に積む
+      pull-requests: read # コメントとレビューを読む
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -87,19 +102,27 @@ jobs:
           ref: ${{ env.ATLAS_MAINLINE }}
           fetch-depth: 0
 
-      - name: PR の head とコメントを取り込む
+      - name: マージしたコミットとコメントを取り込む
         run: |
           case "$PR" in ''|*[!0-9]*) echo "PR の番号が数字ではありません: $PR"; exit 2;; esac
-          merged=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .merged)
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" \
+            --jq '"\(.merged) \(.merge_commit_sha) \(.head.sha) \(.merged_at)"' > "$RUNNER_TEMP/atlas-pr.txt"
+          read -r merged merge_sha head_sha merged_at < "$RUNNER_TEMP/atlas-pr.txt"
           if [ "$merged" != "true" ]; then echo "PR #$PR はマージされていません"; exit 2; fi
-          git fetch --no-tags -q origin "+refs/pull/$PR/head:refs/atlas/pr-head"
-          echo "HEAD_SHA=$(git rev-parse refs/atlas/pr-head)" >> "$GITHUB_ENV"
+          # 根拠のコミットは、マージ先に実際に入ったコミット（squash・rebase では PR の head は履歴に残らない）
+          git fetch --no-tags -q origin "$merge_sha"
+          {
+            echo "MERGE_SHA=$merge_sha"
+            echo "HEAD_SHA=$head_sha"
+            echo "MERGED_AT=$merged_at"
+          } >> "$GITHUB_ENV"
           gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" > "$RUNNER_TEMP/atlas-comments.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" >> "$RUNNER_TEMP/atlas-comments.json"
 
       - name: 確認を台帳に追記して本線に積む
         run: |
           set +e
-          python3 "$ATLAS_TOOL" review from-comments --file "$RUNNER_TEMP/atlas-comments.json" --pr "$PR" --basis "$HEAD_SHA"
+          python3 "$ATLAS_TOOL" review from-comments --file "$RUNNER_TEMP/atlas-comments.json" --pr "$PR" --basis "$MERGE_SHA" --head "$HEAD_SHA" --merged-at "$MERGED_AT"
           rc=$?
           set -e
           if [ "$rc" -ge 2 ]; then exit "$rc"; fi

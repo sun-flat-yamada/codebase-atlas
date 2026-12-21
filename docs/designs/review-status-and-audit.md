@@ -325,10 +325,10 @@ flowchart LR
 |----------|----------|
 | `review record` | 人の確認を 1 件追記する。根拠のハッシュ・項目の版・`statement_id` はスクリプトが測る。形と遷移に合わなければ書かない |
 | `review audit` | 定期監査。生成器の名前（`generator:atlas_review`）で、未確認か要再確認だけを追記し、`review/audit/<日付>.md` に報告を書く |
-| `review check` | 台帳の検証。調査用のゲートも節目ごとに同じ検査をかける |
+| `review check` | 台帳の検証。本線の上では、本線の履歴のコミットも 1 つずつ前と比べる（#159）。調査用のゲートも節目ごとに同じ検査をかける |
 | `review states` | 台帳から表示（`review/states.json`・`review/states.md`）を作り直す |
 | `review map` | 変更の差分から、確認をお願いする単位を決定的に出す（`--comment` で PR に貼るコメントの形。#115） |
-| `review from-comments` | PR のコメントの `/atlas-review <単位> <状態> ...` 行を、書いた人の名前（`github:<login>`）・`via` は `pr:#<番号>` で追記する（#115） |
+| `review from-comments` | PR のコメントの `/atlas-review <単位> <状態> ...` 行を、書いた人の名前（`github:<login>`）・`via` は `pr:#<番号>` で追記する（#115）。PR のレビューの本文も読む。マージした head が積まれる前に書かれた行は記録しない（`--head`・`--merged-at`。#174） |
 | `review stats` | 人の確認を、どこで確認したか（PR・キャンペーン・個別）ごとに状態で数える（確認・否認の率。#115） |
 | `ci-template` | 解析対象の CI に写す雛形（`atlas-audit`・`atlas-pr-review`）を、解析の名前と本線で埋めて出す（書かない。#114・#115） |
 
@@ -371,7 +371,7 @@ flowchart LR
   名前を埋めて出す。解析対象の `.github/workflows/` に写すのは人（解析対象のコードは変えない。D22）。どちらも LLM を呼ばない。
   - `atlas-audit`: 週次・リリースタグ・手動で `review audit` を走らせ、`codebase-atlas/` の変化を本線に積む（`check-mainline` を通してから push）。
     作り直す単位の作業リスト（`units worklist`）は成果物として残し、予算を超えそうなら警告だけ出す（作り直すかは人が決める）。
-  - `atlas-pr-review`: PR を開く・更新するたびに `review map --comment` のコメントを置き換え、マージしたら `review from-comments` で記録して本線に積む。
+  - `atlas-pr-review`: PR を開く・更新するたびに `review map --comment` のコメントを置き換え、マージしたら `review from-comments` で記録して本線に積む（根拠のコミットは、マージで実際に入ったコミット）。
     `pull_request_target` で動くが、PR のコードは取り出さず実行もしない（git で差分を取るだけ）。ボットと、リポジトリの権限
     （OWNER・MEMBER・COLLABORATOR）が無い人のコメントは読まない。コードブロックの中の行は読まない。同じ人・同じ PR・同じ時刻・同じ単位の
     記録があれば重ねないので、コメントを直して手動で記録し直してよい。記録できない行（形が違う・単位が無い・遷移に合わない）は飛ばして

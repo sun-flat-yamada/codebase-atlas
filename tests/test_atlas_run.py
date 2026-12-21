@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -490,7 +491,17 @@ class AskTest(AskCase):
         self.assertEqual(got["stdin"], "要約して")
         self.assertIn("--permission-mode", got["argv"])
         self.assertIn("stream-json", got["argv"])
-        self.assertEqual(got["argv"][-2:], ["--allowedTools", "Read,Grep,Glob"])
+        # 読めるのは渡した場所の下だけ（道具の名前だけを許すと、ほかの場所も読める。#153）
+        source = self.source.resolve() / ".git" / "atlas-work" / "source"
+        [allowed] = [got["argv"][i + 1] for i, a in enumerate(got["argv"]) if a == "--allowedTools"]
+        rules = allowed.split(",")
+        self.assertEqual(len(rules), 2)
+        self.assertTrue(rules[0].startswith(f"Read(/{source.as_posix()}/") and rules[0].endswith("/**)"), rules)
+        self.assertEqual(rules[1], f"Read(/{self.repo.resolve().as_posix()}/**)")
+        self.assertEqual(got["argv"][got["argv"].index("--tools") + 1], "Read,Grep,Glob")
+        # 呼ぶ機械の設定と MCP を混ぜない（#154）
+        self.assertEqual(got["argv"][got["argv"].index("--setting-sources") + 1], "")
+        self.assertIn("--strict-mcp-config", got["argv"])
         # 作業ディレクトリは解析対象でも調査リポジトリでもない
         cwd = Path(got["cwd"]).resolve()
         self.assertNotEqual(cwd, self.source.resolve())
@@ -499,6 +510,39 @@ class AskTest(AskCase):
         self.assertEqual(cwd, (self.source / ".git" / "atlas-work" / "cwd").resolve())
         self.assertEqual(Path(self.ask()[1]["cwd"]).resolve(), cwd)
         self.assertIn("--exclude-dynamic-system-prompt-sections", got["argv"])
+
+    def test_files_read_by_the_tools_have_secrets_hidden(self):
+        """自分で Read するファイルは送る前の伏せ字を通らないので、伏せた写しを読ませる（#153・#27）。"""
+        key = "AKIA" + "Q" * 16
+        self.assertEqual(self.r("abandon", "--reason", "test")[0], 0)
+        self.team_commit(".env", f"A=1\nKEY={key}\nB=2\n")
+        with mock.patch.dict(os.environ, {"ATLAS_TODAY": "20261220"}):
+            self.assertEqual(self.r("start", "setup")[0], 0)
+        rc, got, err = self.ask()
+        self.assertEqual(rc, 0, err)
+        root = Path(got["argv"][got["argv"].index("--add-dir") + 1])
+        self.assertEqual((root / ".env").read_text("utf-8"), "A=1\nKEY=[REDACTED:aws-access-key]\nB=2\n")
+        self.assertTrue((root / "src" / "main.c").is_file())
+        original = next((self.source / ".git" / "atlas-work" / "source").glob("*/.env"))
+        self.assertIn(key, original.read_text("utf-8"))  # 根拠の検査に使う写しは変えない
+        again = self.ask()[1]["argv"]
+        self.assertEqual(Path(again[again.index("--add-dir") + 1]), root)  # 同じ断面なら使い回す
+
+    def test_paths_that_break_permission_rules_get_no_rule(self):
+        """規則に書けないパスは --add-dir だけで読ませる（裸の Read は許さない。どこでも読めてしまう）。"""
+        self.assertEqual(atlas_run.read_rules([Path("/tmp/a (1)"), Path("/tmp/b")]), ["Read(//tmp/b/**)"])
+
+    def test_shards_do_not_share_the_working_directory(self):
+        """並べて走る区画が、互いの作業ディレクトリを消さない（#154）。"""
+        here = atlas_run.session_dir(self.repo)
+        (here / "CLAUDE.md").write_text("x", encoding="utf-8")
+        inode = here.stat().st_ino
+        with mock.patch.object(atlas_run, "own_dir", lambda repo: repo / "shards" / "a"):
+            shard = atlas_run.session_dir(self.repo)
+        self.assertNotEqual(shard, here)
+        self.assertTrue((here / "CLAUDE.md").exists())
+        self.assertEqual(atlas_run.session_dir(self.repo).stat().st_ino, inode)  # 置き場は消さずに中身だけ片付ける
+        self.assertEqual(list(here.iterdir()), [])
 
     def test_api_call_uses_bare(self):
         cfg = self.repo / "atlas.config.env"
@@ -691,6 +735,138 @@ class ResumeTest(AskCase):
         sh(self.repo, "git", "switch", "-q", "atlas/legacy")
         self.assertEqual(self.r("resume", "--now")[0], 0)
         self.assertEqual(self.branch(), branch)
+
+    def test_resume_never_discards_the_users_edits(self):
+        """人のブランチの未コミットの変更と、解析対象のファイルの変更は捨てない（SB-5。#164）。"""
+        os.environ["FAKE_MODE"] = "usage_limit"
+        branch = self.branch()
+        self.assertEqual(self.ask("--unit", "u1")[0], atlas_run.EXIT_PAUSED)
+        sh(self.source, "git", "switch", "-q", "main")
+        main_c = self.source / "src" / "main.c"
+        note = self.source / "note.txt"
+        main_c.write_text("edited\n", encoding="utf-8")
+        note.write_text("memo\n", encoding="utf-8")
+        shutil.copytree(self.tool_copy(), self.repo, dirs_exist_ok=True)  # main には置き場が無い
+        rc, _, err = self.r("resume", "--now")
+        self.assertEqual(rc, 2, err)
+        self.assertEqual((main_c.read_text("utf-8"), note.read_text("utf-8")), ("edited\n", "memo\n"))
+        self.assertEqual(self.branch(), "main")
+        shutil.rmtree(self.repo)
+        sh(self.source, "git", "stash", "-q")
+        sh(self.source, "git", "switch", "-q", branch)
+        sh(self.source, "git", "stash", "pop", "-q")
+        half = self.repo / "facts" / "half.jsonl"
+        half.write_text("{}\n", encoding="utf-8")
+        rc, _, err = self.r("resume", "--now")
+        self.assertEqual(rc, 2)
+        self.assertIn("解析対象に未コミットの変更", err)
+        self.assertEqual((main_c.read_text("utf-8"), half.exists()), ("edited\n", True))
+        sh(self.source, "git", "restore", "src/main.c")
+        self.assertEqual(self.r("resume", "--now")[0], 0)
+        self.assertFalse(half.exists())  # 置き場の書きかけは、これまでどおり捨てて続ける
+        self.assertEqual(note.read_text("utf-8"), "memo\n")
+
+    def tool_copy(self) -> Path:
+        out = self.tmp / "copy"
+        for rel in (atlas_run.CONFIG_FILE,):
+            text = sh(self.source, "git", "show", f"atlas/legacy:codebase-atlas/{rel}")
+            out.mkdir(exist_ok=True)
+            (out / rel).write_text(text + "\n", encoding="utf-8")
+        return out
+
+
+class MainlineBoundaryTest(RunnerCase):
+    """本線の検査は、導入のコミットを件名ではなく木の中身で見分ける（#159）。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.init()
+        self.assertEqual(self.r("abandon", "--reason", "test")[0], 0)
+
+    def check(self) -> tuple[int, str]:
+        rc, out, _ = self.r("check-mainline")
+        return rc, out
+
+    def test_a_forged_init_subject_does_not_hide_earlier_commits(self):
+        self.assertEqual(self.check()[0], 0)
+        self.commit("facts/evil.jsonl", "{}\n")
+        sh(self.repo, "git", "commit", "-q", "--allow-empty", "-m", "atlas: init legacy")
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("facts/evil.jsonl", out)
+
+    def test_removing_and_reinstalling_does_not_hide_earlier_commits(self):
+        self.commit("facts/evil.jsonl", "{}\n")
+        sh(self.source, "git", "rm", "-q", "-r", atlas_run.ATLAS_DIR)
+        sh(self.source, "git", "commit", "-q", "-m", "remove")
+        sh(self.source, "git", "checkout", "HEAD~1", "--", atlas_run.ATLAS_DIR)
+        sh(self.source, "git", "commit", "-q", "-m", "atlas: init legacy")
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("facts/evil.jsonl", out)
+
+    def test_renaming_before_the_removal_does_not_hide_earlier_commits(self):
+        self.commit("facts/evil.jsonl", "{}\n")
+        config = self.repo / atlas_run.CONFIG_FILE
+        kept = config.read_text("utf-8")
+        self.commit(atlas_run.CONFIG_FILE, kept.replace("ATLAS_NAME=legacy", "ATLAS_NAME=zz"))
+        sh(self.source, "git", "rm", "-q", "-r", atlas_run.ATLAS_DIR)
+        sh(self.source, "git", "commit", "-q", "-m", "remove")
+        sh(self.source, "git", "checkout", "HEAD~1", "--", atlas_run.ATLAS_DIR)
+        self.commit(atlas_run.CONFIG_FILE, kept)
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("facts/evil.jsonl", out)
+
+    def test_a_removed_investigation_can_be_installed_again_under_its_name(self):
+        """元のブランチに取り込んだ後で消した調査を、同じ名前で導入し直せる。"""
+        sh(self.source, "git", "switch", "-q", "main")
+        sh(self.source, "git", "merge", "-q", "atlas/legacy")
+        sh(self.source, "git", "rm", "-q", "-r", atlas_run.ATLAS_DIR)
+        sh(self.source, "git", "commit", "-q", "-m", "remove")
+        sh(self.source, "git", "branch", "-q", "-D", "atlas/legacy")
+        self.init()
+        self.assertEqual(self.check(), (0, self.check()[1]))
+
+    def test_an_unreadable_unit_list_is_a_problem_not_a_crash(self):
+        self.commit(atlas_run.UNITS_FILE, "<<<<<<< ours\n")
+        self.commit(atlas_run.atlas_review.STATUS_FILE, "{}\n")
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn(f"{atlas_run.UNITS_FILE} が読めません", out)
+
+
+class ExternalCommandTest(RunnerCase):
+    """解析対象の設定の外部コマンドを、差分とコミットで動かさない（#160）。"""
+
+    def test_diff_drivers_do_not_run(self):
+        marker = self.tmp / "ran"
+        script = self.tmp / "drv.sh"
+        script.write_text(f"#!/bin/sh\ntouch '{marker}'\ncat\n", encoding="utf-8")
+        script.chmod(0o755)
+        (self.source / ".gitattributes").write_text("*.c diff=evil\n*.json filter=evil\n", encoding="utf-8")
+        sh(self.source, "git", "add", "-A")
+        sh(self.source, "git", "commit", "-q", "-m", "attrs")
+        base = sh(self.source, "git", "rev-parse", "HEAD")
+        for key in ("diff.external", "diff.evil.textconv", "filter.evil.clean", "filter.evil.smudge"):
+            sh(self.source, "git", "config", key, str(script))
+        self.sha7 = sh(self.source, "git", "rev-parse", "--short=7", "HEAD")
+        self.init()
+        self.commit("facts/x.json", "{}\n")
+        self.assertFalse(marker.exists())  # 置き場のファイルにはフィルタを掛けない
+        self.assertEqual(self.r("abandon", "--reason", "test")[0], 0)
+        sh(self.source, "git", "switch", "-q", "main")
+        self.commit("src/main.c", "int main(void) { return 1; }\n", where=self.source)
+        head = sh(self.source, "git", "rev-parse", "HEAD")
+        sh(self.source, "git", "switch", "-q", "atlas/legacy")
+        text = atlas_run.git(self.source, "diff", f"{base}...{head}")
+        self.assertIn("+int main(void) { return 1; }", text)
+        self.assertFalse(marker.exists())
+
+    def test_a_claude_link_is_left_out_of_the_snapshot(self):
+        for path in (".claude", "sub/.claude", ".claude/settings.json", "sub/.mcp.json"):
+            self.assertTrue(atlas_run.excluded_ai_config(path), path)
+        self.assertFalse(atlas_run.excluded_ai_config("src/claude.c"))
 
 
 class RecordOrderTest(RunnerCase):
