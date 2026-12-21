@@ -2513,7 +2513,7 @@ rm -rf "$FO_DIR"
 # 名前を各ループに直書きしていたため、**Playbook を足すとループごとに足し忘れ、新しい Playbook だけが
 # 検査の外に出る**（2026-10-22。.NET の 2 本を足すときに 5 箇所の直書きを見つけた）。
 # 一覧と `playbooks/` の実在が一致することも検査する（足し忘れを静かに通さない）。
-REAL_PBS="java-jaxrs-jpa java-struts-ormxml java-struts1-ejb2 vbnet-winforms-adonet csharp-winforms-adonet cobol-cics-batch aspnet-webforms php-procedural-mysql oracle-plsql vb6 angular-typescript"
+REAL_PBS="java-jaxrs-jpa java-struts-ormxml java-struts1-ejb2 vbnet-winforms-adonet csharp-winforms-adonet cobol-cics-batch aspnet-webforms php-procedural-mysql oracle-plsql vb6 angular-typescript c-cpp"
 _pb_dirs=$(cd "$SCRIPT_DIR/playbooks" && for _d in */; do _d="${_d%/}"; [ "$_d" = "_template" ] || echo "$_d"; done | LC_ALL=C sort | tr '\n' ' ')
 _pb_list=$(printf '%s\n' $REAL_PBS | LC_ALL=C sort | tr '\n' ' ')
 [ "$_pb_dirs" = "$_pb_list" ] \
@@ -11276,6 +11276,117 @@ _ag2m=$(bash "$_agg" mod "$AG2" 2>/dev/null); _ag2rc=$?
 rm -rf "$AG2"; unset AG2 _ag2b _ag2d _ag2m _ag2rc
 rm -rf "$AG" "$_ago" "$_age" "$_agl"
 unset AG _agg _ago _age _agl _s
+
+# --- C・C++ の Playbook（c-cpp）の走査が「拾うべきもの」と「拾ってはいけないもの」を区別すること ---
+# 【なぜ検査するか】c-cpp の gate-snippets.sh は C・C++ の宣言・CMake の定義・compile_commands.json（JSON）を awk で読む。
+# mimalloc の実測で踏んだ落とし穴（マクロ避けの括弧・後ろの属性のマクロ・C++ の演算子・foreach のターゲット・
+# 同じファイルを複数のターゲットでコンパイルする・断面のヘッダを <> で取り込む）を 1 つずつ置いた合成フィクスチャで、両方向を確かめる。
+# 【完了の条件（#141）】tu（compile_commands.json の項目の数）が構成ビュー（atlas_view.py）の翻訳単位の数と一致すること。
+CC="$WORK/c-cpp-fx"; rm -rf "$CC"; mkdir -p "$CC/include/lib" "$CC/src" "$CC/test" "$CC/build"
+_ccg="$SCRIPT_DIR/playbooks/c-cpp/gate-snippets.sh"
+cat > "$CC/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.16)
+project(lib C)
+add_library(lib SHARED src/a.c src/b.c)   # 共有
+add_library(lib-static STATIC src/a.c src/b.c)
+add_library(lib::alias ALIAS lib)
+add_library(hdr INTERFACE)
+foreach(T one two)
+  add_executable(lib-test-${T} test/t.c)
+endforeach()
+# add_executable(commented test/t.c)
+install(FILES include/lib.h include/lib-extra.h DESTINATION include)
+EOF
+cat > "$CC/include/lib.h" <<'EOF'
+#ifndef LIB_H
+#define LIB_H
+#define LIB_API __attribute__((visibility("default")))
+#define lib_attr_size(n) __attribute__((alloc_size(n)))
+#include <stddef.h>
+#include <lib/internal.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+LIB_API void* lib_alloc(size_t n) lib_attr_size(1);
+LIB_API void* (lib_realloc)(void* p, size_t n)
+    lib_attr_size(2);
+/* LIB_API void lib_old(void); */
+typedef void (lib_cb_t)(void* arg);
+LIB_API int lib_count;
+static inline size_t lib_words(size_t n) {
+  return (n + 7) / 8;
+}
+#ifdef _WIN32
+#include <windows.h>
+LIB_API void lib_win(void);
+#else
+LIB_API void lib_posix(void);
+#endif
+#ifdef __cplusplus
+}
+#endif
+#endif
+EOF
+cat > "$CC/include/lib-extra.h" <<'EOF'
+#include <new>
+void* operator new(std::size_t n);
+EOF
+printf '#define LIB_INTERNAL 1\n' > "$CC/include/lib/internal.h"
+cat > "$CC/src/a.c" <<'EOF'
+#include "lib.h"
+#include "../include/lib/internal.h"
+#include <string.h>
+LIB_API void* lib_alloc(size_t n) { return 0; }
+LIB_API void lib_debug_dump(void) { }
+static int helper(int x) { return x; }
+EOF
+printf '#include "lib.h"\nLIB_API void* (lib_realloc)(void* p, size_t n) { return p; }\n' > "$CC/src/b.c"
+printf '#include <lib.h>\n#include <stdio.h>\nint main(void) { return 0; }\n' > "$CC/test/t.c"
+# 共有と静的で a.c・b.c を 2 回ずつ、テストを 2 回（foreach の展開）＝ 項目 6・ファイル 3。arguments の配列の形も混ぜる
+cat > "$CC/build/compile_commands.json" <<EOF
+[
+{ "directory": "$CC/build", "command": "cc -Dlib_EXPORTS -I$CC/include -o CMakeFiles/lib.dir/src/a.c.o -c $CC/src/a.c", "file": "$CC/src/a.c", "output": "CMakeFiles/lib.dir/src/a.c.o" },
+{ "directory": "$CC/build", "command": "cc -I$CC/include -o CMakeFiles/lib.dir/src/b.c.o -c $CC/src/b.c", "file": "$CC/src/b.c", "output": "CMakeFiles/lib.dir/src/b.c.o" },
+{ "directory": "$CC/build", "command": "cc -I$CC/include -o CMakeFiles/lib-static.dir/src/a.c.o -c $CC/src/a.c", "file": "$CC/src/a.c", "output": "CMakeFiles/lib-static.dir/src/a.c.o" },
+{ "directory": "$CC/build", "file": "../src/b.c", "arguments": ["cc", "-I../include", "-o", "CMakeFiles/lib-static.dir/src/b.c.o", "-c", "../src/b.c"] },
+{ "directory": "$CC/build", "command": "cc -I$CC/include -o CMakeFiles/lib-test-one.dir/test/t.c.o -c $CC/test/t.c", "file": "$CC/test/t.c" },
+{ "directory": "$CC/build", "command": "cc -I$CC/include -o CMakeFiles/lib-test-two.dir/test/t.c.o -c $CC/test/t.c", "file": "$CC/test/t.c" }
+]
+EOF
+cc_has() { printf '%s\n' "$2" | LC_ALL=C grep -qE -- "$3" && ok "playbook[c-cpp]: $1" || ng "★playbook[c-cpp]: $1 ができていない（/$3/ が無い: $(printf '%s' "$2" | tr '\n' ' ' | cut -c1-300)）"; }
+cc_not() { printf '%s\n' "$2" | LC_ALL=C grep -qE -- "$3" && ng "★playbook[c-cpp]: $1（/$3/ がある）" || ok "playbook[c-cpp]: $1 しない"; }
+cc_eq() { [ "$2" = "$3" ] && ok "playbook[c-cpp]: $1" || ng "★playbook[c-cpp]: $1 ができていない（$2、期待 $3）"; }
+_cce="$WORK/c-cpp-err"; : > "$_cce"
+_ccl=$(bash "$_ccg" list-ep "$CC" 2>>"$_cce")
+cc_has "マクロ避けの括弧（(名前)(…)）の名前を読む" "$_ccl" '	lib_realloc	decl$'
+cc_has "後ろの属性のマクロ（lib_attr_size(1)）を名前と読まず、関数名を読む" "$_ccl" 'lib\.h:10	lib_alloc	decl$'
+cc_has "インライン関数（定義）を公開 API に数える" "$_ccl" '	lib_words	def$'
+cc_has "C++ の演算子を読む" "$_ccl" '	operatornew	decl$'
+cc_has "#if の両側の宣言を読む（プリプロセッサを通さない）" "$_ccl" '	lib_win	decl$'
+cc_not "注釈の中の宣言・関数型の typedef・変数を関数に数え" "$_ccl" 'lib_old|lib_cb_t|lib_count|lib_attr_size'
+cc_eq "ep が公開ヘッダ（install(FILES …)）の関数の名前を数える" "$(bash "$_ccg" ep "$CC" 2>>"$_cce")" 6
+cc_eq "EXPORT_MACRO の無いとき ep-export が unknown を返す" "$(bash "$_ccg" ep-export "$CC" 2>>"$_cce")" unknown
+_ccd=$(EXPORT_MACRO=LIB_API bash "$_ccg" ep-diff "$CC" 2>>"$_cce")
+cc_has "ep-diff の経路A のみにインライン関数と演算子が出る" "$(printf '%s\n' "$_ccd" | awk '/経路A/{f=1;next} /^##/{f=0} f' | tr '\n' ' ')" '^lib_words operatornew $'
+cc_has "ep-diff の経路B のみに内部の公開の関数が出る" "$(printf '%s\n' "$_ccd" | awk '/経路B/{f=1;next} f' | tr '\n' ' ')" '^lib_debug_dump $'
+cc_eq "mod が IMPORTED・ALIAS・INTERFACE と注釈の行を数えず、foreach の名前は展開しない" "$(bash "$_ccg" mod "$CC" 2>>"$_cce")" 3
+_ccm=$(COMPILE_COMMANDS="$CC/build" bash "$_ccg" mod-diff "$CC" 2>>"$_cce" | tr '\n' ' ')
+cc_has "mod-diff が foreach の変数の名前を経路A のみ、展開した名前を経路B のみに出す" "$_ccm" '経路A（ビルドの定義）のみ lib-test-\$\{T\} ## 経路B（compile_commands.json）のみ lib-test-one lib-test-two $'
+cc_eq "list-tu が同じファイルを 1 つに数え、断面からの相対で出す（arguments の配列・相対の file を含む）" \
+  "$(COMPILE_COMMANDS="$CC/build/compile_commands.json" bash "$_ccg" list-tu "$CC" 2>>"$_cce" | tr '\n' ' ')" './src/a.c ./src/b.c ./test/t.c '
+_cctu=$(COMPILE_COMMANDS="$CC/build" bash "$_ccg" tu "$CC" 2>>"$_cce")
+_ccview=$(cd "$SCRIPT_DIR/tools" && python3 -c 'import sys; from pathlib import Path; import atlas_view; print(len(atlas_view.load_entries(Path(sys.argv[1]))))' "$CC/build" 2>>"$_cce")
+cc_eq "tu が構成ビュー（atlas_view.py）の翻訳単位の数と一致する（#141）" "$_cctu" "$_ccview"
+cc_eq "tu が同じファイルの複数のコンパイルを項目ごとに数える" "$_cctu" 6
+_ccb=$(bash "$_ccg" bnd-diff "$CC" 2>>"$_cce" | tr '\n' ' ')
+cc_has "bnd-diff が断面のヘッダを <> で取り込むものを経路A のみに出し、相対の ../ を断面の中と読む" "$_ccb" '経路A（<> で取り込む）のみ lib.h lib/internal.h ## 経路B（断面の中に無い）のみ $'
+cc_eq "bnd が <> の名前を数える（#if の両側を含む）" "$(bash "$_ccg" bnd "$CC" 2>>"$_cce")" 7
+cc_eq "COMPILE_COMMANDS が無いとき tu が unknown を返す" "$(bash "$_ccg" tu "$CC/src" 2>>"$_cce")" unknown
+cc_eq "PUBLIC_HEADERS で公開ヘッダを指定できる" "$(PUBLIC_HEADERS='^\./include/lib-extra\.h$' bash "$_ccg" ep "$CC" 2>>"$_cce")" 1
+ln -s "$CC" "$WORK/c-cpp-link"
+cc_eq "シンボリックリンクで渡しても同じ数を返す" "$(bash "$_ccg" ep "$WORK/c-cpp-link" 2>>"$_cce")" 6
+[ -s "$_cce" ] && ng "★playbook[c-cpp]: 走査が標準エラーに出力した（$(head -c 300 "$_cce")）" || ok "playbook[c-cpp]: 走査が標準エラーを出さない"
+rm -rf "$CC" "$_cce" "$WORK/c-cpp-link"; unset CC _ccg _cce _ccl _ccd _ccm _cctu _ccview _ccb
 
 # --- Struts 1 ＋ EJB 2.x の Playbook（java-struts1-ejb2）の走査が「拾うべきもの」と「拾ってはいけないもの」を区別すること ---
 # 【なぜ検査するか】このスタックの分母は Java のコードでなく配備記述子（struts-config.xml / ejb-jar.xml / web.xml / ベンダの記述子）か

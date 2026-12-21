@@ -25,6 +25,15 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   canonical items and ledger do not change. `tools/atlas_ab_openwiki.py` runs OpenWiki as an A/B arm (#30).
   `docs/optional-tools.md` describes codebase-memory-mcp and Serena as optional MCP servers for the worker; neither
   is required, and citations and denominators still come from configuration views, clangd and graphify.
+- C / C++ Playbook (#141): `playbooks/c-cpp/` counts build targets (CMake `add_library` / `add_executable`
+  against the targets in a configuration's `compile_commands.json`), the public API (functions in the public
+  headers against declarations carrying the export macro), external headers (`#include <...>` against includes
+  with no file of that name in the snapshot) and translation units (`tu`, equal to the configuration view's count),
+  each with a `*-diff` of the two paths. The counts and twelve pitfalls (unity builds, one file compiled by several
+  targets, targets named in `foreach`, macro-guarding parentheses, inline functions and C++ operators without the
+  export macro) were measured on mimalloc in two configurations and the public header count was cross-checked
+  against clang's AST. It uses bash, awk, grep, sed and find only and does not evaluate `#if`; per-configuration
+  differences stay with the configuration views (DP-c-cpp-1).
 - Usage metrics per call (#18): every generator and verifier call in `runs/<run>/units.jsonl` now carries
   `metrics` in a fixed shape (input, cache creation, cache read and output tokens, `duration_ms`,
   `duration_api_ms`, `num_turns`, and whether usage came back at all), taken from the `claude -p` result.

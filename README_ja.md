@@ -213,6 +213,7 @@ Playbook は、特定の技術について「何を数えれば全体を網羅�
 | `cobol-cics-batch` | COBOL（CICS ／ JCL バッチ ／ DB2・VSAM） |
 | `oracle-plsql` | Oracle PL/SQL（アプリ側の Playbook と併用） |
 | `angular-typescript` | TypeScript ＋ Angular 6〜21 の SPA（Angular CLI / Nx。NgModule 方式と standalone 方式） |
+| `c-cpp` | C・C++ のライブラリとアプリケーション（CMake。構成ごとの `compile_commands.json` と構成ビューを使う） |
 
 よく使う技術がある場合は、Playbook を作って追加できます（[docs/authoring-playbook.md](docs/authoring-playbook.md)）。
 

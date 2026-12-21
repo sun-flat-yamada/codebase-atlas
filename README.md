@@ -215,6 +215,7 @@ Playbooks currently available:
 | `cobol-cics-batch` | COBOL (CICS / JCL batch / DB2 and VSAM) |
 | `oracle-plsql` | Oracle PL/SQL (used together with the Playbook for the application side) |
 | `angular-typescript` | Angular 6–21 SPA in TypeScript (Angular CLI / Nx; NgModule and standalone) |
+| `c-cpp` | C / C++ libraries and applications (CMake; per-configuration `compile_commands.json`, with the configuration views) |
 
 If you work with a technology often, you can write and add a Playbook ([docs/authoring-playbook.md](docs/authoring-playbook.md), Japanese).
 
