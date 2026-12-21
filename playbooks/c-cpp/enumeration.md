@@ -103,6 +103,11 @@ Playbook が提供する「分母の定義」。init.sh が `spec-extraction/01-
     ふつうのクラスと同じく数えない（EP の分母は関数）。合成の題材で確認（`selftest.sh`）。
 14. **`install(FILES …)` の CMake の変数。** `CMAKE_CURRENT_SOURCE_DIR`・`CMAKE_CURRENT_LIST_DIR`・`*_SOURCE_DIR` は展開する。
     展開できない変数（`${HDRS}` のような一覧の変数も）のヘッダは標準エラーに出すので、出たら `PUBLIC_HEADERS` に実際のパスを書く（生成ヘッダなら ADR で処分する）。
+15. **関数形式のマクロの API。** `#define mi_malloc_tp(tp) …` のように、呼び出す形がマクロの API がある。`ep`・`list-ep` は関数だけを数えるので出ない
+    （mimalloc: 44 件の名前。S0 の答え合わせで漏れた API 98 件のうち 13 件）。`list-surface` は関数形式のマクロも `api` に数える。
+    宣言を飾るだけのマクロ（`mi_attr_*`・`mi_decl_*`）も同じ形なので混ざる。API ではないものは ADR（`surface:api/mi_attr_*`）で外す。
+16. **設定項目は列挙型にある。** 実行時オプションは関数の一覧にも環境変数の名前の検索にも出ない（環境変数の名前は実行時に組み立てる）。
+    `OPTION_ENUM` に列挙型のタグ（mimalloc は `mi_option_e`）を書くと、`list-surface` が列挙子を `option` に数える（61 件。別名と非推奨の項目を含む）。
 
 ### 作成時の検証記録（このファイルのコマンドを OSS で走らせた結果。プロジェクトの実行記録ではない）
 

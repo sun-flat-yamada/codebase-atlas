@@ -59,6 +59,9 @@ bash playbooks/<new-domain>/gate-snippets.sh bnd /path/to/real-source
 
 - **数値 1 行のみ**を出力する（`gates.sh` がそのまま読む）。
 - 数えられない場合は `unknown` を返す（`0` を返すと「0 件」と誤解される）。
+- **できれば `list-surface` も実装する**（任意。調査ワークフローの `plan surface` が読む。#151）。公開 API・設定項目のように、
+  名前を 1 つずつ述べる必要があるものの一覧を `種類<TAB>名前<TAB>path:行<TAB>decl|def` で出す。種類は英小文字（`api`・`option` など）。
+  `decl` の名前が分母になり、`def` は抜粋の材料にだけ使う。例は `playbooks/c-cpp/gate-snippets.sh`。
 - **実測していないコマンドを配布しない**（桁違いの誤りが分母に混入する。GP-105 アンチパターン）。
 
 ### 5. `practices.md` にドメイン知見を書く（`DP-<domain>-N`）

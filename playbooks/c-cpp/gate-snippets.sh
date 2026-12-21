@@ -9,6 +9,8 @@
 # 使い方: bash gate-snippets.sh <subcommand> <source-path>
 #   ep | bnd | mod | tu   → 数値 1 行を出力（数えられない場合は "unknown"）
 #   list-ep               → 公開ヘッダの関数の宣言・定義（path:行<TAB>名前<TAB>decl|def）
+#   list-surface          → 名前の分母（種類<TAB>名前<TAB>path:行<TAB>decl|def。調査ワークフローの plan surface が読む。#151）
+#                           api = 公開ヘッダの関数と関数形式のマクロ（def は断面のソースの定義）、option = OPTION_ENUM の列挙子
 #   ep-export             → 公開の印（EXPORT_MACRO）の付いた関数の宣言の名前の数（経路B。EXPORT_MACRO が無ければ unknown）
 #   ep-diff               → 公開 API の 2 経路（公開ヘッダにある関数 / 公開の印の付いた関数）の名前の差分
 #   list-bnd              → 外部のヘッダ（`#include <...>`）の取り込み（path:行<TAB>ヘッダ）
@@ -28,6 +30,7 @@
 #   PUBLIC_HEADERS    : 公開ヘッダのパスの POSIX ERE（未設定なら CMake の install(FILES …) に書かれたヘッダ。
 #                       それも無ければ '^\./include/'）
 #   EXPORT_MACRO      : 公開の印のマクロ名（例: MYLIB_API・mi_decl_export）。未設定なら ep-export は unknown
+#   OPTION_ENUM       : 設定項目を並べた列挙型のタグ（空白区切り。例: mi_option_e）。未設定なら list-surface は option を出さない
 #   COMPILE_COMMANDS  : 構成の compile_commands.json（ファイルかディレクトリ。断面からの相対か絶対パス）。
 #                       未設定なら断面直下と build/ の compile_commands.json を探す
 #
@@ -65,10 +68,11 @@ cfg_get() { # $1 = キー
       last = v }
     END { printf "%s", last }'
 }
-for _k in SCAN_EXCLUDE PUBLIC_HEADERS EXPORT_MACRO COMPILE_COMMANDS; do
+for _k in SCAN_EXCLUDE PUBLIC_HEADERS EXPORT_MACRO OPTION_ENUM COMPILE_COMMANDS; do
   eval "[ -n \"\${$_k+x}\" ] || $_k=\"\$(cfg_get $_k)\""
 done
 export SCAN_EXCLUDE="${SCAN_EXCLUDE:-}" PUBLIC_HEADERS="${PUBLIC_HEADERS:-}" EXPORT_MACRO="${EXPORT_MACRO:-}"
+export OPTION_ENUM="${OPTION_ENUM:-}"
 export COMPILE_COMMANDS="${COMPILE_COMMANDS:-}"
 
 TMPD="$(mktemp -d)" || { echo "unknown"; exit 0; }
@@ -288,6 +292,56 @@ cc_files() {
       print f }'
 }
 
+# 公開ヘッダの関数形式のマクロ（落とし穴 15）: path:行<TAB>名前。`_` 始まりの名前（内部用）は除く
+macros() {
+  public_headers | while IFS= read -r f; do
+    tr -d '\r' < "$f" | awk -v P="$f" 'match($0, /^[ \t]*#[ \t]*define[ \t]+[A-Za-z][A-Za-z0-9_]*\(/) {
+        n = substr($0, RSTART, RLENGTH - 1); sub(/^.*[ \t]/, "", n); print P ":" FNR "\t" n }'
+  done
+}
+# 設定項目: 公開ヘッダの OPTION_ENUM の列挙子（別名の列挙子を含む。`_` 始まりの番兵は除く）: path:行<TAB>名前
+options() {
+  [ -n "$OPTION_ENUM" ] || return 0
+  public_headers | while IFS= read -r f; do
+    tr -d '\r' < "$f" | awk -v P="$f" -v TAGS=" $OPTION_ENUM " '
+      { line = $0; out = ""
+        while (line != "") {
+          if (incom) { k = index(line, "*/"); if (!k) { line = ""; break } line = substr(line, k + 2); incom = 0; continue }
+          a = index(line, "/*"); b = index(line, "//")
+          if (b && (!a || b < a)) { out = out substr(line, 1, b - 1); break }
+          if (a) { out = out substr(line, 1, a - 1) " "; line = substr(line, a + 2); incom = 1; continue }
+          out = out line; break
+        }
+        if (out ~ /^[ \t]*#/) next
+        if (!on && match(out, /(^|[^A-Za-z0-9_])enum[ \t]+(class[ \t]+)?[A-Za-z_][A-Za-z0-9_]*/)) {
+          tag = substr(out, RSTART, RLENGTH); sub(/^.*[ \t]/, "", tag)
+          if (index(TAGS, " " tag " ")) { on = 1; body = 0; want = 0; out = substr(out, RSTART + RLENGTH) }
+        }
+        if (!on) next
+        for (i = 1; i <= length(out); i++) {
+          c = substr(out, i, 1)
+          if (!body) { if (c == "{") { body = 1; want = 1; d = 0 } else if (c ~ /[;()=*&]/) { on = 0; break } ; continue }
+          if (c == "}") { on = 0; break }
+          if (c == "(") d++; else if (c == ")") d--
+          else if (c == "," && d == 0) want = 1
+          else if (want && match(substr(out, i), /^[A-Za-z_][A-Za-z0-9_]*/)) {
+            n = substr(out, i, RLENGTH); i += RLENGTH - 1; want = 0
+            if (n !~ /^_/) print P ":" FNR "\t" n
+          }
+        }
+      }'
+  done
+}
+surface() {
+  { public_headers | decls | cut -f1-3; macros | awk '{ print $0 "\tdecl" }'; } > "$TMPD/api"
+  awk -F'\t' '{ print "api\t" $2 "\t" $1 "\tdecl" }' "$TMPD/api"
+  # 定義: 断面のソース（.c 等）にある、公開 API と同じ名前の関数
+  list_files sources | decls | awk -F'\t' -v A="$TMPD/api" '
+    BEGIN { while ((getline l < A) > 0) { split(l, p, "\t"); api[p[2]] = 1 } }
+    $3 == "def" && ($2 in api) { print "api\t" $2 "\t" $1 "\tdef" }'
+  options | awk -F'\t' '{ print "option\t" $2 "\t" $1 "\tdecl" }'
+}
+
 ep_a() { public_headers | decls | cut -f2 | sort -u; }
 ep_b() {
   [ -n "$EXPORT_MACRO" ] || return 1
@@ -318,6 +372,7 @@ count() { awk 'END { print (NR ? NR : "unknown") }'; }
 case "$SUB" in
   ep) ep_a | count ;;
   list-ep) public_headers | decls | cut -f1-3 ;;
+  list-surface) surface ;;
   ep-export) { ep_b || true; } | count ;;
   ep-diff)
     ep_a > "$TMPD/a"
@@ -373,7 +428,7 @@ case "$SUB" in
     done | sort -u
     ;;
   *)
-    echo "usage: bash gate-snippets.sh <ep|bnd|mod|tu|list-ep|ep-export|ep-diff|list-bnd|bnd-diff|list-mod|mod-cc|mod-diff|list-tu|public-headers|stack|scope|idents-function|idents-target|idents-table> <source-path>" >&2
+    echo "usage: bash gate-snippets.sh <ep|bnd|mod|tu|list-ep|list-surface|ep-export|ep-diff|list-bnd|bnd-diff|list-mod|mod-cc|mod-diff|list-tu|public-headers|stack|scope|idents-function|idents-target|idents-table> <source-path>" >&2
     exit 2
     ;;
 esac
