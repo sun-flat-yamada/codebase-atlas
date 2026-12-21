@@ -422,9 +422,13 @@ def build_body(spec: dict, source_root: Path, dep_summaries: dict[str, dict]) ->
         head.append(f"構成の条件（presence）: `{spec['presence']}`")
     if dep_summaries:
         head.append("## 下位の単位の要約")
+        room = budget // 2 // len(dep_summaries)  # 要約が本文の上限の半分を超えて、根拠を押し出さないように（#34）
         for dep in sorted(dep_summaries):
             d = dep_summaries[dep]
-            head.append(f"- {dep}: {d.get('title', '')} — {d.get('summary', '')}")
+            line = f"- {dep}: {d.get('title', '')} — {d.get('summary', '')}"
+            if approx_tokens(line) > room:
+                line = line.encode("utf-8")[: room * 4].decode("utf-8", "ignore") + "…"
+            head.append(line)
     head.append("## 根拠（行番号つき。根拠はこの範囲の path:行 で示す）")
     text = "\n\n".join(head) + "\n"
     meta: dict = {"sources": [], "truncated": False}
@@ -674,7 +678,89 @@ DEFAULT_VERIFIER_PROMPT = """あなたは検証役です。生成役とは別に
 根拠に書かれていないことを主張していたら fail にし、problems にその事実の ID（[[F-...]] の中身）と理由を書きます。
 〔高影響〕の主張（全称・唯一・不在・外部との境界）は、書かれた検証範囲の中で反例を探し、見つけたら fail にします。
 すべて言えるなら pass にし、problems は空にします。
+
+主張は 1 つずつ、根拠の行を読んでから判断します。条件（#if / #elif / else の順、&& と ||）・回数・境界の値・
+「すべて」「だけ」「常に」の範囲は、コードを追って、成り立たない場合が無いかを確かめます。
+fail の理由には、主張のどの語が、どの path:行 のコードと合わないかを書きます。
+
+次は fail にしません: 主張が触れていない細部や例外の書き落とし（「すべて」「だけ」「常に」などと言い切っていて、
+その例外が反例になるときは fail）、抜粋からは分からないと断っている記述、言い回しの好み。
 """
+
+
+IMPACT_RECHECK = """# 今回の確かめ方
+
+〔高影響〕の付いた主張だけを確かめます（ほかの主張は確認済み）。書かれた検証範囲の外も含めて Grep で反例を探し、
+見つけたときだけ fail にします。
+"""
+
+
+def compact_ranges(ranges: list[tuple[int, int]]) -> str:
+    return "・".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
+
+
+def verifier_context(spec: dict, lock: object, source_root: Path, view_root: Path, cited: list[str]) -> str:
+    """検証役に渡す、この単位の構成（#34 S0）。構成ビューを使わない単位では空。
+
+    生成役は 1 つの構成のビューを読む。検証役が構成を知らないと、ヘッダの既定値から「この枝は通る」と推し量り、
+    正しい主張を差し戻す。通るかどうかはビルドから決めた skipped.json で判断させる。
+    """
+    if view_root == source_root:
+        return ""
+    name = str(spec.get("view", "") or "")
+    out = [
+        "# この項目の構成",
+        "",
+        f"生成役は、構成 {name or '（名前なし）'} の構成ビューだけを読んでこの項目を書きました。",
+        f"- 構成の条件（presence）: {spec.get('presence') or '（指定なし）'}",
+        f"- 構成ビュー: {view_root}（この構成のビルドで通らない行を空白にした写し。行番号は元のファイルと同じ）",
+        f"- 元のファイル: {source_root}",
+    ]
+    config = lock_subset(lock, [name]) if name and isinstance(lock, dict) else None
+    if config:
+        out.append(f"- 構成の定義: {json.dumps(config, ensure_ascii=False, sort_keys=True)}")
+    dead: dict[str, list[tuple[int, int]]] = {}
+    for sk in load_skipped(spec, view_root):
+        if sk["path"] in cited:
+            dead.setdefault(sk["path"], []).append((sk["start"], sk["end"]))
+    out.append("- この構成では通らない行（コンパイラの結果から決めたもの。#if の行そのものは含まない）:")
+    out += [f"  - {path}: {compact_ranges(sorted(dead[path]))}" for path in sorted(dead)] or ["  - なし"]
+    out += [
+        "",
+        "判断のしかた:",
+        "- この構成についての主張（どの枝が通るか・どう動くか）は、この構成で成り立てばよいことにします。",
+        "  ほかの構成で成り立たないことは、fail の理由にしません。",
+        "- どの枝が通るかは、上の「通らない行」で決めます。ヘッダの既定値やビルドの設定から推し量りません。",
+        "- 構成ビューの空白は「中身が空」ではありません。通らない行の中身は元のファイルで読めます。",
+        "- 主張が条件つきで書いていること（「X が有効なとき」「X 以外では」）は、元のファイルの全部の枝で確かめます。",
+    ]
+    return "\n".join(out) + "\n"
+
+
+def previous_output(output: dict | None) -> str:
+    """作り直すときに見せる前の出力（#34 S0）。
+
+    理由だけを渡すと、生成役は全部の主張を書き直し、直した所の代わりに別の誤りが入って差し戻しが続く。
+    """
+    if not output:
+        return ""
+    return (
+        "\n## 直す元の出力\n\n理由に挙がった主張だけを、コードに合わせて直すか消す。ほかの主張は変えない。\n\n"
+        + json.dumps(output, ensure_ascii=False, indent=1)
+        + "\n"
+    )
+
+
+def previous_rejection(error: str) -> str:
+    """作り直した出力の検証に、前の差し戻しの理由を添える。
+
+    同じ主張が残っていても、検証役は呼ぶたびに見る所が違うので、前に見つけた誤りを見落として通すことがある（#34 S0）。
+    """
+    reasons = [r.strip() for r in error.split("; ") if r.strip()]
+    if not reasons:
+        return ""
+    head = "# 前の検証の差し戻しの理由\n\n前の出力を次の理由で差し戻しました。同じ誤りが残っていないかも確かめます"
+    return head + "（直っていれば理由にしません）。\n\n" + "\n".join(f"- {r}" for r in reasons) + "\n"
 
 
 # ---- 秘密情報（#27） -------------------------------------------------------------------------------

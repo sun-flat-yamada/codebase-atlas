@@ -85,6 +85,7 @@ import atlas_plan  # noqa: E402
 import atlas_review  # noqa: E402
 import atlas_skills  # noqa: E402
 import atlas_unit  # noqa: E402
+import atlas_units  # noqa: E402
 import atlas_view  # noqa: E402
 from atlas_graph import native_path, read_gate_config  # noqa: E402
 
@@ -123,6 +124,7 @@ REVIEW_PROJECTIONS = ("human-knowledge/", "ai-knowledge/skills/")
 DEFAULT_ALLOWED_TOOLS = "Read Grep Glob"
 MERGE_MESSAGE_RE = re.compile(r"^atlas: ((milestone|finish) run/[a-z0-9-]+/|sync )")
 UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+REASON_MAX = 2000  # 検証役の差し戻しの理由を残す長さ（やり直しと次の検証に渡すので、途中で切らない）
 EXIT_REFUSED = 3
 EXIT_INVALID = 4  # 出力がスキーマや根拠の検査に合わない。その単位をやり直す
 EXIT_PAUSED = 75  # sysexits の EX_TEMPFAIL。待てば続けられる
@@ -668,6 +670,9 @@ ATLAS_SOURCE_ENCODING_MAP=
 ATLAS_MAX_TRIES=3
 # 完了のゲートで検証役の合格を求めるか（required か optional）。
 ATLAS_VERIFY=required
+# 高影響の主張（全称・唯一・不在・外部との境界）のある単位の合格を、もう 1 回確かめるか（impact か off。#34）。
+# 無い設定（この行の無い古い導入）は off。
+ATLAS_VERIFY_RECHECK=impact
 # AI 用の入口（ai-knowledge/AGENTS.md）の行数の上限（G-AIK-SIZE）。
 ATLAS_ENTRY_MAX_LINES=150
 # 区画ごとの Agent Skills（ai-knowledge/skills/<名前>/SKILL.md）も作るか（on か off。#117・D25）。
@@ -720,7 +725,8 @@ DECISIONS_TEMPLATE = """# 調査の判断の記録（ADR）
 
 
 def tool_versions() -> dict[str, str]:
-    versions = {"atlas_run": VERSION, "python": platform.python_version(), "git": git(Path.cwd(), "--version")}
+    label = tool_label(FRAMEWORK_ROOT / "VERSION")  # 写しから動いているときは、写しの版
+    versions = {"atlas_run": label, "python": platform.python_version(), "git": git(Path.cwd(), "--version")}
     for name, cmd in (("graphify", ["graphify", "--version"]), ("clang", ["clang", "--version"])):
         if shutil.which(cmd[0]):
             out = subprocess.run(cmd, capture_output=True, text=True).stdout.strip().splitlines()
@@ -742,8 +748,14 @@ def begin_run(repo: Path, cfg: dict[str, str], kind: str, model: str) -> str:
     source = Path(native_path(cfg["SOURCE_PATH"]))
     commit = source_snapshot(source)
     branch = f"run/{cfg['ATLAS_NAME']}/{kind}-{today()}-{commit[:7]}"
-    if git_ok(repo, "rev-parse", "--verify", f"refs/heads/{branch}"):
-        raise InputError(f"同じ名前の解析用ブランチがもうあります: {branch}")
+    first, n = branch, 1
+    while git_ok(repo, "rev-parse", "--verify", f"refs/heads/{branch}") or (repo / "runs" / run_id(branch)).exists():
+        # 同じ日・同じ断面で始め直したとき（取りやめた・終えた走行）は番号を足す（#34 S0）。記録の無いブランチは触らない
+        known = state["runs"].get(branch, {}).get("status") in ("abandoned", "merged")
+        if not known and git_ok(repo, "rev-parse", "--verify", f"refs/heads/{branch}"):
+            raise InputError(f"同じ名前の解析用ブランチがもうあります: {branch}")
+        n += 1
+        branch = f"{first}-{n}"
     git(repo, "switch", "-c", branch)
     record = {
         "branch": branch,
@@ -774,6 +786,29 @@ def tool_files(root: Path) -> list[Path]:
     return sorted(p for p in files if "__pycache__" not in p.parts)
 
 
+def framework_commit() -> str:
+    """codebase-atlas の checkout のコミット。写す対象に未コミットの変更があれば -dirty を付ける（#34）。"""
+
+    def out(*args: str) -> str | None:
+        proc = subprocess.run([*GIT, "-C", str(FRAMEWORK_ROOT), *args], capture_output=True, text=True)
+        return proc.stdout.strip() if proc.returncode == 0 else None
+
+    commit = out("rev-parse", "HEAD")
+    if not commit:
+        return "unknown"
+    copied = [str(p) for p in (FRAMEWORK_ROOT / "tools", PLAYBOOKS_ROOT, CI_TEMPLATES_ROOT, FORMATS_ROOT) if p.exists()]
+    return commit + ("-dirty" if out("status", "--porcelain", "--", *copied) else "")
+
+
+def tool_label(version_file: Path) -> str:
+    """ツールの写しの版（例: 0.1.0+30b5393）。VERSION の番号はリリースまで動かないので、コミットまで示す（#34）。"""
+    parts = version_file.read_text(encoding="utf-8").split() if version_file.is_file() else []
+    if len(parts) != 3:
+        return VERSION
+    commit, _, dirty = parts[2].partition("-")
+    return f"{parts[1]}+{commit[:7]}" + (f"-{dirty}" if dirty else "")
+
+
 def install_tool(repo: Path, playbook: str) -> None:
     """ツールの写しを codebase-atlas/tool/ に置く（tools/atlas_*.py と、選んだ Playbook。版と中身のハッシュつき）。"""
     dest = repo / TOOL_DIR
@@ -788,8 +823,7 @@ def install_tool(repo: Path, playbook: str) -> None:
         shutil.copytree(CI_TEMPLATES_ROOT, dest / "ci-templates")
     if FORMATS_ROOT.is_dir():  # 納品用の様式（#120）。小さいので全部写す
         shutil.copytree(FORMATS_ROOT, dest / "formats")
-    proc = subprocess.run([*GIT, "-C", str(FRAMEWORK_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
-    commit = proc.stdout.strip() if proc.returncode == 0 else "unknown"
+    commit = framework_commit()
     (dest / "VERSION").write_text(f"codebase-atlas {VERSION} {commit}\n", encoding="utf-8", newline="\n")
     lines = [f"{sha256_file(f)}  {f.relative_to(dest).as_posix()}" for f in tool_files(dest)]
     (dest / MANIFEST_FILE).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
@@ -887,13 +921,15 @@ def cmd_upgrade_tool(args: argparse.Namespace) -> int:
     if current_branch(repo) != mainline(cfg):
         raise InputError(f"ツールの更新は本線 {mainline(cfg)} で行います")
     require_clean(repo)
+    before = tool_label(repo / TOOL_DIR / "VERSION")
     install_tool(repo, cfg.get("ATLAS_PLAYBOOK", ""))
+    label = tool_label(repo / TOOL_DIR / "VERSION")
     if git(repo, "status", "--porcelain", "--", TOOL_DIR):
         git(repo, "add", "-A", TOOL_DIR)
-        git(repo, "commit", "-q", "-m", f"atlas: tool {VERSION}")
-        print(f"upgraded {repo / TOOL_DIR} to {VERSION}")
+        git(repo, "commit", "-q", "-m", f"atlas: tool {label}")
+        print(f"upgraded {repo / TOOL_DIR}: {before} -> {label}")
     else:
-        print("ツールは同じ版です")
+        print(f"ツールは同じ版です: {label}")
     return 0
 
 
@@ -991,8 +1027,13 @@ def cmd_finish(args: argparse.Namespace) -> int:
     require_clean(repo)
     require_mainline_intact(repo, cfg)
     check_completion(repo, run["kind"])
+    before = git(repo, "rev-parse", "HEAD")
     record_denominator(repo, cfg, branch)
-    run_gate(repo, cfg, "finish")
+    try:
+        run_gate(repo, cfg, "finish")
+    except BaseException:  # ゲートのコマンドが無い・途中で止めたときも
+        git(repo, "reset", "-q", "--keep", before, check=False)  # 分母の記録は、合格したときだけ残す（#34 S0）
+        raise
     merge_into_mainline(repo, cfg, branch, "finish")
     run["status"] = "merged"
     run["finished_at"] = now_iso()
@@ -2633,7 +2674,10 @@ def unit_view_root(repo: Path, spec: dict, source: Path) -> Path:
 
 
 def choose_model(cfg: dict[str, str], spec: dict | None, model: str, effort: str) -> tuple[str, str, str]:
-    """使うモデル・effort・選んだ表の行を決める（#29）。手で渡したもの > 割り振りの表 > ATLAS_MODEL・ATLAS_EFFORT。"""
+    """使うモデル・effort・選んだ表の行を決める（#29）。
+
+    手で渡したもの > 単位の定義の model・effort（#34）> 割り振りの表 > ATLAS_MODEL・ATLAS_EFFORT。
+    """
     try:
         rules = atlas_unit.parse_model_rules(cfg.get("ATLAS_MODEL_RULES", ""))
     except atlas_unit.UnitError as e:
@@ -2641,7 +2685,18 @@ def choose_model(cfg: dict[str, str], spec: dict | None, model: str, effort: str
     default_effort = cfg.get("ATLAS_EFFORT", "")
     if default_effort and default_effort not in atlas_unit.EFFORTS:
         raise InputError(f"ATLAS_EFFORT は {'・'.join(atlas_unit.EFFORTS)} のどれかです: {default_effort}")
-    hit = atlas_unit.route_model(spec, rules) if spec and not model else None
+    if spec and not model and (spec.get("model") or spec.get("effort")):
+        own = str(spec.get("effort") or "")
+        if own and own not in atlas_unit.EFFORTS:
+            raise InputError(f"単位の定義の effort は {'・'.join(atlas_unit.EFFORTS)} のどれかです: {own}")
+        routed = atlas_unit.route_model(spec, rules) or {"model": "", "effort": ""}  # 書いていない欄は表のまま
+        hit = {
+            "rule": "unit",
+            "model": str(spec.get("model") or "") or routed["model"],
+            "effort": own or routed["effort"],
+        }
+    else:
+        hit = atlas_unit.route_model(spec, rules) if spec and not model else None
     rule = hit["rule"] if hit else ""
     model = model or (hit["model"] if hit else "") or cfg.get("ATLAS_MODEL", "")
     effort = effort or (hit["effort"] if hit else "") or default_effort
@@ -2789,7 +2844,9 @@ def cmd_ask(args: argparse.Namespace) -> int:
         extra = ["--append-system-prompt-file", str(ctx["prefix_path"])]
         extra += ["--json-schema", atlas_unit.canonical(atlas_unit.ITEM_SCHEMA)]
         # 理由は検証役（LLM）の文で、コードの行を引くことがある。本文と同じく秘密を伏せてから足す（#27）
-        feedback = retry_feedback(all_unit_records(repo, unit))
+        feedback, fixing = retry_feedback(all_unit_records(repo, unit))
+        if fixing:
+            feedback += atlas_unit.previous_output(find_output(repo, branch, unit))
         feedback, _ = atlas_unit.redact(feedback, scan_text(cfg, feedback))
         prompt = (prompt + "\n\n" if prompt else "") + ctx["body"] + feedback
     else:
@@ -2894,42 +2951,103 @@ def cmd_ask(args: argparse.Namespace) -> int:
     return EXIT_REFUSED
 
 
-def retry_feedback(records: list[dict]) -> str:
-    """前の試行が 1 段目の検査に落ちたとき、その理由を本文の最後に足す（#16 のやり直しを、同じ誤りで使い切らない）。
+def retry_feedback(records: list[dict]) -> tuple[str, bool]:
+    """前の試行が落ちた理由を、本文の最後に足す文にする（#16 のやり直しを、同じ誤りで使い切らない）。
 
     同じ文脈を送り直すだけだと、生成役は同じ誤り（高影響の語に scope が無い、など）を繰り返し、上限で保留になる
     （#34 S0 で、3 回とも同じ理由で落ちた単位があった）。理由は入力指紋にも文脈のハッシュにも入れない:
     指紋は単位の入力（コード・前置き）で決まり、やり直しの回数では変わらない。
+
+    返すのは（文, 検証役が差し戻した出力を直す途中か）。差し戻しの理由は、その後の作り直しが 1 段目に落ちても、
+    利用枠で止まっても、次の出力ができるまで残す（#34）。一時停止などの、出力の無い記録は見ない。
     """
-    if not records or not records[-1].get("error"):
-        return ""
-    status = records[-1].get("status")
-    if status == "invalid":
-        heading = "前の出力が 1 段目の検査に落ちた理由（直して出し直す）"
-    elif status == "rejected":
-        # 検証役の差し戻しも同じ: 理由を渡さないと、同じ言い過ぎを繰り返して保留になる（#34 S0）
-        heading = "前の出力を検証役が差し戻した理由（直して出し直す）"
-    elif status == "held":
-        # 保留を人が「作り直す」に決めた後の --redo。保留の理由（最後の誤り）を渡す
-        heading = "前の出力が保留になった理由（直して出し直す）"
-    else:
-        return ""
-    reasons = [r.strip() for r in str(records[-1]["error"]).split("; ") if r.strip()]
-    return f"\n\n## {heading}\n\n" + "\n".join(f"- {r}" for r in reasons) + "\n"
+    rejected = ""
+    later: dict = {}
+    for r in reversed(records):
+        if r["status"] in ("invalid", "held"):
+            later = later or r
+        elif r["status"] == "rejected":
+            rejected = str(r.get("error", ""))
+            break
+        elif r["status"] in ("done", "verified", "checked"):
+            break
+    if rejected and later.get("status") == "held" and str(later.get("error", "")).endswith(rejected):
+        later = {}  # 差し戻しの直後の保留。理由は差し戻しと同じ
+    out = ""
+
+    def section(heading: str, error: str) -> str:
+        reasons = [x.strip() for x in error.split("; ") if x.strip()]
+        return f"\n\n## {heading}\n\n" + "\n".join(f"- {x}" for x in reasons) + "\n" if reasons else ""
+
+    if rejected:
+        out += section("前の出力を検証役が差し戻した理由（直して出し直す）", rejected)
+    if later.get("error"):
+        if rejected:
+            heading = "その後の作り直しが検査に落ちた理由（落ちた出力は載せていない。同じ誤りを避ける）"
+        elif later["status"] == "held":  # 保留を人が「作り直す」に決めた後の --redo
+            heading = "前の出力が保留になった理由（直して出し直す）"
+        else:
+            heading = "前の出力が 1 段目の検査に落ちた理由（直して出し直す）"
+        out += section(heading, str(later["error"]))
+    return out, bool(rejected)
 
 
-def cmd_units_order(args: argparse.Namespace) -> int:
-    """前置きが同じ単位を続けて並べる（プロンプトキャッシュの 5 分の間に続けて使う。#17）。"""
+def cmd_units_set_model(args: argparse.Namespace) -> int:
+    """単位の定義に使うモデルを書く（保留になった単位を上位のモデルで作り直す。#34）。
+
+    モデルは入力指紋に入る。ask --model で渡すだけだと、次に既定で回したときに指紋が変わって作り直しになるので、
+    計画の側に残す。
+    """
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    working_run(repo, load_state(repo))
+    if own_dir(repo) != repo:
+        raise InputError("単位の定義は、区画のブランチではなく解析用ブランチで直します")
+    if not (args.model or args.effort or args.clear):
+        raise InputError("--model・--effort・--clear のどれかを渡してください")
+    for path in sorted((repo / atlas_plan.UNITS_DIR).glob("*.json")):
+        spec = json.loads(path.read_text(encoding="utf-8"))
+        if spec.get("unit") == args.unit:
+            break
+    else:
+        raise InputError(f"単位の定義がありません: {args.unit}")
+    before = dict(spec)
+    for key, value in (("model", args.model), ("effort", args.effort)):
+        if args.clear:
+            spec.pop(key, None)
+        if value:
+            spec[key] = value
+    if spec == before:
+        print(f"同じ設定です: {args.unit}")
+        return 0
+    rel = path.relative_to(repo).as_posix()
+    if git(repo, "status", "--porcelain", "--", rel):
+        raise InputError(f"未コミットの変更があります: {rel}")
+    write_json(path, spec)
+    git(repo, "add", "--", rel)
+    git(repo, "commit", "-q", "-m", f"atlas: model of unit {args.unit}", "--", rel)
+    print(f"{args.unit}: model={spec.get('model') or '既定'} effort={spec.get('effort') or '既定'}")
+    if unit_state(all_unit_records(repo, args.unit)).get("gen") == "held":
+        print(f"保留です。キューで決めてから ask --unit-file {ATLAS_DIR}/{rel} --redo で作り直す")
+    return 0
+
+
+def ordered_specs(repo: Path, folder: Path) -> list[tuple[str, str, Path]]:
+    """フォルダの単位の定義を、作る順（下位が先・前置きが同じ単位を続ける）に並べる。"""
     rows = []
-    for path in sorted(Path(args.specs).glob("*.json")):
+    for path in sorted(folder.glob("*.json")):
         try:
             spec = atlas_unit.load_spec(path)
             prefix = atlas_unit.build_prefix(repo, spec)
         except (atlas_unit.UnitError, json.JSONDecodeError) as e:
             raise InputError(f"{path}: {e}") from e
         rows.append((atlas_unit.sha256_text(prefix), spec["unit"], path, list(spec.get("depends_on", []))))
-    for prefix_sha, unit, path in dependency_order(rows):
+    return dependency_order(rows)
+
+
+def cmd_units_order(args: argparse.Namespace) -> int:
+    """前置きが同じ単位を続けて並べる（プロンプトキャッシュの 5 分の間に続けて使う。#17）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    for prefix_sha, unit, path in ordered_specs(repo, Path(args.specs)):
         print(f"{prefix_sha[:12]}\t{unit}\t{path}")
     return 0
 
@@ -3077,6 +3195,11 @@ def unit_state(records: list[dict]) -> dict:
     return state
 
 
+def next_step(st: dict) -> str:
+    """終わっていない単位で次にすること。差し戻した出力は検証し直さず、作り直す（#34）。"""
+    return "verify" if st.get("gen") == "done" and st.get("verify") != "rejected" else "generate"
+
+
 def unit_finished(st: dict, cfg: dict[str, str]) -> bool:
     if st.get("gen") == "held":
         return True
@@ -3155,6 +3278,29 @@ def cmd_check_unit(args: argparse.Namespace) -> int:
     return 1 if problems else 0
 
 
+def read_verdict(verdict: object) -> tuple[str, str]:
+    """検証役の返した判定を、記録の状態と理由にする。形が合わないのは検証役の不調で、単位の失敗にしない。"""
+    problems = (
+        ["structured_output がありません"]
+        if not isinstance(verdict, dict)
+        else atlas_unit.validate(verdict, atlas_unit.VERDICT_SCHEMA)
+    )
+    if not problems and (verdict["verdict"] == "pass") == bool(verdict["problems"]):
+        problems = ["判定と理由が食い違っています（合格なのに理由がある、差し戻しなのに理由が無い）"]
+    if problems:
+        return "paused", "verifier-output: " + "; ".join(problems[:3])
+    error = "; ".join(f"{x['fact']}: {' '.join(x['reason'].split())}" for x in verdict["problems"])
+    return ("verified" if verdict["verdict"] == "pass" else "rejected"), error[:REASON_MAX]
+
+
+def last_rejection(records: list[dict]) -> str:
+    """いちばん新しい検証が差し戻しなら、その理由（合格していれば空。その後の生成のやり直しは数えない）。"""
+    for r in reversed(records):
+        if r.get("phase") == "verify" and r["status"] in ("verified", "rejected"):
+            return str(r.get("error", "")) if r["status"] == "rejected" else ""
+    return ""
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     """検証役（#37）。1 段目に合格した単位だけを、生成役の文脈を見せずに確かめる。
 
@@ -3178,6 +3324,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if st.get("verify") == "verified" and not args.redo:
         print(f"skip {unit}（検証済み）")
         return 0
+    if st.get("verify") == "rejected" and not args.redo:
+        # 同じ出力をもう一度見せると、前に見つけた誤りを見落として通すことがある（#34 S0 で 2 単位）
+        print(f"REJECTED {unit} は差し戻し済みです。ask で作り直してから検証する", file=sys.stderr)
+        return EXIT_INVALID
     base = own_dir(repo)
     item_id = make_id("aik", spec["part"], spec["key"])
     item = next(
@@ -3203,49 +3353,61 @@ def cmd_verify(args: argparse.Namespace) -> int:
     prompt_path = repo / spec["verifier_prompt"] if spec.get("verifier_prompt") else None
     instructions = prompt_path.read_text(encoding="utf-8") if prompt_path else atlas_unit.DEFAULT_VERIFIER_PROMPT
     text = item.read_text(encoding="utf-8")
-    prompt = f"{instructions}\n\n# 確かめる項目\n\n{text}"
-    prompt, red = atlas_unit.redact(prompt, scan_text(cfg, prompt))
+    lock_path = repo / LOCK_FILE
+    lock = json.loads(lock_path.read_text(encoding="utf-8")) if lock_path.is_file() else None
+    cited = sorted({atlas_unit.norm_path(s["path"]) for s in spec["sources"]})
+    try:
+        context = atlas_unit.verifier_context(spec, lock, source, view_root, cited)
+    except atlas_unit.UnitError as e:
+        raise InputError(str(e)) from e
+    context += atlas_unit.previous_rejection(last_rejection(records))
+    prompt = f"{instructions}\n\n{context}\n# 確かめる項目\n\n{text}"
     model = args.model or cfg.get("ATLAS_VERIFIER_MODEL", "") or cfg.get("ATLAS_MODEL", "")
-    proc = subprocess.run(
-        [*claude_argv(cfg, add_dirs, model), "--json-schema", atlas_unit.canonical(atlas_unit.VERDICT_SCHEMA)],
-        cwd=session_dir(repo),
-        input=prompt,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=claude_env(cfg),
-    )
-    result, retries = parse_stream(proc.stdout)
-    status, error, resets_at = classify(result, retries, proc.returncode)
-    verdict = (result or {}).get("structured_output")
-    if status == "done":
-        problems = (
-            ["structured_output がありません"]
-            if verdict is None
-            else atlas_unit.validate(verdict, atlas_unit.VERDICT_SCHEMA)
+
+    def check(text: str) -> tuple[str, str, int | None, dict]:
+        """検証役を 1 回呼び、判定と、その呼び出しの記録を返す。"""
+        text, red = atlas_unit.redact(text, scan_text(cfg, text))
+        proc = subprocess.run(
+            [*claude_argv(cfg, add_dirs, model), "--json-schema", atlas_unit.canonical(atlas_unit.VERDICT_SCHEMA)],
+            cwd=session_dir(repo),
+            input=text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=claude_env(cfg),
         )
-        if problems:
-            status, error = "paused", "verifier-output: " + "; ".join(problems[:3])  # 検証役の不調は単位の失敗にしない
-        else:
-            status = "verified" if verdict["verdict"] == "pass" else "rejected"
-            error = "; ".join(f"{x['fact']}: {x['reason']}" for x in verdict["problems"])[:500]
-    record = {
-        "unit": unit,
-        "phase": "verify",
-        "status": status,
-        "error": error,
-        "resets_at": resets_at,
-        "model": model,
-        "cost_usd": (result or {}).get("total_cost_usd"),
-        "usage": (result or {}).get("usage"),
-        "metrics": usage_metrics(result),
-        "num_turns": (result or {}).get("num_turns"),
-        "duration_ms": (result or {}).get("duration_ms"),
-        "session_id": (result or {}).get("session_id", ""),
-        "input_fingerprint": st.get("fp", ""),
-        "redactions": red,
-        "at": now_iso(),
-    }
+        result, retries = parse_stream(proc.stdout)
+        status, error, resets_at = classify(result, retries, proc.returncode)
+        if status == "done":
+            status, error = read_verdict((result or {}).get("structured_output"))
+        return (
+            status,
+            error,
+            resets_at,
+            {
+                "unit": unit,
+                "phase": "verify",
+                "status": status,
+                "error": error,
+                "resets_at": resets_at,
+                "model": model,
+                "cost_usd": (result or {}).get("total_cost_usd"),
+                "usage": (result or {}).get("usage"),
+                "metrics": usage_metrics(result),
+                "num_turns": (result or {}).get("num_turns"),
+                "duration_ms": (result or {}).get("duration_ms"),
+                "session_id": (result or {}).get("session_id", ""),
+                "input_fingerprint": st.get("fp", ""),
+                "redactions": red,
+                "at": now_iso(),
+            },
+        )
+
+    status, error, resets_at, record = check(prompt)
+    if status == "verified" and "〔高影響" in text and cfg.get("ATLAS_VERIFY_RECHECK", "off") == "impact":
+        # 高影響の主張は、合格をもう 1 回の独立した確認で裏づける（検証役の見落としは呼ぶたびに違う。#34 S0）
+        append_unit(repo, branch, {**record, "status": "checked"})
+        status, error, resets_at, record = check(f"{prompt}\n\n{atlas_unit.IMPACT_RECHECK}")
     if status == "rejected":
         held = hold_reason(records, record, cfg)
         if held:
@@ -3259,8 +3421,15 @@ def cmd_verify(args: argparse.Namespace) -> int:
             return EXIT_INVALID
     path = append_unit(repo, branch, record)
     if status == "verified":
-        mark_verified(item)
-        rebuild_human(repo)  # 人間用の「未検証」の印を外す（投影は台帳と単位の記録から決まる）
+        if base in item.parents:
+            mark_verified(item)
+        else:  # 区画で、取り込み済みの項目を確かめた: 本体は書かず、区画に写した項目に印を付ける（shard merge が戻す）
+            own = base / item.relative_to(repo)
+            own.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(item, own)
+            mark_verified(own)
+        if base == repo:  # 区画では共有の投影を書かない（shard merge の組み立てで作り直す。#34）
+            rebuild_human(repo)  # 人間用の「未検証」の印を外す（投影は台帳と単位の記録から決まる）
     if status in ("verified", "rejected"):
         # すぐコミットする。残しておくと、次の ask が失敗して書きかけを捨てるときに一緒に消える（#34 S0）
         commit_unit(repo, branch, f"atlas: verify {unit} {status}")
@@ -3332,11 +3501,21 @@ def unit_graph_problems(repo: Path) -> list[str]:
         except (atlas_unit.UnitError, json.JSONDecodeError) as e:
             problems.append(str(e))
             continue
+        if spec["unit"] in specs:
+            problems.append(f"同じ名前の単位が複数あります: {spec['unit']}（{path.name}）")
         specs[spec["unit"]] = spec
+    wide: list[str] = []
     for unit, spec in sorted(specs.items()):
+        view, cond = str(spec.get("view", "") or ""), str(spec.get("presence", "") or "").strip()
+        if view and cond != view:
+            # 1 つの構成のビューだけを読んだ主張が、ほかの構成でも成り立つとは言えない（#34 S0）
+            wide.append(
+                f"{unit} は構成 {view} のビューだけを読むので、presence は {view} にします（いまは {cond or '空'}）"
+            )
         for dep in spec.get("depends_on", []):
             if dep not in specs:
                 problems.append(f"{unit} の依存先 {dep} は、どの単位の定義にもありません")
+    problems += capped(wide, "presence がビューの構成と違う単位")
     for group in dependency_cycles({u: [d for d in s.get("depends_on", []) if d in specs] for u, s in specs.items()}):
         problems.append(
             "依存が輪になっています（どれも先に作れません）: "
@@ -3455,10 +3634,107 @@ def cmd_plan_partition(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_plan_sync_units(args: argparse.Namespace) -> int:
+def cmd_plan_units(args: argparse.Namespace) -> int:
+    """区画と構成ビューから、1 ファイル 1 単位の定義を 01-plan/units/ に作る（#34）。書き換えるのは自分の定義だけ。"""
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
-    working_run(repo, load_state(repo))
+    cfg = load_config(repo)
+    branch = working_run(repo, load_state(repo))
     model = atlas_plan.load_model(repo)
+    if args.budget_tokens < 2000:
+        raise InputError("--budget-tokens は 2000 以上にしてください")
+    source = source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
+    views = []
+    for name in args.view:
+        root = unit_view_root(repo, {"view": name}, source)
+        unsure = root.parent / "unknown.json"
+        data = json.loads(unsure.read_text(encoding="utf-8")) if unsure.is_file() else {}
+        views.append((name, root, set(data.get("files", []))))
+    if not views and len(lock_configs(repo)) > 1:
+        raise InputError("構成が複数あります。読む構成ビューを --view で、優先する順に指定してください")
+    exclude = atlas_graph.compile_exclude(cfg.get("SOURCE_EXCLUDE", ""))
+    globs = args.include or list(atlas_units.DEFAULT_GLOBS)
+    files = [
+        f
+        for f in sorted(p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file())
+        if atlas_units.matches(f, globs)
+        and not atlas_units.matches(f, args.exclude)
+        and not atlas_graph.is_excluded(f, exclude)
+    ]
+    if not files:
+        raise InputError(f"単位にするファイルがありません（--include: {' '.join(globs)}）")
+    bad = [f for f in files if not UNIT_RE.match(f"mod/{f}")]
+    if bad:
+        raise InputError(f"単位の名前に使えない文字を含むパスがあります: {', '.join(bad[:5])}（--exclude で外す）")
+    graph_deps = None
+    if args.graph:
+        graph_deps = {}
+        for a, b in graph_inputs(args.graph, cfg)[1]:
+            graph_deps.setdefault(a, set()).add(b)
+    try:
+        specs, report = atlas_units.make_specs(
+            files,
+            source,
+            views,
+            lambda f: atlas_plan.partition_of(f, model["partitions"]),
+            graph_deps,
+            args.budget_tokens,
+        )
+    except atlas_unit.UnitError as e:
+        raise InputError(str(e)) from e
+    units_dir = repo / atlas_plan.UNITS_DIR
+    old: dict[Path, dict] = {}
+    for path in sorted(units_dir.glob("*.json")):
+        try:
+            old[path] = atlas_unit.load_spec(path)
+        except (atlas_unit.UnitError, json.JSONDecodeError) as e:
+            raise InputError(f"{path}: {e}") from e
+    ours = {path for path, spec in old.items() if spec.get("made_by") == atlas_units.MADE_BY}
+    by_hand = {spec["unit"] for path, spec in old.items() if path not in ours}
+    wanted: dict[Path, dict] = {}
+    kept = []
+    for spec in specs:
+        if spec["unit"] in by_hand and not args.force:
+            kept.append(spec["unit"])  # 人が書いた定義は残す
+            continue
+        path = units_dir / f"{atlas_unit.slug(spec['unit'])}.json"
+        same = [p for p, o in old.items() if o["unit"] == spec["unit"]]  # 人が別のファイル名で書いた定義も置き換える
+        ours |= set(same)
+        if path in wanted or (path in old and old[path]["unit"] != spec["unit"]):
+            other = (wanted.get(path) or old[path])["unit"]
+            raise InputError(f"単位の定義のファイル名が重なります: {spec['unit']} と {other}")
+        wanted[path] = atlas_units.carry_over(spec, old[same[0]] if same else {})
+    for rel, text in (
+        (atlas_units.CONVENTIONS, atlas_units.DEFAULT_CONVENTIONS),
+        (atlas_units.PROMPT, atlas_units.DEFAULT_PROMPT),
+    ):
+        if not (repo / rel).is_file():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text, encoding="utf-8", newline="\n")
+            print(f"wrote {rel}（既定。解析対象に合わせて直す）")
+    units_dir.mkdir(parents=True, exist_ok=True)
+    gone = sorted({old[p]["unit"] for p in ours - set(wanted)} - {s["unit"] for s in wanted.values()})
+    for path in ours - set(wanted):
+        path.unlink()
+    for path, spec in wanted.items():
+        write_json(path, spec)
+    report["kept_by_hand"] = sorted(kept)
+    write_json(repo / atlas_units.REPORT, report)
+    print(
+        f"units {len(wanted)}（ファイル {len(files)}・分けたファイル {len(report['split_files'])}・"
+        f"単位にしないファイル {len(report['left_out'])}・外した依存の辺 {len(report['cut_dependencies'])}）"
+        f" 詳しくは {atlas_units.REPORT}"
+    )
+    if kept:
+        print(f"note: 人が書いた定義を残しました: {', '.join(kept[:5])}（{len(kept)} 件。置き換えるなら --force）")
+    for unit in gone:
+        print(f"removed {unit}（承認済みの計画から減らすときは ADR が要る）")
+    loose = sorted(s["unit"] for s in wanted.values() if s["part"] == "unassigned")
+    if loose:
+        print(f"note: どの区画にも入らない単位 {len(loose)} 件（例: {loose[0]}）", file=sys.stderr)
+    return sync_units(repo, model)
+
+
+def sync_units(repo: Path, model: dict) -> int:
     model["units"] = planned_units(repo)
     atlas_plan.write_model(repo, model)
     print(f"units {len(model['units'])}")
@@ -3466,6 +3742,12 @@ def cmd_plan_sync_units(args: argparse.Namespace) -> int:
     for p in problems:
         print(f"NG {p}", file=sys.stderr)
     return 1 if problems else 0
+
+
+def cmd_plan_sync_units(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    working_run(repo, load_state(repo))
+    return sync_units(repo, atlas_plan.load_model(repo))
 
 
 def churn_counts(source: Path, commit: str, commits: int) -> dict[str, int]:
@@ -4096,7 +4378,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     for u in units:
         st = unit_state(all_unit_records(repo, u))
         if not unit_finished(st, cfg):
-            print(f"pending {u}\t{'verify' if st.get('gen') == 'done' else 'generate'}")
+            print(f"pending {u}\t{next_step(st)}")
     return 0
 
 
@@ -4194,7 +4476,13 @@ def cmd_units_pending(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
     working_run(repo, load_state(repo))
-    planned = [x.strip() for x in Path(args.plan).read_text(encoding="utf-8").splitlines()]
+    plan = Path(args.plan)
+    if plan.is_dir():  # 単位の定義のフォルダ（01-plan/units）なら、units order と同じ順（#34 S0）
+        planned = [unit for _, unit, _ in ordered_specs(repo, plan)]
+    elif plan.is_file():
+        planned = [x.strip() for x in plan.read_text(encoding="utf-8").splitlines()]
+    else:
+        raise InputError(f"計画がありません: {plan}")
     seen: set[str] = set()
     for u in planned:
         if not u or u.startswith("#") or u in seen:
@@ -4203,7 +4491,7 @@ def cmd_units_pending(args: argparse.Namespace) -> int:
         st = unit_state(all_unit_records(repo, u))
         if unit_finished(st, cfg):
             continue
-        print(f"{u}\t{'verify' if st.get('gen') == 'done' else 'generate'}")
+        print(f"{u}\t{next_step(st)}")
     return 0
 
 
@@ -4623,7 +4911,7 @@ def build_parser() -> argparse.ArgumentParser:
     un = sub.add_parser("units", help="単位の進み具合")
     uns = un.add_subparsers(dest="units_cmd", required=True)
     up = with_repo(uns.add_parser("pending", help="計画した単位のうち、終わっていないもの"))
-    up.add_argument("--plan", required=True, help="単位の名前を 1 行に 1 つ書いたファイル")
+    up.add_argument("--plan", required=True, help="単位の名前を 1 行に 1 つ書いたファイルか、単位の定義のフォルダ")
     up.set_defaults(func=cmd_units_pending)
     uw = with_repo(uns.add_parser("worklist", help="差分から作り直す単位の作業リストを作る（#112）"))
     uw.add_argument("--diff", help="unified diff のファイル（- で標準入力）")
@@ -4633,6 +4921,12 @@ def build_parser() -> argparse.ArgumentParser:
     uw.add_argument("--out", help=f"作業リストの置き場（既定: {WORKLIST}。同じ名前の .json に理由）")
     uw.set_defaults(func=cmd_units_worklist)
     with_repo(uns.add_parser("report", help="単位の数と利用量の集計")).set_defaults(func=cmd_units_report)
+    um = with_repo(uns.add_parser("set-model", help="単位の定義に、使うモデル・effort を書く（#34）"))
+    um.add_argument("unit")
+    um.add_argument("--model")
+    um.add_argument("--effort", choices=atlas_unit.EFFORTS)
+    um.add_argument("--clear", action="store_true", help="前の指定を消す（既定に戻す）")
+    um.set_defaults(func=cmd_units_set_model)
     uo = with_repo(uns.add_parser("order", help="前置きが同じ単位を続けて並べる"))
     uo.add_argument("--specs", required=True, help="単位の定義（*.json）を置いたディレクトリ")
     uo.set_defaults(func=cmd_units_order)
@@ -4686,6 +4980,16 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--slack", type=float, default=0.2, help="前の区画を分けるのは上限 ×(1+slack) を越えたときだけ")
     pp.add_argument("--depth", type=int, default=1, help="新しいファイルの区画を切り始める深さ")
     pp.set_defaults(func=cmd_plan_partition)
+    pu = with_repo(pls.add_parser("units", help="区画と構成ビューから、1 ファイル 1 単位の定義を作る（#34）"))
+    pu.add_argument("--view", action="append", default=[], help="読む構成ビュー（繰り返す。最初に合う構成を使う）")
+    pu.add_argument(
+        "--include", action="append", default=[], help="単位にするファイルの glob（既定: C / C++ の拡張子）"
+    )
+    pu.add_argument("--exclude", action="append", default=[], help="外すファイルの glob")
+    pu.add_argument("--graph", help="graph.json（依存を #include でなくコードグラフの辺から取る）")
+    pu.add_argument("--budget-tokens", type=int, default=atlas_unit.DEFAULT_BUDGET_TOKENS, help="1 単位の本文の上限")
+    pu.add_argument("--force", action="store_true", help="同じ名前の、人が書いた定義も置き換える")
+    pu.set_defaults(func=cmd_plan_units)
     with_repo(pls.add_parser("sync-units", help="単位の一覧を 01-plan/units に合わせる")).set_defaults(
         func=cmd_plan_sync_units
     )
