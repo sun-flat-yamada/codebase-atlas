@@ -366,6 +366,8 @@ class VerifierTest(GateCase):
         verify = [r for r in self.unit_records() if r.get("phase") == "verify"][-1]
         self.assertEqual(verify["metrics"]["input_tokens"], 5)  # 検証役の利用量も同じ形で残る（#18）
         self.assertTrue(verify["metrics"]["usage_reported"])
+        # 合格はすぐコミットする（次の ask が書きかけを捨てるときに消えない。#34 S0）
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
         self.assertIn("skip", self.r("verify", "--unit-file", str(spec))[1])
 
     def test_rejection_sends_the_unit_back(self):
@@ -376,6 +378,7 @@ class VerifierTest(GateCase):
         )
         rc, _, _ = self.r("verify", "--unit-file", str(spec))
         self.assertEqual(rc, atlas_run.EXIT_INVALID)
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
         self.assertNotIn("skip", self.ask(spec)[1])  # 差し戻した単位は、指紋が同じでも作り直す
 
 
