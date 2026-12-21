@@ -3253,6 +3253,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         mark_verified(item)
         rebuild_human(repo)  # 人間用の「未検証」の印を外す（投影は台帳と単位の記録から決まる）
     if status in ("verified", "rejected"):
+        # すぐコミットする。残しておくと、次の ask が失敗して書きかけを捨てるときに一緒に消える（#34 S0）
+        commit_unit(repo, branch, f"atlas: verify {unit} {status}")
         print(json.dumps({"unit": unit, "verdict": status, "problems": error}, ensure_ascii=False))
         return 0 if status == "verified" else EXIT_INVALID
     git(repo, "add", str(path.relative_to(repo)))
