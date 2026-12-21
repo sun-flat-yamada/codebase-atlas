@@ -117,6 +117,10 @@ class FakeCase(unittest.TestCase):
         out = self.root / "views"
         atlas_view.write(out / "cfg-a", self.run_build(self.PLAN), self.src, materialize=True)
         view = (out / "cfg-a" / "view" / "a.c").read_text(encoding="utf-8").splitlines()
+        # 通らない行の無いファイル（b.c）も写す。UNKNOWN（bad.c）は空白にせず写す（#34）
+        self.assertEqual((out / "cfg-a" / "view" / "b.c").read_text(encoding="utf-8"), '#include "h.h"\nint b;\n')
+        self.assertEqual((out / "cfg-a" / "view" / "bad.c").read_text(encoding="utf-8"), '#include "gen.h"\nint bad;\n')
+        self.assertFalse((out / "cfg-a" / "view" / "lone.c").exists())
         # 調査ランナーが読む置き場と同じ（atlas_run.view_dir。#34 S0 で食い違っていた）
         with mock.patch.object(atlas_run, "views_root", return_value=out):
             self.assertTrue((atlas_run.view_dir(self.root, "cfg-a") / "a.c").is_file())

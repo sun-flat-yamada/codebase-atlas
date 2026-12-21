@@ -197,6 +197,7 @@ def build(entries: list[dict], source: Path, jobs: int = 0, exclude: Path | None
         "variance": variance,
         "unknown": {"tus": unknown, "files": sorted(seen_failed - built)},
         "unbuilt": [p for p in all_sources if p not in built and p not in seen_failed],
+        "built": sorted(built),
         "translation_units": len(results),
     }
 
@@ -212,10 +213,15 @@ def write(out: Path, result: dict, source: Path, materialize: bool) -> None:
     dump("unknown.json", result["unknown"])
     (out / "unbuilt.txt").write_text("".join(p + "\n" for p in result["unbuilt"]), encoding="utf-8")
     if materialize:
-        by_path: dict[str, set[int]] = {}
+        # 構成ビューは、この構成で読むファイルの写しをすべて持つ（通らない行が無いファイルもそのまま写す）。
+        # 通らない行のあるファイルだけを写すと、生成役が「ファイルがありません」で止まる（#34 S0 で見つけた）。
+        # UNKNOWN のファイルは空白にせず写す（GP-5: 通らないとも言わない）。ビルドに入らないファイルは写さない。
+        by_path: dict[str, set[int]] = {rel: set() for rel in result.get("built", [])}
+        for rel in result["unknown"].get("files", []):
+            by_path.setdefault(rel, set())
         for r in result["skipped"]:
             by_path.setdefault(r["path"], set()).update(range(r["start"], r["end"] + 1))
-        for rel, blank in by_path.items():
+        for rel, blank in sorted(by_path.items()):
             text = (source / rel).read_bytes().decode("utf-8", "replace").splitlines(keepends=True)
             body = "".join(
                 ("\n" if line.endswith("\n") else "") if n in blank else line for n, line in enumerate(text, 1)
