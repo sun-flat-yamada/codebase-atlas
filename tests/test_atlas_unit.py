@@ -275,6 +275,11 @@ class ContextTest(UnitPipelineCase):
         mods = [i for i, u in enumerate(units) if u.startswith("mod/")]
         self.assertEqual(mods[1] - mods[0], 1)  # 前置きが同じ単位は続く
 
+    def test_units_order_reports_duplicate_names(self):
+        rows = [("a", "mod/x", Path("x1.json"), []), ("a", "mod/x", Path("x2.json"), [])]
+        with self.assertRaisesRegex(atlas_run.InputError, "同じ名前の単位"):
+            atlas_run.dependency_order(rows)
+
     def test_units_order_puts_dependencies_first(self):
         """下位の単位（depends_on）を先に並べる。前置きの順だけだと ask が「まだ終わっていない」で止まる（#34）。"""
         self.commit("01-plan/prompts/api.md", "API を要約する\n")
@@ -391,6 +396,8 @@ class StructuredOutputTest(UnitPipelineCase):
         rejected = {"status": "rejected", "error": "F-x: 根拠と逆"}
         self.assertIn("検証役が差し戻した理由", atlas_run.retry_feedback([done, rejected]))
         self.assertIn("F-x: 根拠と逆", atlas_run.retry_feedback([done, rejected]))
+        held = {"status": "held", "error": "3 回合わなかった: F-x: 根拠と逆"}
+        self.assertIn("保留になった理由", atlas_run.retry_feedback([done, held]))
 
 
 class FingerprintTest(UnitPipelineCase):

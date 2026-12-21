@@ -223,6 +223,19 @@ class SecretTest(GateCase):
         rec = self.records()[-1]
         self.assertEqual(rec["redactions"][0]["source"], "src/net.c:4")
 
+    def test_verifier_reason_is_redacted_before_the_redo(self):
+        """差し戻しの理由は検証役の文で、伏せた行を引き写すことがある。やり直しの前に伏せる（#27・#34）。"""
+        spec = self.spec()
+        self.assertEqual(self.ask(spec)[0], 0)
+        os.environ["FAKE_VERDICT"] = json.dumps(
+            {"verdict": "fail", "problems": [{"fact": "F-net-x", "reason": f'4 行目は "{FAKE_KEY}" を返す'}]}
+        )
+        self.assertEqual(self.r("verify", "--unit-file", str(spec))[0], atlas_run.EXIT_INVALID)
+        self.assertEqual(self.ask(spec)[0], 0)
+        last = self.calls()[-1]
+        self.assertIn("検証役が差し戻した理由", last["stdin"])
+        self.assertNotIn(FAKE_KEY, last["stdin"])
+
     def test_redaction_keeps_lines_and_records_position(self):
         text = f'line1\nkey = "{FAKE_KEY}"\nline3'
         findings = atlas_run.scan_text({"ATLAS_SECRET_SCANNER": "builtin"}, text)
