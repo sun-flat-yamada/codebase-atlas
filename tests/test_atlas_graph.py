@@ -11,9 +11,11 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -393,6 +395,7 @@ class InvestigationLayoutTest(unittest.TestCase):
                 "elif sys.argv[1] == 'extract':\n"
                 f"    out = Path(sys.argv[sys.argv.index('--out') + 1]) / {atlas_graph.GRAPH_SUBDIR!r}\n"
                 "    out.mkdir(parents=True, exist_ok=True)\n"
+                "    import os; (out / 'backend.txt').write_text(os.environ.get('GRAPHIFY_BACKEND', ''))\n"
                 f"    shutil.copy({str(GRAPH)!r}, out / {atlas_graph.GRAPH_FILE!r})\n",
                 encoding="utf-8",
             )
@@ -414,6 +417,37 @@ class InvestigationLayoutTest(unittest.TestCase):
             self.assertEqual(Path(info["source_path"]), source.resolve())
             self.assertTrue((out / atlas_graph.INVENTORY_FILE).is_file())
             self.assertFalse((root / "spec-extraction").exists())
+            # LLM の後段は既定で切る（graphify が claude -p を黙って呼ばない。#34）
+            self.assertEqual((out / atlas_graph.GRAPH_SUBDIR / "backend.txt").read_text(encoding="utf-8"), "none")
+            self.assertEqual(info["llm_backend"], "none")
+
+    def test_explicit_backend_is_kept(self):
+        with unittest.mock.patch.dict(os.environ, {"GRAPHIFY_BACKEND": "claude"}):
+            self.assertEqual(atlas_graph.graphify_env()["GRAPHIFY_BACKEND"], "claude")
+        with unittest.mock.patch.dict(os.environ, {"GRAPHIFY_BACKEND": " "}):
+            self.assertEqual(atlas_graph.graphify_env()["GRAPHIFY_BACKEND"], "none")
+
+
+class SnapshotInsideGitDirTest(unittest.TestCase):
+    """断面の写し（.git/atlas-work/source/<断面>/）は外側のリポジトリの HEAD・ファイル一覧で数えない（#34）。"""
+
+    def test_snapshot_inside_git_dir_is_not_a_work_tree(self):
+        with tempfile.TemporaryDirectory() as t:
+            repo = Path(t) / "repo"
+            repo.mkdir()
+            for argv in (["init", "-q"], ["config", "user.email", "t@example.invalid"], ["config", "user.name", "t"]):
+                subprocess.run(["git", "-C", str(repo), *argv], check=True)
+            (repo / "outer.c").write_text("int x;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "c"], check=True)
+            snap = repo / ".git" / "atlas-work" / "source" / "abc"
+            snap.mkdir(parents=True)
+            (snap / "inner.c").write_text("int y;\n", encoding="utf-8")
+            self.assertFalse(atlas_graph.in_work_tree(snap))
+            self.assertEqual(atlas_graph.source_state(snap), ("not-a-git-repository", None))
+            self.assertEqual(atlas_graph.list_source_files(snap, None), ["inner.c"])
+            self.assertTrue(atlas_graph.in_work_tree(repo))
+            self.assertEqual(atlas_graph.list_source_files(repo, None), ["outer.c"])
 
 
 class BuildInfoTest(unittest.TestCase):
