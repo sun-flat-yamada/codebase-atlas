@@ -38,6 +38,7 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
   plan          調査計画（init・sync-units・sample・render・measure。正本は 01-plan/plan/model.json。#41 ほか）
   human         人間用ナレッジ（render: 台帳から章を作り直す。項目を書くたびにも作る。#42）
   skills        区画ごとの Agent Skills を項目から作り直す（ATLAS_SKILLS=on のとき。既定は off。#117）
+  okf           AI 用の項目を OKF v0.3 の Markdown の束（okf/）として書き出す（#142・D27）
   pointer       解析対象の入口に貼る数行（束の場所と使い方だけ。正本は写さない。#12 D21）を出す・確かめる
   ops           人・運用由来の根拠（add・verify・retire・list。運用の章は human-knowledge/07-operations.md。#119）
   deliver       納品用の設計書（render・baseline・feedback。様式は formats/<名前>/。#120）
@@ -78,6 +79,7 @@ import atlas_ci  # noqa: E402
 import atlas_deliver  # noqa: E402
 import atlas_graph  # noqa: E402
 import atlas_human  # noqa: E402
+import atlas_okf  # noqa: E402
 import atlas_ops  # noqa: E402
 import atlas_plan  # noqa: E402
 import atlas_review  # noqa: E402
@@ -1244,6 +1246,35 @@ def skills_problems(repo: Path, cfg: dict[str, str]) -> list[str]:
     return atlas_skills.problems(skills_on_disk(repo), rendered_skills(repo), limit)
 
 
+def rendered_okf(repo: Path) -> dict[str, str]:
+    """OKF の束（okf/ からの相対パス → 中身。#142）。時刻は項目を最後にコミットした時刻（未コミットなら書かない）。"""
+    cfg = load_config(repo)
+    latest = atlas_review.fold(review_statements(repo))
+    items, stamps = [], {}
+    for it in read_items(repo):
+        text = (repo / it["path"]).read_text(encoding="utf-8")
+        meta, end = front_matter(text)
+        body = "\n".join(text.splitlines()[end:])
+        items.append({**it, "body": body, "source_commit": str(meta.get("source-commit", "") or "")})
+        if not git(repo, "status", "--porcelain", "--", it["path"], check=False):
+            stamp = git(repo, "log", "-1", "--format=%cI", "--", it["path"], check=False)
+            if stamp:
+                stamps[it["id"]] = stamp
+    states = {i["id"]: atlas_review.item_state(i["units"], latest) for i in items}
+    return atlas_okf.render(items, states, latest, stamps, cfg.get("ATLAS_NAME", ""))
+
+
+def cmd_okf(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    files = rendered_okf(repo)
+    dest = repo / atlas_okf.OKF_DIR
+    if dest.exists():
+        shutil.rmtree(dest)  # 束は写し。消えた項目の概念を残さない
+    write_files(dest, files)
+    print(f"wrote {atlas_okf.OKF_DIR}/（概念 {sum(1 for k in files if not k.endswith('index.md'))}）")
+    return 0
+
+
 def cmd_skills(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     if not skills_on(repo):
@@ -1570,6 +1601,7 @@ def rendered_deliverable(repo: Path, fmt: Path) -> tuple[str, dict[str, str]]:
 def write_files(base: Path, files: dict[str, str]) -> None:
     base.mkdir(parents=True, exist_ok=True)
     for rel, text in files.items():
+        (base / rel).parent.mkdir(parents=True, exist_ok=True)
         (base / rel).write_text(text, encoding="utf-8", newline="\n")
 
 
@@ -4619,6 +4651,9 @@ def build_parser() -> argparse.ArgumentParser:
     with_repo(
         sub.add_parser("skills", help="区画ごとの Agent Skills を作り直す（ATLAS_SKILLS=on のとき。#117）")
     ).set_defaults(func=cmd_skills)
+    with_repo(sub.add_parser("okf", help="AI 用の項目を OKF v0.3 の束（okf/）として書き出す（#142）")).set_defaults(
+        func=cmd_okf
+    )
 
     pt = with_repo(sub.add_parser("pointer", help="解析対象の入口（AGENTS.md など）に貼る数行を出す・確かめる"))
     pt.add_argument("--location", help="束の場所（既定: ATLAS_BUNDLE_LOCATION、空ならこのリポジトリのパス）")

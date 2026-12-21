@@ -17,6 +17,14 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   `G-NEVER-BUILT` work unchanged. A file with a condition that depends on a constant but cannot be decided
   (an unknown value, a local of the same name, an unsupported expression, an unbraced branch) is UNKNOWN for that
   configuration, with the reason per line in `unknown.json`. The Angular Playbook gains DP-angular-typescript-5.
+- Research recommendations 1, 4 and 5 adopted (#142, #12 D27): `atlas_run.py okf` writes the AI items as an
+  Open Knowledge Format v0.3 bundle (`okf/`, `tools/atlas_okf.py`): one concept per item with `type`, `title`,
+  `description`, `generated` (the item's last commit time), `sources` (cited ranges at the snapshot commit) and
+  `x-codebase-atlas-*` keys. `verified` is written only for confirmed or corrected items (`human:` for people,
+  `process:` for bots); unreviewed and stale items are `status: draft`, and disputed items are left out. The
+  canonical items and ledger do not change. `tools/atlas_ab_openwiki.py` runs OpenWiki as an A/B arm (#30).
+  `docs/optional-tools.md` describes codebase-memory-mcp and Serena as optional MCP servers for the worker; neither
+  is required, and citations and denominators still come from configuration views, clangd and graphify.
 - Usage metrics per call (#18): every generator and verifier call in `runs/<run>/units.jsonl` now carries
   `metrics` in a fixed shape (input, cache creation, cache read and output tokens, `duration_ms`,
   `duration_api_ms`, `num_turns`, and whether usage came back at all), taken from the `claude -p` result.
