@@ -8,6 +8,15 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- TypeScript build-time constants in configuration views (#145): `tools/atlas_tsconst.py extract` reads one
+  configuration's constants from the build settings (Vite `define`, webpack `DefinePlugin`, Bun `--define` in a
+  `package.json` script, Angular `fileReplacements` and the replacing `environment.*.ts`, or `--define KEY=VALUE`),
+  with the `path:line` each value came from. Values written as expressions go to `unknown`.
+  `atlas_view.py ts-build` decides `if` conditions from literal comparisons and truth values only, and writes the
+  braced branches that cannot run to the same `skipped.json` as C and C++, so `presence`, `G-PRESENCE` and
+  `G-NEVER-BUILT` work unchanged. A file with a condition that depends on a constant but cannot be decided
+  (an unknown value, a local of the same name, an unsupported expression, an unbraced branch) is UNKNOWN for that
+  configuration, with the reason per line in `unknown.json`. The Angular Playbook gains DP-angular-typescript-5.
 - Usage metrics per call (#18): every generator and verifier call in `runs/<run>/units.jsonl` now carries
   `metrics` in a fixed shape (input, cache creation, cache read and output tokens, `duration_ms`,
   `duration_api_ms`, `num_turns`, and whether usage came back at all), taken from the `claude -p` result.

@@ -1,6 +1,6 @@
 # Proposal: 条件コンパイルの多いコードで、指定した構成のソースを確定する（構成ビュー）
 
-**状態**: 生成器（`tools/atlas_view.py`。#35）とゲート（`G-PRESENCE`・`G-NEVER-BUILT`。`atlas_run.py gate`。#140）は実装済み。TypeScript は未実装（#145）
+**状態**: 生成器（`tools/atlas_view.py`。#35）とゲート（`G-PRESENCE`・`G-NEVER-BUILT`。`atlas_run.py gate`。#140）は実装済み。TypeScript のビルド時定数（`tools/atlas_tsconst.py`・`atlas_view.py ts-build`。#145）も実装済み
 **対象言語**: C・C++ が主。TypeScript のビルド時定数にも同じ考え方を使う
 **関連する規約**: GP-2（コードグラフ）・GP-4（トレーサビリティ）・GP-5（UNKNOWN）・GP-7（スコープ）・GP-9（機械可読）・GP-108（決定的な検算）・SB-1（裏取り）・SB-5（非破壊）
 **ワークフロー**: 既存の仕様生成パイプライン（`init.sh`・Phase 0〜4・`gates.sh`）とは独立したコードベース調査ワークフローとして動かす（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。ここに出てくる GP・SB は考え方を借りる元で、既存のゲートや規約をこのために書き換えない。
@@ -157,6 +157,38 @@ TypeScript には `#if` が無いが、ビルド時に値が決まる定数（Vi
 Angular の `environment.*.ts` の差し替え、Vue のコンパイル時フラグ）で同じことが起きる。
 構成ごとにビルドの設定から定数の値を取り出し、`if (FEATURE_X)` の到達できない枝を同じ形式の
 `skipped.json` に書き出す。言語ごとの取り出し方は Playbook（`GP-105`）の `practices.md` に置く。
+
+実装（#145）は 2 段に分ける。どちらも標準ライブラリだけで、同じ入力から同じ結果を出す。
+
+```bash
+# 1. 構成ごとに、ビルドの設定から定数の表を作る（根拠の path:line つき）
+python3 tools/atlas_tsconst.py extract --source <断面の写し> --vite <断面の写し>/vite.config.ts > views/pro.defines.json
+python3 tools/atlas_tsconst.py extract --source <断面の写し> --angular <断面の写し>/angular.json \
+    --project app --configuration production > views/production.defines.json
+# 2. 表で if の条件を決め、C・C++ と同じ形の正本を作る。presence はそのまま重ねる
+python3 tools/atlas_view.py ts-build --defines views/pro.defines.json --source <断面の写し> --config pro --out views
+python3 tools/atlas_view.py presence --out views --configs pro lite > 00-setup/presence.json
+```
+
+| 入力 | 読むもの | 表のどこに入るか |
+|------|---------|-----------------|
+| Vite | `define: { ... }` のオブジェクトのリテラル | `values`（文字列の値はコードとして読む。`'"pro"'` は文字列 pro） |
+| webpack | `new DefinePlugin({ ... })` | `values` |
+| Bun | `package.json` の `scripts` のコマンドの `--define K=V` | `values` |
+| Angular | `angular.json` の `fileReplacements` と、差し替え先の `export const X = { ... }` | `imports`（`import { X } from` で結び付いたファイルだけに効く） |
+| 手で渡す | `--define K=V` | `values` |
+
+決め方の決まり:
+
+- 決めるのは**リテラルの比較と真偽だけ**（`||`・`??`・`&&`・`!`・`typeof`・`===`・`!==`・`==`・`!=`・大小比較）。
+  値が式で書かれた定数は表の `unknown` に入れ、その定数に左右される条件は決めない。
+- 定数に左右されるのに決められない条件（`unknown` の定数・同じ名前のローカルの宣言・扱わない書き方・型の変換を伴う比較・
+  波括弧の無い枝）があるファイルは、その構成では `unknown.json` の `files` に入る（`GP-5`。fail-closed）。
+  理由は `unknown.json` の `conditions` に行つきで残る。
+- 定数に関係しない条件（`user.admin` など実行時の値）は、どちらの枝も残す。`実行時の値 && 偽` のように定数だけで決まるものは決める。
+- 空白にするのは**波括弧の中の行だけ**で、`if` の行・`} else {` の行・閉じ括弧の行は残す（ディレクティブの行と同じ扱い）。
+  三項演算子・JSX の `&&` による出し分けは空白にしない（言わないだけで、誤った主張はしない）。
+- 定数の名前が出てこないファイルは字句にしない。`node_modules`・`dist` などの生成物の置き場と `*.d.ts` は見ない。
 
 
 ## セットアップ時の調査と確定

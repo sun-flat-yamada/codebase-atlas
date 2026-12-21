@@ -6,7 +6,32 @@ TypeScript ＋ Angular の SPA（Angular 2〜21、Angular CLI / Nx）に固有�
 
 <!--
 【ID 規約】`DP-angular-typescript-N`。ドメイン名を含めて構成上一意にする（GP-9 の永続 ID 原則）。
-【追記ルール】末尾の `<!-- ENTRIES END -->` の直前に挿入。連番・番号の再利用禁止。
+【追記ルール】末尾の `## DP-angular-typescript-5: 構成で変わる枝は、ビルドの設定から取り出した定数の表で決め、決められない枝は UNKNOWN にする
+
+### 目的
+Angular の `environment.*.ts` の差し替え（`angular.json` の `fileReplacements`）や、Vite・webpack の `define`・Bun の `--define` は、
+ビルドの構成ごとに `if (environment.production)` のような枝の片方を通らなくする。コードを読んだだけでは、どちらの枝が
+どの構成で通るかは分からない。構成ビュー（`docs/designs/configuration-views.md`）は、この判定を決定的なプログラムに任せる。
+
+### ルール
+1. 構成ごとに `python3 tools/atlas_tsconst.py extract` で定数の表を作る。Angular は `--angular angular.json --project <名前>
+   --configuration <構成>`、Vite は `--vite`、webpack は `--webpack`、Bun は `--bun package.json --script <名前>`。
+   どれにも当たらない置き換え（独自のビルドスクリプトなど）は `--define KEY=VALUE` で渡し、渡した根拠をセットアップの記録に書く。
+2. 表の `unknown`（値が式で書かれた定数）は人に確認する。値が構成で固定なら `--define` で渡し直す。
+3. `python3 tools/atlas_view.py ts-build` で構成ごとの正本を作り、`presence` で重ねる（C・C++ と同じ。`G-PRESENCE`・`G-NEVER-BUILT` が効く）。
+4. `unknown.json` の `files` に入ったファイルは、その構成では通る・通らないを言わない。`conditions` の理由（ローカルの同名・
+   型の変換・波括弧の無い枝など）を見て、直せるもの（`--define` の追加）だけを直す。
+
+### チェック方法
+- `ts-build` の終了コードが 0（決められないファイルが無い）か、1 のときは `unknown.json` の `conditions` がすべて説明できる。
+- `environment` を `import` していないファイル（同じ名前のローカル変数）の枝は決めない。表の `imports` は `import { environment } from`
+  で差し替え元のファイルに結び付いたものだけに効く。パスの別名（`@env/environment`）で読んでいるものは UNKNOWN になる。
+
+### アンチパターン
+- `environment.prod.ts` の値だけを見て、すべての構成の仕様を書く。
+- 三項演算子やテンプレートの `*ngIf`・`@if` による出し分けまで、この表で決まったものとして扱う（決めるのは `if` 文の波括弧の枝だけ）。
+
+<!-- ENTRIES END -->` の直前に挿入。連番・番号の再利用禁止。
 節構成: `### 目的` / `### ルール` / `### チェック方法` / `### アンチパターン`（任意で `### 実例`）。
 サマリ表に行を追加する。汎用化できる知見はフレームワークへ還元する（dev/backport-procedure.md）。
 -->
@@ -19,6 +44,7 @@ TypeScript ＋ Angular の SPA（Angular 2〜21、Angular CLI / Nx）に固有�
 | DP-angular-typescript-2 | REST の呼び出しは HttpClient の直接呼び出しとラッパー経由の両方を数え、ラッパーの内部を操作に数えない | Angular 12 の RealWorld は全 17 件がラッパー経由で、`this.http.*` を数えると 0 件 |
 | DP-angular-typescript-3 | 画面の振る舞いは状態の持ち方（フィールド・RxJS・ストア・signals）を先に決めてから書く | 同じ画面でも状態の持ち方で「遷移の契機」の書き場所が変わる |
 | DP-angular-typescript-4 | 版は Phase 0 で固定し、仕様の振る舞いを版の API 名に依存させない | Angular 12 の対象に Angular 17 の書き方で rebuild の指示を書くと、そのまま実装できない |
+| DP-angular-typescript-5 | 構成で変わる枝は、ビルドの設定から取り出した定数の表で決め、決められない枝は UNKNOWN にする | `environment.production` の枝を読んだだけで書くと、本番で通らない処理を仕様に入れる |
 
 ---
 
@@ -119,5 +145,30 @@ rebuild の層で実装の指示を書くときに新しい版の書き方を混
 ### アンチパターン
 - Angular 12 の対象の仕様に「signals で状態を持つ」と書く。
 - 版を記録しないまま `standalone: true` の有無で方式を判断する（Angular 19 から印を書かないのが既定。`enumeration.md` 落とし穴 9）。
+
+## DP-angular-typescript-5: 構成で変わる枝は、ビルドの設定から取り出した定数の表で決め、決められない枝は UNKNOWN にする
+
+### 目的
+Angular の `environment.*.ts` の差し替え（`angular.json` の `fileReplacements`）や、Vite・webpack の `define`・Bun の `--define` は、
+ビルドの構成ごとに `if (environment.production)` のような枝の片方を通らなくする。コードを読んだだけでは、どちらの枝が
+どの構成で通るかは分からない。構成ビュー（`docs/designs/configuration-views.md`）は、この判定を決定的なプログラムに任せる。
+
+### ルール
+1. 構成ごとに `python3 tools/atlas_tsconst.py extract` で定数の表を作る。Angular は `--angular angular.json --project <名前>
+   --configuration <構成>`、Vite は `--vite`、webpack は `--webpack`、Bun は `--bun package.json --script <名前>`。
+   どれにも当たらない置き換え（独自のビルドスクリプトなど）は `--define KEY=VALUE` で渡し、渡した根拠をセットアップの記録に書く。
+2. 表の `unknown`（値が式で書かれた定数）は人に確認する。値が構成で固定なら `--define` で渡し直す。
+3. `python3 tools/atlas_view.py ts-build` で構成ごとの正本を作り、`presence` で重ねる（C・C++ と同じ。`G-PRESENCE`・`G-NEVER-BUILT` が効く）。
+4. `unknown.json` の `files` に入ったファイルは、その構成では通る・通らないを言わない。`conditions` の理由（ローカルの同名・
+   型の変換・波括弧の無い枝など）を見て、直せるもの（`--define` の追加）だけを直す。
+
+### チェック方法
+- `ts-build` の終了コードが 0（決められないファイルが無い）か、1 のときは `unknown.json` の `conditions` がすべて説明できる。
+- `environment` を `import` していないファイル（同じ名前のローカル変数）の枝は決めない。表の `imports` は `import { environment } from`
+  で差し替え元のファイルに結び付いたものだけに効く。パスの別名（`@env/environment`）で読んでいるものは UNKNOWN になる。
+
+### アンチパターン
+- `environment.prod.ts` の値だけを見て、すべての構成の仕様を書く。
+- 三項演算子やテンプレートの `*ngIf`・`@if` による出し分けまで、この表で決まったものとして扱う（決めるのは `if` 文の波括弧の枝だけ）。
 
 <!-- ENTRIES END -->
