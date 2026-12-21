@@ -369,9 +369,11 @@ class StructuredOutputTest(UnitPipelineCase):
         self.assertIn("     4| " + atlas_unit.SKIPPED_MARK, body)
         self.assertNotIn("     3| " + atlas_unit.SKIPPED_MARK, body)
         self.assertEqual(atlas_unit.load_skipped(spec, self.source), [])  # ビューでなければ印は付けない
-        out = output()
-        problems = atlas_unit.stage1_problems(out, spec, [{"path": "src/net.c", "start": 1, "end": 9}], view)
-        self.assertTrue(any("通らない範囲" in p for p in problems), problems)
+        given = [{"path": "src/net.c", "start": 1, "end": 9}]
+        # 通る行と通らない行をまたぐ根拠は通す。通らない行だけの根拠は落とす
+        self.assertEqual(atlas_unit.stage1_problems(output(start=3, end=5), spec, given, view), [])
+        problems = atlas_unit.stage1_problems(output(start=4, end=4), spec, given, view)
+        self.assertTrue(any("通らない行だけ" in p for p in problems), problems)
 
     def test_retry_gets_the_reason_of_the_last_failure(self):
         """やり直しでは、前の試行の 1 段目の理由を本文に足す。指紋は変えない（#34）。"""
