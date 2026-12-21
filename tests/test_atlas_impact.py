@@ -35,7 +35,8 @@ class HighImpactTest(GateCase):
         self.set_output(text="close_peer はどこからも呼ばれない")
         rc, _, err = self.ask(self.spec())
         self.assertEqual(rc, atlas_run.EXIT_INVALID)
-        self.assertIn("高影響の主張（不在）に検証範囲（scope）がありません", err)
+        # 文から拾った語を示す（やり直しで同じ語に引っかかり続けないように。#34）
+        self.assertIn("高影響の主張（不在。文の「どこからも」で判定）に検証範囲（scope）がありません", err)
 
     def test_scoped_claim_is_a_candidate_until_the_verifier_passes(self):
         self.set_output(text="接続はここだけで張る", impact="unique", scope="src/ 全体で connect を grep した")
