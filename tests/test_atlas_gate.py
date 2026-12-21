@@ -326,11 +326,11 @@ class Stage1Test(GateCase):
 
     def test_citing_a_skipped_branch_is_invalid(self):
         (self.tmp / "skipped.json").write_text(
-            json.dumps([{"path": "src/net.c", "start": 4, "end": 4}]), encoding="utf-8"
+            json.dumps([{"path": "src/net.c", "start": 2, "end": 6}]), encoding="utf-8"
         )
         rc, _, err = self.ask(self.spec(skipped=str(self.tmp / "skipped.json")))
         self.assertEqual(rc, atlas_run.EXIT_INVALID)
-        self.assertIn("通らない範囲", err)
+        self.assertIn("通らない行だけ", err)
 
     def test_check_unit_writes_nothing(self):
         spec = self.spec()
