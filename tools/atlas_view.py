@@ -7,6 +7,9 @@ unknown.json・unbuilt.txt）で、ファイルの写し（構成ビュー本体
 
     python3 tools/atlas_view.py build --compile-commands <dir|json> --source <断面の写し> --config <構成名> --out <dir>
     python3 tools/atlas_view.py presence --out <dir> --configs <構成名>... > presence.json
+    python3 tools/atlas_view.py ts-build --defines <表.json> --source <断面の写し> --config <構成名> --out <dir>
+
+TypeScript のビルド時定数（#145）は `ts-build` で同じ形の正本を作る（定数の表と枝の決め方は tools/atlas_tsconst.py）。
 
 決まり:
 - **ディレクティブの行は残す。** pp-trace の範囲は `#elif`・`#else`・`#endif` の行を両端に含むが、ディレクティブの行
@@ -30,6 +33,9 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import atlas_tsconst  # noqa: E402
 
 PP_TRACE_ENV = "ATLAS_PP_TRACE"
 SOURCE_EXTS = frozenset(".c .cc .cpp .cxx .c++ .m .mm .h .hh .hpp .hxx .h++ .inl .ipp .tcc".split())
@@ -281,6 +287,12 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--out", required=True)
     b.add_argument("--jobs", type=int, default=0)
     b.add_argument("--materialize", action="store_true", help="構成ビュー本体（通らない行を空白にした写し）も作る")
+    t = sub.add_parser("ts-build", help="TypeScript のビルド時定数で 1 つの構成の正本を作る（#145）")
+    t.add_argument("--defines", required=True, help="atlas_tsconst.py extract が出す定数の表")
+    t.add_argument("--source", required=True, help="断面の写し（パスはここからの相対にする）")
+    t.add_argument("--config", required=True)
+    t.add_argument("--out", required=True)
+    t.add_argument("--materialize", action="store_true", help="構成ビュー本体（通らない行を空白にした写し）も作る")
     p = sub.add_parser("presence", help="構成ごとの結果を重ねて presence.json を出す")
     p.add_argument("--out", required=True)
     p.add_argument("--configs", nargs="+", required=True)
@@ -296,9 +308,20 @@ def main(argv: list[str] | None = None) -> int:
                 f"確定できない翻訳単位 {n_unknown}・ビルドに入らないファイル {len(result['unbuilt'])}"
             )
             return 1 if n_unknown else 0
+        if args.cmd == "ts-build":
+            source = Path(args.source)
+            defines = json.loads(Path(args.defines).read_text(encoding="utf-8"))
+            result = atlas_tsconst.build(source, defines, Path(args.out))
+            write(Path(args.out) / args.config, result, source, args.materialize)
+            n_unknown = len(result["unknown"]["tus"])
+            print(
+                f"{args.config}: ファイル {result['translation_units']}・通らない範囲 {len(result['skipped'])}・"
+                f"決められないファイル {n_unknown}"
+            )
+            return 1 if n_unknown else 0
         json.dump(presence(Path(args.out), args.configs), sys.stdout, ensure_ascii=False, indent=1, sort_keys=True)
         print()
-    except (ViewError, OSError, json.JSONDecodeError, KeyError) as e:
+    except (ViewError, atlas_tsconst.TsError, OSError, json.JSONDecodeError, KeyError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     return 0
