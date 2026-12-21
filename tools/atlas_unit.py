@@ -391,12 +391,27 @@ def boundary_cut(lines: list[str], limit: int) -> int:
     return min(limit, len(lines))
 
 
-def excerpt(root: Path, src: dict) -> list[str]:
+SKIPPED_MARK = "⟪この構成では通らない行⟫"
+
+
+def excerpt(root: Path, src: dict, skipped: list[dict] | None = None) -> list[str]:
+    """行番号つきの抜粋。構成ビューで空白にした行（skipped）は、空行と見分けられるように印を付ける。
+
+    印が無いと、生成役は空白の行を「#else の中身が空」と読み、元の木を読む検証役に退けられる（#34 S0）。
+    """
     lines = read_lines(root, src["path"])
     start, end = int(src["start"]), min(int(src["end"]), len(lines))
     if start < 1 or start > end:
         raise UnitError(f"範囲が正しくありません: {src}")
-    return [f"{n:>6}| {lines[n - 1]}" for n in range(start, end + 1)]
+    path = norm_path(src["path"])
+    dead = [(sk["start"], sk["end"]) for sk in skipped or [] if sk["path"] == path]
+
+    def show(n: int) -> str:
+        if any(a <= n <= b for a, b in dead):
+            return SKIPPED_MARK
+        return lines[n - 1]
+
+    return [f"{n:>6}| {show(n)}" for n in range(start, end + 1)]
 
 
 def build_body(spec: dict, source_root: Path, dep_summaries: dict[str, dict]) -> tuple[str, dict]:
@@ -413,8 +428,9 @@ def build_body(spec: dict, source_root: Path, dep_summaries: dict[str, dict]) ->
     head.append("## 根拠（行番号つき。根拠はこの範囲の path:行 で示す）")
     text = "\n\n".join(head) + "\n"
     meta: dict = {"sources": [], "truncated": False}
+    skipped = load_skipped(spec, source_root)
     for src in spec["sources"]:
-        body = excerpt(source_root, src)
+        body = excerpt(source_root, src, skipped)
         room = budget - approx_tokens(text) - 32
         kept = body
         if approx_tokens("\n".join(body)) > room:
@@ -578,7 +594,12 @@ def load_skipped(spec: dict, view_root: Path) -> list[dict]:
     """構成ビューの「通らなかった範囲」（configuration-views.md の skipped.json）。無ければ空。"""
     rel = spec.get("skipped")
     if not rel:
-        return []
+        # 構成の名前（view）で読むときは、ビューの隣の skipped.json が正本（views/<構成>/view と skipped.json）
+        beside = view_root.parent / "skipped.json"
+        if spec.get("view") and view_root.name == "view" and beside.is_file():
+            rel = str(beside)
+        else:
+            return []
     path = Path(rel) if Path(rel).is_absolute() else view_root / rel
     if not path.is_file():
         raise UnitError(f"通らなかった範囲のファイルがありません: {path}")
@@ -606,6 +627,9 @@ def stage1_problems(output: object, spec: dict, included: list[dict], view_root:
     if problems:
         return problems
     assert isinstance(output, dict)
+    if not output.get("claims"):
+        # 空の主張は検証役も退けられず、何も確かめていない出力が通ってしまう（#34 S0 で「dummy」が通った）
+        return ["claims が空です。根拠つきの主張を 1 つ以上書く"]
     problems = check_refs(output, included, view_root)
     skipped = load_skipped(spec, view_root)
     for i, claim in enumerate(output.get("claims", [])):

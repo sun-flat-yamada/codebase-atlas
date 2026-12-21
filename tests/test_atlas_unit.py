@@ -346,6 +346,33 @@ class StructuredOutputTest(UnitPipelineCase):
         self.assertEqual(rc, atlas_run.EXIT_INVALID)
         self.assertIn("guess", err)
 
+    def test_empty_claims_are_invalid(self):
+        """主張が無い出力（例: 「dummy」）は検証役に回さない（#34 S0）。"""
+        empty = output()
+        empty["claims"] = []
+        os.environ["FAKE_OUTPUT"] = json.dumps(empty)
+        rc, _, err = self.ask(self.spec())
+        self.assertEqual(rc, atlas_run.EXIT_INVALID)
+        self.assertIn("claims が空", err)
+
+    def test_skipped_lines_are_marked_in_the_view_excerpt(self):
+        """構成ビューで空白にした行は印を付けて渡し、その行を根拠にした主張は落とす（#34 S0）。"""
+        views = self.tmp / "views" / "cfg-a"
+        view = views / "view"
+        (view / "src").mkdir(parents=True)
+        lines = (self.source / "src" / "net.c").read_text("utf-8").splitlines()
+        lines[3] = ""  # 4 行目を「この構成では通らない」にする
+        (view / "src" / "net.c").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (views / "skipped.json").write_text(json.dumps([{"path": "src/net.c", "start": 4, "end": 4}]), "utf-8")
+        spec = atlas_unit.load_spec(self.spec(view="cfg-a"))
+        body, _ = atlas_unit.build_body(spec, view, {})
+        self.assertIn("     4| " + atlas_unit.SKIPPED_MARK, body)
+        self.assertNotIn("     3| " + atlas_unit.SKIPPED_MARK, body)
+        self.assertEqual(atlas_unit.load_skipped(spec, self.source), [])  # ビューでなければ印は付けない
+        out = output()
+        problems = atlas_unit.stage1_problems(out, spec, [{"path": "src/net.c", "start": 1, "end": 9}], view)
+        self.assertTrue(any("通らない範囲" in p for p in problems), problems)
+
     def test_retry_gets_the_reason_of_the_last_failure(self):
         """やり直しでは、前の試行の 1 段目の理由を本文に足す。指紋は変えない（#34）。"""
         os.environ["FAKE_OUTPUT"] = json.dumps(output(start=3, end=50))
