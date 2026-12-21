@@ -191,6 +191,23 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Isolation and safety fixes from the re-check of merged changes (#181):
+  - `resume` no longer discards uncommitted work outside the run (#164): it stops when the target's files or another
+    branch have uncommitted changes, and only clears half-written files under `codebase-atlas/` on the run's branch.
+    With `ATLAS_VERIFY=optional`, a unit with high-impact claims counts as finished only once verified, as the gate does.
+  - The verifier and `ask --prompt-file` can read only the folders they are given (#153). A bare
+    `--allowedTools Read,Grep,Glob` allowed any path; the rules now carry the path (`Read(//<dir>/**)`). Files with
+    secrets are read from a redacted copy of the snapshot. The target's own `.gitleaks.toml`, `.gitleaksignore` and
+    `gitleaks:allow` comments no longer switch the scan off.
+  - Calls to `claude -p` load no user or project settings and no MCP servers, and each shard has its own working
+    directory (#154).
+  - Diffs never run the target's `diff.external` or `textconv` commands, new installs keep its filters off
+    `codebase-atlas/` (`upgrade-tool` prints the line to add to an existing one), and a `.claude` symlink is left out of the snapshot (#160).
+  - `check-mainline` finds the install commit by content instead of its subject (`init` now writes `ATLAS_INSTALL`), checks that reviewed unit IDs exist
+    and that projections committed with a review match the ledger; `review check` on the mainline checks its history (#159).
+  - `ci-templates/github/atlas-pr-review.yml` gives each job only the permissions it needs, records the merged commit
+    as the basis, reads review bodies, and refuses lines written before the merged head was pushed unless the same person confirmed again (#174). Copy the
+    template again to get this.
 - A rejected output is no longer verified again until it is redone (#34): in S0 two wrong units passed on a re-roll.
   Rejection reasons are kept up to 2,000 characters instead of 500, and a redo shows the previous output so that only
   the rejected claims change. A verdict that contradicts its own problem list is treated as a verifier failure.

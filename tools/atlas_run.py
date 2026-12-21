@@ -63,6 +63,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -112,6 +113,8 @@ GATE_LIST_MAX = 20  # 1 つの検査で並べる指摘の上限（残りは件�
 PLAYBOOK_COUNTS = ("ep", "bnd", "mod")
 SKELETON_DIRS = ("00-setup", "01-plan", "facts", "ai-knowledge", "human-knowledge", "review", "queue", "runs")
 SHARD_DIR = ".atlas-shards"
+# 解析対象の .gitattributes（*.json を git-lfs に入れる、など）を調査の置き場に効かせない（#160）
+ATLAS_ATTRIBUTES = "* -filter !diff\n*.jsonl merge=union\n"
 STATE_FILE = "atlas-state.json"
 PLAYBOOKS_ROOT = Path(__file__).resolve().parent.parent / "playbooks"
 FORMATS_ROOT = Path(__file__).resolve().parent.parent / "formats"  # 納品用の様式（#120）
@@ -159,9 +162,17 @@ class InputError(Exception):
 # 解析対象のリポジトリで git を動かすときの守り（#65）。解析対象の設定やフック（husky の core.hooksPath など）に
 # 書かれたコマンドを、調査ランナーのコミットや差分のたびに走らせない。
 GIT = ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false"]
+# 差分を出すコマンドでは、解析対象の diff.external・diff.*.textconv を動かさない（差分の中身も変わってしまう。#160）。
+# filter.*.clean／smudge（git-lfs など）は止めない: 作業ツリーのファイルは利用者のもので、止めると、変えていない
+# ファイルが変更ありに見えたり、ブランチを切り替えたときに中身がポインタに置き換わったりする。断面の写しは
+# フィルタを通さずに blob から書き（#84）、調査の置き場のファイルには .gitattributes でフィルタを掛けない。
+NO_EXTERNAL_DIFF = ("--no-ext-diff", "--no-textconv")
+DIFF_COMMANDS = ("diff", "diff-tree", "log", "show")
 
 
 def git(repo: Path, *args: str, check: bool = True) -> str:
+    if args and args[0] in DIFF_COMMANDS:
+        args = (args[0], *NO_EXTERNAL_DIFF, *args[1:])
     # 差分などに UTF-8 でない解析対象の行が出るので、読めない所は置換する（#85）
     proc = subprocess.run(
         [*GIT, "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", errors="replace"
@@ -241,27 +252,43 @@ def tree_entries(source: Path, commit: str) -> list[tuple[str, str, str]]:
     )
     if proc.returncode != 0:
         raise InputError(f"断面を書き出せません: {commit[:12]}: {proc.stderr.decode(errors='replace').strip()}")
+    return [
+        e
+        for e in parse_tree(proc.stdout)
+        if not (e[2] == ATLAS_DIR or e[2].startswith(ATLAS_DIR + "/") or excluded_ai_config(e[2]))
+    ]
+
+
+def parse_tree(raw: bytes) -> list[tuple[str, str, str]]:
+    """git ls-tree -z の出力を (mode, blob, path) にする。"""
     out = []
-    for rec in proc.stdout.split(b"\0"):
-        if not rec:
-            continue
-        meta, _, raw_path = rec.partition(b"\t")
-        mode, _kind, obj = meta.decode().split()
-        path = os.fsdecode(raw_path)
-        if path == ATLAS_DIR or path.startswith(ATLAS_DIR + "/") or excluded_ai_config(path):
-            continue
-        out.append((mode, obj, path))
+    for rec in raw.split(b"\0"):
+        if rec:
+            meta, _, raw_path = rec.partition(b"\t")
+            mode, _kind, obj = meta.decode().split()
+            out.append((mode, obj, os.fsdecode(raw_path)))
     return out
 
 
+def atlas_entries(source: Path, commit: str) -> list[tuple[str, str, str]]:
+    """断面の (mode, blob, path) のうち、調査の置き場のもの（ツールの写しを除く）。"""
+    proc = subprocess.run(
+        [*GIT, "-C", str(source), "ls-tree", "-r", "-z", "--full-tree", commit, "--", ATLAS_DIR], capture_output=True
+    )
+    if proc.returncode != 0:
+        raise InputError(f"調査の置き場を読めません: {commit[:12]}: {proc.stderr.decode(errors='replace').strip()}")
+    return [e for e in parse_tree(proc.stdout) if not e[2].startswith(f"{ATLAS_DIR}/{TOOL_DIR}/")]
+
+
 def excluded_ai_config(path: str) -> bool:
-    """断面の写しに入れない解析対象の AI 用の設定（hook・MCP・設定）: どの階層の .claude/ の中身と .mcp.json。
+    """断面の写しに入れない解析対象の AI 用の設定（hook・MCP・設定）: どの階層の .claude（中身もリンクも）と .mcp.json。
 
     生成役・検証役のための設定ではないので、入れると確認なしに走りうる（#65）。.claude/ や .mcp.json を持つ
     解析対象でも、これで止まらずに読める。
     """
     parts = path.split("/")
-    return ".claude" in parts[:-1] or parts[-1] == ".mcp.json"
+    # .claude そのものがリンクやファイルのこともある（#160）
+    return ".claude" in parts or parts[-1] == ".mcp.json"
 
 
 def safe_dest(root: Path, rel: str) -> Path:
@@ -277,7 +304,11 @@ def write_tree(source: Path, commit: str, root: Path) -> list[dict]:
     リンクは普通のファイルをすべて書いた後に作る（先にリンクを作ると、細工した木で後のファイルが
     リンクを通って外へ書かれうる）。親のどれかがリンクのパスには書かない。
     """
-    entries = tree_entries(source, commit)
+    return write_blobs(source, tree_entries(source, commit), root)
+
+
+def write_blobs(source: Path, entries: list[tuple[str, str, str]], root: Path) -> list[dict]:
+    """(mode, blob, path) を root に書く（write_tree の本体）。"""
     blobs = [(m, o, p) for m, o, p in entries if m in ("100644", "100755", "120000")]
     links: list[tuple[str, bytes]] = []
     skipped: list[dict] = []
@@ -552,13 +583,9 @@ def run_gate(repo: Path, cfg: dict[str, str], layer: str) -> None:
 def mainline_violations(repo: Path, cfg: dict[str, str]) -> list[str]:
     """本線の first-parent の履歴のうち、許していないコミットを返す。"""
     allowed = [f"{ATLAS_DIR}/{p}" for p in cfg.get("ATLAS_MAINLINE_PATHS", DEFAULT_MAINLINE_PATHS).split()]
-    out = git(repo, "rev-list", "--first-parent", "--parents", mainline(cfg))
     problems: list[str] = []
-    for line in out.splitlines():
-        sha, *parents = line.split()
-        subject = git(repo, "log", "-1", "--format=%s", sha)
-        if subject == f"atlas: init {cfg['ATLAS_NAME']}" or not parents:
-            break  # 導入のコミット（ここより前は解析対象の元の履歴）
+    projected = ""  # 投影を直接変えたコミットのうち、いちばん新しいもの
+    for sha, parents, subject in mainline_commits(repo, cfg):
         problems += ledger_change_problems(repo, sha, parents[0])
         if len(parents) >= 2:
             if not MERGE_MESSAGE_RE.match(subject):
@@ -569,10 +596,64 @@ def mainline_violations(repo: Path, cfg: dict[str, str]) -> list[str]:
         if f"{ATLAS_DIR}/{atlas_review.STATUS_FILE}" in files:
             # 確認を記録したコミットは、確認状態から作る投影（人間用の印・Skills）の作り直しも持てる（#113・#117）
             ok += [f"{ATLAS_DIR}/{p}" for p in REVIEW_PROJECTIONS]
+            if any(f.startswith(f"{ATLAS_DIR}/{p}") for f in files for p in REVIEW_PROJECTIONS):
+                projected = projected or sha
         bad = [f for f in files if not any(f.startswith(p) for p in ok)]
         if bad:
             problems.append(f"{sha[:7]} 本線への直接のコミット（{', '.join(bad[:5])}）: {subject}")
+    if projected:
+        problems += projection_problems_at(repo, cfg, projected)
     return problems
+
+
+def mainline_commits(repo: Path, cfg: dict[str, str]) -> Iterable[tuple[str, list[str], str]]:
+    """本線の first-parent のコミット (sha, 親, 件名) を、新しい順に、導入のコミットの手前まで。"""
+    for line in git(repo, "rev-list", "--first-parent", "--parents", mainline(cfg)).splitlines():
+        sha, *parents = line.split()
+        if not parents or installs_atlas(repo, cfg, parents[0]):
+            return  # ここより前は解析対象の元の履歴
+        yield sha, parents, git(repo, "log", "-1", "--format=%s", sha)
+
+
+def installs_atlas(repo: Path, cfg: dict[str, str], parent: str) -> bool:
+    """parent の次のコミットが、この調査の導入か。件名は誰でも書けるので、木の中身で決める（#159）。
+
+    導入の前には調査の置き場の設定が無い。設定をいったん消して置き直しても、それより前の履歴に同じ導入の設定が
+    あれば導入とはみなさない（消したコミットごと検査から外れないように）。同じ導入かは ATLAS_INSTALL（init が
+    導入ごとに付ける）で見るので、消した調査を同じ名前で導入し直すことはできる。無い古い導入では名前で見る。
+    """
+    config = f"{ATLAS_DIR}/{CONFIG_FILE}"
+    source = repo.parent
+    if git_ok(source, "cat-file", "-e", f"{parent}:{config}"):
+        return False
+    key = "ATLAS_INSTALL" if cfg.get("ATLAS_INSTALL") else "ATLAS_NAME"
+    return not any(
+        f"{key}={cfg[key]}" in git(source, "show", f"{sha}:{config}", check=False).splitlines()
+        for sha in git(source, "rev-list", "--first-parent", parent, "--", config).split()
+    )
+
+
+def projection_problems_at(repo: Path, cfg: dict[str, str], sha: str) -> list[str]:
+    """本線で確認の記録と一緒に変わった投影が、そのコミットの台帳からの投影と一致するか（#159）。
+
+    ツールの写しがそのあとで入れ替わっていたら調べない（描き方の版が違う。次の走行の節目のゲートが調べる）。
+    """
+    tool = f"{ATLAS_DIR}/{TOOL_DIR}"
+    here = git(repo.parent, "rev-parse", f"{sha}:{tool}", check=False)
+    if here != git(repo.parent, "rev-parse", f"{mainline(cfg)}:{tool}", check=False):
+        return []
+    with tempfile.TemporaryDirectory(prefix="atlas-mainline-") as tmp:
+        tree = Path(tmp) / "tree"
+        # ファイルを取り出さない作業ツリー（投影は git の情報も読む）に、調査の置き場だけを書く
+        git(repo, "worktree", "add", "-q", "--detach", "--no-checkout", str(tree), sha)
+        try:
+            write_blobs(repo.parent, atlas_entries(repo.parent, sha), tree)
+            # 設定もそのコミットのもので（Skills を後から有効にしても、前のコミットを不合格にしない）
+            then = load_config(tree / ATLAS_DIR)
+            found = human_problems(tree / ATLAS_DIR) + skills_problems(tree / ATLAS_DIR, then)
+        finally:
+            git(repo, "worktree", "remove", "--force", str(tree), check=False)
+    return [f"{sha[:7]} 本線の投影: {x}" for x in found]
 
 
 def ledger_change_problems(repo: Path, sha: str, parent: str) -> list[str]:
@@ -585,7 +666,11 @@ def ledger_change_problems(repo: Path, sha: str, parent: str) -> list[str]:
         return []
     now = review_base_text(repo, sha) or ""
     before = review_base_text(repo, parent)
-    found = atlas_review.ledger_problems(now, before, None)
+    try:
+        units = {u["id"] for u in parse_jsonl(git(repo, "show", f"{sha}:./{UNITS_FILE}", check=False)) if "id" in u}
+    except (ValueError, TypeError, AttributeError) as e:  # JSON でない行（併合の印の残りなど）
+        return [f"{sha[:7]} {UNITS_FILE} が読めません: {e}"]
+    found = atlas_review.ledger_problems(now, before, units)
     return [f"{sha[:7]} 確認台帳: {x}" for x in found]
 
 
@@ -629,6 +714,8 @@ README = """# codebase-atlas（このリポジトリのコードベース調査�
 CONFIG_TEMPLATE = """# このリポジトリのコードベース調査の設定（codebase-atlas/tool/tools/atlas_run.py が読む）
 # 解析対象はこのディレクトリを含むリポジトリそのもの（機械ごとのパスは書かない）。
 ATLAS_NAME={name}
+# この導入の番号（init が付ける。変えない）。本線の検査がどこまでさかのぼるかを決める。
+ATLAS_INSTALL={install}
 # 解析対象の新しいコードを取り込む元のブランチ（atlas_run.py sync が調査の本線へマージする）。
 ATLAS_SOURCE_BRANCH={source_branch}
 # 解析の提供元（Claude Code）の使い方: subscription（Pro・Team・Enterprise のプラン）か api（商用 API）。
@@ -885,6 +972,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     (repo / CONFIG_FILE).write_text(
         CONFIG_TEMPLATE.format(
             name=name,
+            install=secrets.token_hex(8),
             source_branch=source_branch,
             tools=DEFAULT_ALLOWED_TOOLS,
             mainline_paths=DEFAULT_MAINLINE_PATHS,
@@ -899,7 +987,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     # 生成する一覧（queue/README.md）と作業の場所は版管理しない。追記だけの記録は、両方の追記を残す union で併合する。
     ignore = f"/{SHARD_DIR}/\n/.atlas-work/\n/queue/README.md\n__pycache__/\n"
     (repo / ".gitignore").write_text(ignore, encoding="utf-8", newline="\n")
-    (repo / ".gitattributes").write_text("*.jsonl merge=union\n", encoding="utf-8", newline="\n")
+    (repo / ".gitattributes").write_text(ATLAS_ATTRIBUTES, encoding="utf-8", newline="\n")
     for d in SKELETON_DIRS:
         (repo / d).mkdir(exist_ok=True)
         (repo / d / ".gitkeep").write_text("", encoding="utf-8")
@@ -930,6 +1018,11 @@ def cmd_upgrade_tool(args: argparse.Namespace) -> int:
         print(f"upgraded {repo / TOOL_DIR}: {before} -> {label}")
     else:
         print(f"ツールは同じ版です: {label}")
+    attributes = repo / ".gitattributes"
+    text = attributes.read_text(encoding="utf-8") if attributes.is_file() else ""
+    if "* -filter !diff" not in text.splitlines():
+        first = ATLAS_ATTRIBUTES.splitlines()[0]
+        print(f"note: {ATLAS_DIR}/.gitattributes の先頭に「{first}」を足してください（解析対象の filter を止める）")
     return 0
 
 
@@ -1757,11 +1850,13 @@ REVIEW_STATES_JSON = "review/states.json"
 REVIEW_STATES_MD = "review/states.md"
 
 
+def parse_jsonl(text: str) -> list[dict]:
+    return [json.loads(x) for x in text.splitlines() if x.strip()]
+
+
 def review_units(repo: Path) -> list[dict]:
     path = repo / UNITS_FILE
-    if not path.is_file():
-        return []
-    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return parse_jsonl(path.read_text(encoding="utf-8")) if path.is_file() else []
 
 
 def review_statements(repo: Path) -> list[dict]:
@@ -2156,7 +2251,12 @@ def cmd_review_audit(args: argparse.Namespace) -> int:
 
 def cmd_review_check(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
-    problems = review_problems(repo, load_config(repo), args.base)
+    cfg = load_config(repo)
+    problems = review_problems(repo, cfg, args.base)
+    if not args.base and current_branch(repo) == mainline(cfg):
+        # 本線では作業ツリーを HEAD と比べるだけでは、コミット済みの書き換えが見えない。履歴を 1 つずつ見る（#159）
+        for sha, parents, _ in mainline_commits(repo, cfg):
+            problems += ledger_change_problems(repo, sha, parents[0])
     for p in problems:
         print(p)
     if not problems:
@@ -2204,9 +2304,9 @@ def cmd_review_from_comments(args: argparse.Namespace) -> int:
         raw = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
         comments = atlas_ci.load_comments(raw)
     except (OSError, ValueError) as e:
-        raise InputError(f"コメントの JSON を読めません（GitHub の issues/<番号>/comments の形）: {e}") from e
+        raise InputError(f"コメントの JSON を読めません（GitHub の issues comments か pulls reviews の形）: {e}") from e
     trusted = None if args.any_author else atlas_ci.TRUSTED_ASSOCIATIONS
-    found, problems, ignored = atlas_ci.parse_comments(comments, args.pr, trusted)
+    found, problems, ignored = atlas_ci.parse_comments(comments, args.pr, trusted, args.head, args.merged_at)
     basis = review_basis(repo, cfg, args.basis)
     current = unit_current(repo, cfg, basis)
     ledger = review_statements(repo)
@@ -2424,25 +2524,54 @@ def claude_argv(
         argv += ["--model", model]
     if effort:
         argv += ["--effort", effort]
+    # 呼ぶ機械の設定（ユーザー・プロジェクトの settings、MCP サーバ）を混ぜない。道具を渡さなくても、MCP の道具や
+    # 設定の hook は入りうる（#154）。認証は設定ファイルの外なので、購読プランでもそのまま動く。
+    argv += ["--setting-sources", "", "--strict-mcp-config"]
     if tools is not None:
         return [*argv, "--tools", tools]  # 道具が無いので、読ませる場所（--add-dir）も渡さない
+    allowed = cfg.get("ATLAS_ALLOWED_TOOLS", DEFAULT_ALLOWED_TOOLS).split()
+    argv += ["--tools", ",".join(dict.fromkeys(t.split("(", 1)[0] for t in allowed))]
     for d in add_dirs:
         argv += ["--add-dir", str(d)]
-    # 公式文書の書き方（"Read,Grep,Glob"）で 1 つの引数にまとめる。
-    argv += ["--allowedTools", ",".join(cfg.get("ATLAS_ALLOWED_TOOLS", DEFAULT_ALLOWED_TOOLS).split())]
+    # 道具の名前だけを許すと --add-dir の外も読めるので、読む道具はパスを付けて許す（#153。2.1.354 で実測）
+    rules = [r for t in allowed for r in (read_rules(add_dirs) if t in READ_TOOLS else [t])]
+    argv += ["--allowedTools", ",".join(dict.fromkeys(rules))]
     return argv
+
+
+READ_TOOLS = ("Read", "Grep", "Glob")
+
+
+def read_rules(dirs: list[Path]) -> list[str]:
+    """dirs の下だけを読める権限の規則。Claude Code は Read のパスの規則を Grep・Glob にも、リンクの先にも当てる。"""
+    rules = []
+    for d in dirs:
+        path = d.as_posix()
+        if re.search(r"[*?\[\]{}(),!\\\s]", path):
+            continue  # 規則に書けないパスは --add-dir だけで読ませる（その下は規則が無くても読め、外は断られる）
+        if m := re.match(r"^([A-Za-z]):/", path):  # Windows のドライブは /c/... と書く
+            path = f"/{m.group(1).lower()}/{path[3:]}"
+        rules.append(f"Read(/{path}/**)")  # 先頭の // は絶対パスの印
+    return rules
 
 
 def session_dir(repo: Path) -> Path:
     """claude -p を呼ぶ作業ディレクトリ。毎回同じ空のディレクトリ（git の共通ディレクトリの中）。
 
     作業ディレクトリのパスは前置きに入るので、毎回変わる一時ディレクトリではプロンプトキャッシュが効かない（#17）。
-    空でなければ作り直す（CLAUDE.md や .claude/ が置かれていても読ませない）。
+    区画は並べて走るので、区画ごとに別の決まった場所にする（ほかの区画が使っている場所を消さない。#154）。
+    ディレクトリそのものは消さず、中に何かあれば中身だけを片付ける（CLAUDE.md や .claude/ が置かれていても読ませない）。
     """
-    d = state_path(repo).parent / "atlas-work" / "cwd"
-    if d.is_dir() and any(d.iterdir()):
-        shutil.rmtree(d)
+    own = own_dir(repo)
+    d = state_path(repo).parent / "atlas-work" / ("cwd" if own == repo else f"cwd-{own.name}")
     d.mkdir(parents=True, exist_ok=True)
+    for p in d.iterdir():
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+    if any(d.iterdir()):
+        raise InputError(f"claude を呼ぶ作業ディレクトリを空にできません: {d}")
     return d
 
 
@@ -2599,9 +2728,22 @@ def commit_unit(repo: Path, branch: str, message: str) -> None:
 
 
 def discard_partial(repo: Path) -> None:
-    """単位の途中で止まったときの書きかけを捨てる（コミット済みの成果は残る。#19・#51）。"""
-    git(repo, "reset", "-q", "--hard", "HEAD")
-    git(repo, "clean", "-q", "-fd")
+    """単位の途中で止まったときの書きかけを捨てる（コミット済みの成果は残る。#19・#51）。
+
+    捨てるのは調査の置き場の中だけ。解析対象のファイルは利用者のものなので触らない（SB-5。#164）。
+    """
+    git(repo, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".")
+    git(repo, "clean", "-q", "-fd", "--", ".")
+
+
+def require_source_untouched(repo: Path) -> None:
+    """解析対象の追跡しているファイルに未コミットの変更があれば止める（ブランチの切り替えや破棄に巻き込まない。#164）。"""
+    changed = git(repo.parent, "status", "--porcelain", "--untracked-files=no", "--", *SOURCE_PATHSPEC)
+    if changed:
+        raise InputError(
+            f"解析対象に未コミットの変更があります: {repo.parent}（コミットするか片付けてから resume する）:\n"
+            + "\n".join(changed.splitlines()[:10])
+        )
 
 
 def all_unit_records(repo: Path, unit: str) -> list[dict]:
@@ -2818,7 +2960,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
     require_snapshot(repo, branch)
     source = source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
     view_root = unit_view_root(repo, spec, source) if spec else source
-    add_dirs = list(dict.fromkeys([source, view_root, repo, *(Path(d).resolve() for d in args.add_dir)]))
+    shown = source if spec else redacted_tree(cfg, repo, source)  # 自分で読むファイルの秘密も伏せる（#153）
+    add_dirs = list(dict.fromkeys([shown, repo, *(Path(d).resolve() for d in args.add_dir)]))
     for d in [] if spec else add_dirs:  # 単位の定義で動かすときは、どこも読ませない
         reason = unsafe_reason(d)
         if reason:
@@ -3099,7 +3242,7 @@ def scan_text(cfg: dict[str, str], text: str) -> list[dict]:
     """秘密情報の検査（#27）。検査器が無ければ送らない（fail-closed）。"""
     if not text:
         return []
-    scanner = os.environ.get("ATLAS_SECRET_SCANNER") or cfg.get("ATLAS_SECRET_SCANNER", "gitleaks")
+    scanner = scanner_name(cfg)
     if scanner == "builtin":
         return atlas_unit.builtin_scan(text)
     cmd = shlex.split(scanner)
@@ -3108,7 +3251,9 @@ def scan_text(cfg: dict[str, str], text: str) -> list[dict]:
     with tempfile.TemporaryDirectory(prefix="atlas-scan-") as tmp:
         report = Path(tmp) / "report.json"
         proc = subprocess.run(
-            [*cmd, "stdin", "--no-banner", "--report-format", "json", "--report-path", str(report), "--exit-code", "7"],
+            [*cmd, "stdin", "--no-banner", "--report-format", "json", "--report-path", str(report)]
+            + ["--exit-code", "7", "--ignore-gitleaks-allow"],
+            cwd=tmp,  # gitleaks はいまの場所の .gitleaks.toml を読む。解析対象の設定で検査を弱めさせない（#153）
             input=text,
             capture_output=True,
             text=True,
@@ -3123,6 +3268,70 @@ def scan_text(cfg: dict[str, str], text: str) -> list[dict]:
         {"rule": f.get("RuleID", "secret"), "secret": f.get("Secret", ""), "line": int(f.get("StartLine", 1))}
         for f in found
     ]
+
+
+def redacted_tree(cfg: dict[str, str], repo: Path, root: Path) -> Path:
+    """検証役と作業者に読ませる写し（断面・構成ビュー）の秘密を伏せる。無ければ root をそのまま返す（#27・#153）。
+
+    自分で Read するファイルは、送る前の伏せ字（scan_text）を通らない。検査して、見つかったファイルだけ伏せ字にした
+    写しを作り、ほかのファイルはハードリンクで共有する。行は動かさない。ファイルの一覧（大きさ・更新時刻）と検査器が
+    同じなら使い回す。検査器が無ければ読ませない（fail-closed）。
+    """
+    files = [p for p in sorted(root.rglob("*")) if p.is_file() and not p.is_symlink()]
+    listing = [scanner_name(cfg), root.as_posix()]
+    for p in files:
+        st = p.stat()
+        listing.append(f"{p.relative_to(root).as_posix()}\t{st.st_size}\t{st.st_mtime_ns}")
+    key = atlas_unit.sha256_text("\n".join(listing))[:16]
+    dest = state_path(repo).parent / "atlas-work" / "redacted" / key
+    clean = dest.with_name(f"{key}.clean")
+    if clean.is_file():
+        return root
+    if dest.is_dir():
+        return dest
+    found: dict[str, list[dict]] = {}
+    for rel, f in scan_files(cfg, root, [p.relative_to(root).as_posix() for p in files]):
+        found.setdefault(rel, []).append(f)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not found:
+        clean.write_text("", encoding="utf-8")
+        return root
+    tmp = Path(tempfile.mkdtemp(prefix=f"{key}.", dir=dest.parent)) / "tree"  # 並んで走る区画と重ならない
+    try:
+        shutil.copytree(root, tmp, symlinks=True, copy_function=link_or_copy)
+        for rel, items in found.items():
+            path = tmp / rel
+            text = path.read_bytes().decode("utf-8", errors="surrogateescape")
+            path.unlink()  # 元とハードリンクなので、書き換えずに置き直す
+            path.write_bytes(hide_secrets(text, items).encode("utf-8", errors="surrogateescape"))
+            path.chmod(0o444)
+        try:
+            tmp.rename(dest)
+        except OSError:
+            if not dest.is_dir():  # 先に同じ写しができていれば、それを使う
+                raise
+    finally:
+        shutil.rmtree(tmp.parent, ignore_errors=True)
+    return dest
+
+
+def hide_secrets(text: str, findings: list[dict]) -> str:
+    """秘密を伏せる。検査器の示した秘密が本文に見当たらないとき（文字コードの違いなど）は、全部の行を伏せる。"""
+    if all(str(f.get("secret") or "").strip() and f["secret"].split("\n")[0] in text for f in findings):
+        return atlas_unit.redact(text, findings)[0]
+    return "\n".join(f"[REDACTED:{findings[0]['rule']}]" for _ in text.split("\n"))
+
+
+def link_or_copy(src: str, dst: str) -> str:
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+    return dst
+
+
+def scanner_name(cfg: dict[str, str]) -> str:
+    return os.environ.get("ATLAS_SECRET_SCANNER") or cfg.get("ATLAS_SECRET_SCANNER", "gitleaks")
 
 
 SCAN_SKIP = {TOOL_DIR, SHARD_DIR, ".atlas-work", "__pycache__"}
@@ -3143,7 +3352,7 @@ def scan_files(cfg: dict[str, str], repo: Path, rels: list[str]) -> list[tuple[s
     """ファイルをまとめて検査する（#27）。gitleaks は写しのフォルダを 1 回で調べる（ファイルごとに起動しない）。"""
     if not rels:
         return []
-    scanner = os.environ.get("ATLAS_SECRET_SCANNER") or cfg.get("ATLAS_SECRET_SCANNER", "gitleaks")
+    scanner = scanner_name(cfg)
     if scanner == "builtin":
         return [
             (rel, f)
@@ -3153,16 +3362,21 @@ def scan_files(cfg: dict[str, str], repo: Path, rels: list[str]) -> list[tuple[s
     cmd = shlex.split(scanner)
     if not cmd or not shutil.which(cmd[0]):
         raise InputError(f"秘密情報の検査器が見つかりません: {scanner}（束に入れずに止めます。#27）")
+    # 検査器の設定に見えるファイル（.gitleaks.toml・.gitleaksignore）は名前を変えて置く。gitleaks は調べるフォルダに
+    # ある設定を読むので、解析対象の設定が検査を弱めたり止めたりする（#153）
+    renamed = {f"atlas-scan-{n}.txt": rel for n, rel in enumerate(rels) if Path(rel).name.startswith(".gitleaks")}
+    placed = {rel: name for name, rel in renamed.items()}
     with tempfile.TemporaryDirectory(prefix="atlas-scan-") as tmp:
         tree = Path(tmp) / "tree"
         for rel in rels:
-            dest = tree / rel
+            dest = tree / placed.get(rel, rel)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(repo / rel, dest)
+            link_or_copy(str(repo / rel), str(dest))
         report = Path(tmp) / "report.json"
         proc = subprocess.run(
             [*cmd, "dir", str(tree), "--no-banner", "--report-format", "json", "--report-path", str(report)]
-            + ["--exit-code", "7"],
+            + ["--exit-code", "7", "--ignore-gitleaks-allow"],
+            cwd=tmp,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -3177,7 +3391,8 @@ def scan_files(cfg: dict[str, str], repo: Path, rels: list[str]) -> list[tuple[s
         path = Path(f.get("File", ""))
         rel = (path if path.is_absolute() else tree / path).as_posix()
         rel = rel[len(tree.as_posix()) + 1 :] if rel.startswith(tree.as_posix() + "/") else f.get("File", "")
-        out.append((rel, {"rule": f.get("RuleID", "secret"), "line": int(f.get("StartLine", 1))}))
+        hit = {"rule": f.get("RuleID", "secret"), "secret": f.get("Secret", ""), "line": int(f.get("StartLine", 1))}
+        out.append((renamed.get(rel, rel), hit))
     return sorted(out, key=lambda x: (x[0], x[1]["line"], x[1]["rule"]))
 
 
@@ -3200,12 +3415,19 @@ def next_step(st: dict) -> str:
     return "verify" if st.get("gen") == "done" and st.get("verify") != "rejected" else "generate"
 
 
-def unit_finished(st: dict, cfg: dict[str, str]) -> bool:
+def unit_finished(st: dict, cfg: dict[str, str], impact: bool) -> bool:
+    """単位が終わったか。impact: 高影響の宣言を持つか（検証が任意の設定でも、独立した検証まで要る。G-INDEP。#164）。"""
     if st.get("gen") == "held":
         return True
     if st.get("gen") != "done":
         return False
-    return cfg.get("ATLAS_VERIFY", "required") != "required" or st.get("verify") == "verified"
+    needs_verify = impact or cfg.get("ATLAS_VERIFY", "required") == "required"
+    return not needs_verify or st.get("verify") == "verified"
+
+
+def impact_units(repo: Path) -> set[str]:
+    """高影響の宣言（impact）を持つ事実がある単位（組み立てた台帳と、いまの区画の台帳から）。"""
+    return {f.get("unit", "") for root in {repo, own_dir(repo)} for f in read_ledger(root) if f.get("impact")}
 
 
 def hold_reason(records: list[dict], current: dict, cfg: dict[str, str]) -> str:
@@ -3304,7 +3526,8 @@ def last_rejection(records: list[dict]) -> str:
 def cmd_verify(args: argparse.Namespace) -> int:
     """検証役（#37）。1 段目に合格した単位だけを、生成役の文脈を見せずに確かめる。
 
-    読めるのは解析対象の断面の写しと構成ビューだけ（codebase-atlas/ は渡さない）。
+    読めるのは解析対象の断面の写しと構成ビューだけ（codebase-atlas/ は渡さない）。範囲は claude_argv がパスを付けた
+    権限の規則で決め、秘密の入ったファイルは伏せ字の写しにする（#153）。
     """
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
@@ -3345,7 +3568,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
         raise InputError(f"単位 {unit} の項目がありません: {item_id}")
     source = source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
     view_root = unit_view_root(repo, spec, source)
-    add_dirs = list(dict.fromkeys([source, view_root]))  # 調査の置き場（生成役の文脈と記録）は読ませない
+    # 読ませるのは秘密を伏せた写しだけ。調査の置き場（生成役の文脈と記録）は読ませない（#153）
+    shown_source = redacted_tree(cfg, repo, source)
+    shown_view = shown_source if view_root == source else redacted_tree(cfg, repo, view_root)
+    add_dirs = list(dict.fromkeys([shown_source, shown_view]))
     for d in add_dirs:
         reason = unsafe_reason(d)
         if reason:
@@ -3357,7 +3583,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     lock = json.loads(lock_path.read_text(encoding="utf-8")) if lock_path.is_file() else None
     cited = sorted({atlas_unit.norm_path(s["path"]) for s in spec["sources"]})
     try:
-        context = atlas_unit.verifier_context(spec, lock, source, view_root, cited)
+        context = atlas_unit.verifier_context(spec, lock, source, view_root, cited, (shown_source, shown_view))
     except atlas_unit.UnitError as e:
         raise InputError(str(e)) from e
     context += atlas_unit.previous_rejection(last_rejection(records))
@@ -4235,10 +4461,11 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
                 problems.append(f"単位 {r['unit']} の項目がありません: {r['item_id']}")
     if layer == "finish" and run.get("kind") in ("explore", "update", "audit"):
         records = unit_records(repo, branch)
+        impact = impact_units(repo)
         for spec_path in sorted((repo / "01-plan" / "units").glob("*.json")):
             unit = json.loads(spec_path.read_text(encoding="utf-8")).get("unit", spec_path.stem)
             st = unit_state(all_unit_records(repo, unit) or [r for r in records if r["unit"] == unit])
-            if not unit_finished(st, cfg):
+            if not unit_finished(st, cfg, unit in impact):
                 where = (st.get("gen") or "未生成") + (f"・{st['verify']}" if st.get("verify") else "")
                 problems.append(f"未消化の単位: {unit}（{where}）")
         open_ = [i for i in queue_items(queue_events(repo, "decision")).values() if i["resolution"] is None]
@@ -4359,11 +4586,15 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if when is not None and utcnow() < when and not args.now:
         print(f"WAIT {branch} は {when.isoformat()} 以降に続けます（{run.get('reason', '')}）", file=sys.stderr)
         return EXIT_PAUSED
+    require_source_untouched(repo)
     if current_branch(repo) != branch:
-        if git(repo, "status", "--porcelain"):
-            discard_partial(repo)
+        # 別のブランチの変更は、この走行の書きかけではない（人の編集かもしれない）ので捨てない（#164）
+        if repo.is_dir() and git(repo, "status", "--porcelain", "--", "."):
+            raise InputError(
+                f"{current_branch(repo)} に未コミットの変更があります: {repo}（コミットするか片付けてから resume する）"
+            )
         git(repo, "switch", "-q", branch)
-    elif git(repo, "status", "--porcelain"):
+    elif git(repo, "status", "--porcelain", "--", "."):
         print("note: 書きかけの変更を捨てて続けます", file=sys.stderr)
         discard_partial(repo)
     run_gate(repo, cfg, "resume")  # 壊れていないことを確かめてから次の単位へ
@@ -4374,10 +4605,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
     # 続ける単位: 計画した単位と、この走行で記録のある単位のうち、終わっていないもの（#51）。
     # 終わったかは unit_finished で決める（検証役の合格まで要るか・保留は終わりとみなす）。
     units = sorted(set(planned_units(repo)) | set(unit_status(unit_records(repo, branch))))
+    impact = impact_units(repo)
     print(f"resumed {branch}")
     for u in units:
         st = unit_state(all_unit_records(repo, u))
-        if not unit_finished(st, cfg):
+        if not unit_finished(st, cfg, u in impact):
             print(f"pending {u}\t{next_step(st)}")
     return 0
 
@@ -4484,12 +4716,13 @@ def cmd_units_pending(args: argparse.Namespace) -> int:
     else:
         raise InputError(f"計画がありません: {plan}")
     seen: set[str] = set()
+    impact = impact_units(repo)
     for u in planned:
         if not u or u.startswith("#") or u in seen:
             continue
         seen.add(u)
         st = unit_state(all_unit_records(repo, u))
-        if unit_finished(st, cfg):
+        if unit_finished(st, cfg, u in impact):
             continue
         print(f"{u}\t{next_step(st)}")
     return 0
@@ -5154,9 +5387,15 @@ def build_parser() -> argparse.ArgumentParser:
     rmf.add_argument("--comment", action="store_true", help="PR に貼るコメントの形（#115）")
     rm.set_defaults(func=cmd_review_map)
     rf = with_repo(rvs.add_parser("from-comments", help="PR のコメントの /atlas-review 行を記録する（#115）"))
-    rf.add_argument("--file", required=True, help="GitHub の issues/<番号>/comments の JSON（- で標準入力）")
+    rf.add_argument(
+        "--file",
+        required=True,
+        help="GitHub の issues comments（と pulls reviews）の JSON（- で標準入力）",
+    )
     rf.add_argument("--pr", required=True, type=int, help="PR の番号（via に pr:#<番号> を書く）")
-    rf.add_argument("--basis", help="根拠を測る解析対象のコミット（PR の head。既定: いちばん新しい走行の断面）")
+    rf.add_argument("--basis", help="根拠を測るコミット（マージで入ったもの。既定: いちばん新しい走行の断面）")
+    rf.add_argument("--head", default="", help="マージした PR の head。これが積まれる前の行は記録しない（#174）")
+    rf.add_argument("--merged-at", default="", help="マージの時刻。これより後に書いた行は受け付ける（#174）")
     rf.add_argument("--dry-run", action="store_true", help="書かずに、記録するものだけ出す")
     rf.add_argument(
         "--any-author",

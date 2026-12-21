@@ -16,6 +16,8 @@ import re
 import atlas_review
 
 COMMENT_MARKER = "<!-- codebase-atlas:review-map -->"
+# PR の head がいつからそのコミットかの印（ジョブがコメントに足す）。後から積まれたコミットを見分ける（#174）
+HEAD_RE = re.compile(r"^<!-- codebase-atlas:head (?P<sha>[0-9a-f]{40}) since (?P<since>[0-9TZ:-]+) -->$", re.M)
 COMMAND = "/atlas-review"
 COMMAND_RE = re.compile(r"^\s*/atlas-review(?:\s+(?P<rest>.*))?$")
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
@@ -100,10 +102,40 @@ def load_comments(text: str) -> list[dict]:
         out += values
 
 
+def head_since(comments: list[dict], head: str) -> str:
+    """マージした head が PR に積まれた時刻（ジョブがボットのコメントに残した印）。無ければ空。"""
+    for c in comments:
+        body = str(c.get("body") or "")
+        if is_bot(c) and body.startswith(COMMENT_MARKER):
+            for m in HEAD_RE.finditer(body):
+                if m.group("sha") == head:
+                    return m.group("since")
+    return ""
+
+
+def written_at(comment: dict) -> str:
+    """書いた時刻。PR のレビュー（pulls/<番号>/reviews）は created_at の代わりに submitted_at を持つ。"""
+    return str(comment.get("created_at") or comment.get("submitted_at") or "")
+
+
+def saw_head(comment: dict, head: str, since: str) -> bool:
+    """コメントがマージした head を見て書かれたか。レビューは見たコミット（commit_id）を、ほかは時刻を比べる。"""
+    if comment.get("commit_id"):
+        return comment["commit_id"] == head
+    return bool(since) and written_at(comment) >= since
+
+
 def parse_comments(
-    comments: list[dict], pr: int, trusted: tuple[str, ...] | None = TRUSTED_ASSOCIATIONS
+    comments: list[dict],
+    pr: int,
+    trusted: tuple[str, ...] | None = TRUSTED_ASSOCIATIONS,
+    head: str = "",
+    merged_at: str = "",
 ) -> tuple[list[dict], list[str], dict[str, int]]:
-    """PR のコメント（GitHub の issue comments の JSON）から確認の行を取り出す。
+    """PR のコメント（GitHub の issue comments と、PR のレビューの JSON）から確認の行を取り出す。
+
+    head: マージした PR の head。渡すと、そのコミットが積まれる前に書かれた行は記録しない（見ていない変更を確認した
+    ことにしない。#174）。マージ（merged_at）の後に書いた行は、マージされた中身を見たものとして受け付ける。
 
     trusted: 受け付ける author_association。None ならすべて。
     返り値: (記録する欄の list, 読めなかった行, 読み飛ばしたコメントの数 {"bot", "untrusted"})。
@@ -112,8 +144,12 @@ def parse_comments(
     """
     out: list[dict] = []
     problems: list[str] = []
+    stale: list[tuple[str, str, str]] = []  # (書いた人, 単位, 知らせ)
     ignored = {"bot": 0, "untrusted": 0}
-    for c in sorted(comments, key=lambda c: (str(c.get("created_at", "")), int(c.get("id") or 0))):
+    since = head_since(comments, head) if head else ""
+    for c in sorted(comments, key=lambda c: (written_at(c), int(c.get("id") or 0))):
+        if c.get("state") in ("PENDING", "DISMISSED"):  # 出していないレビュー・取り下げられたレビュー
+            continue
         if is_bot(c):
             ignored["bot"] += 1
             continue
@@ -138,8 +174,19 @@ def parse_comments(
             if fields is None:
                 problems.append(f"{where} {n} 行目: {why}")
                 continue
-            fields.update(reviewer=f"github:{login}", at=str(c.get("created_at", "")), via=f"pr:#{pr}")
+            after_merge = bool(merged_at) and written_at(c) >= merged_at
+            if head and not after_merge and not saw_head(c, head, since):
+                why = (
+                    f"{where} {n} 行目: マージしたコミット {head[:7]} が積まれた後に書かれたと確かめられません"
+                    "（マージした中身を見て、もう一度コメントする）"
+                )
+                stale.append((f"github:{login}", fields["unit"], why))
+                continue
+            fields.update(reviewer=f"github:{login}", at=written_at(c), via=f"pr:#{pr}")
             out.append(fields)
+    # 同じ人が同じ単位を後で確認し直していれば、古い行は知らせない（直しようのない不合格を残さない）
+    renewed = {(f["reviewer"], f["unit"]) for f in out}
+    problems += [why for who, unit, why in stale if (who, unit) not in renewed]
     return out, problems, ignored
 
 

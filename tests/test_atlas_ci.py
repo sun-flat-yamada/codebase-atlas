@@ -66,6 +66,41 @@ class ParseTest(unittest.TestCase):
         found, _, ignored = atlas_ci.parse_comments(comments, 7, None)
         self.assertIn("github:mallory", {f["reviewer"] for f in found})
 
+    def test_lines_written_before_the_merged_head_are_refused(self):
+        """コメントの後に積まれたコミットは、書いた人が見ていないので確認済みにしない（#174）。"""
+        old, head = "a" * 40, "b" * 40
+        mark = f"{atlas_ci.COMMENT_MARKER}\n...\n<!-- codebase-atlas:head {head} since 2026-12-20T03:00:00Z -->\n"
+        line = f"/atlas-review {UNIT} confirmed"
+        comments = [
+            comment(1, "github-actions[bot]", mark, type="Bot"),
+            comment(2, "mallory", mark.replace("03:00", "00:00"), author_association="NONE"),  # 人の書いた印は読まない
+            comment(3, "early", line, at="2026-12-20T02:00:00Z"),
+            comment(4, "late", line, at="2026-12-20T04:00:00Z"),
+        ]
+        reviews = [
+            {**comment(9, who, line), "created_at": None, "submitted_at": at, "commit_id": sha, "state": state}
+            for who, at, sha, state in (
+                ("saw-old", "2026-12-20T04:00:00Z", old, "APPROVED"),
+                ("saw-head", "2026-12-20T04:30:00Z", head, "COMMENTED"),
+                ("gone", "2026-12-20T04:30:00Z", head, "DISMISSED"),
+            )
+        ]
+        found, problems, _ = atlas_ci.parse_comments(comments + reviews, 7, head=head, merged_at="2026-12-21T00:00:00Z")
+        self.assertEqual([f["reviewer"] for f in found], ["github:late", "github:saw-head"])
+        self.assertEqual(found[1]["at"], "2026-12-20T04:30:00Z")
+        self.assertEqual(len(problems), 2)
+        # 印が無い（雛形が古い）ときは確かめられないので記録しない。マージの後のコメントは受け付ける
+        after = comment(5, "after", line, at="2026-12-21T01:00:00Z")
+        found, problems, _ = atlas_ci.parse_comments(
+            [comments[3], after], 7, head=head, merged_at="2026-12-21T00:00:00Z"
+        )
+        self.assertEqual([f["reviewer"] for f in found], ["github:after"])
+        self.assertEqual(len(problems), 1)
+        # 同じ人が後で確認し直していれば、古い行は不合格にしない
+        redo = comment(6, "early", line, at="2026-12-20T05:00:00Z")
+        found, problems, _ = atlas_ci.parse_comments([comments[0], comments[2], redo], 7, head=head)
+        self.assertEqual(([f["at"] for f in found], problems), (["2026-12-20T05:00:00Z"], []))
+
     def test_comment_json_may_be_paginated(self):
         pages = json.dumps([comment(1, "a", "x")]) + "\n" + json.dumps([comment(2, "b", "y")])
         self.assertEqual([c["id"] for c in atlas_ci.load_comments(pages)], [1, 2])
@@ -202,8 +237,10 @@ class EndToEndTest(ReviewCase):
             **extra,
         }
 
-    def run_job(self, template: str, job: str, env: dict[str, str]) -> None:
-        for name, script in steps(template)[job]:
+    def run_job(self, template: str, job: str, env: dict[str, str], last: int = 0) -> None:
+        """last: 最後の段の終了コード。"""
+        todo = steps(template)[job]
+        for i, (name, script) in enumerate(todo):
             for line in (
                 (self.runner_temp / "github_env").read_text("utf-8").splitlines()
                 if (self.runner_temp / "github_env").is_file()
@@ -212,7 +249,8 @@ class EndToEndTest(ReviewCase):
                 key, _, value = line.partition("=")
                 env[key] = value
             r = subprocess.run(["bash", "-e", "-c", script], cwd=self.source, env=env, capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, f"{template} {job} {name}\n{r.stdout}\n{r.stderr}")
+            want = last if i == len(todo) - 1 else 0
+            self.assertEqual(r.returncode, want, f"{template} {job} {name}\n{r.stdout}\n{r.stderr}")
 
     def remote_log(self) -> list[str]:
         return sh(self.origin, "git", "log", "--format=%s", self.mainline).splitlines()
@@ -239,14 +277,27 @@ class EndToEndTest(ReviewCase):
         sh(self.source, "git", "push", "-q", "origin", f"{head}:refs/pull/7/head")
         sh(self.source, "git", "reset", "-q", "--hard", base)
         sh(self.source, "git", "switch", "-q", self.mainline)
-        comments = [comment(1, "alice", f"/atlas-review {UNIT} confirmed")]
+        # squash で入ったコミット（PR の head は main の履歴に残らない）
+        sh(self.source, "git", "switch", "-q", "main")
+        merged = self.source_commit(NET_CHANGED)
+        sh(self.source, "git", "commit", "-q", "--amend", "-m", "squash")
+        merged = sh(self.source, "git", "rev-parse", "HEAD")
+        sh(self.source, "git", "push", "-q", "origin", "main")
+        sh(self.source, "git", "switch", "-q", self.mainline)
+        self.assertNotEqual(merged, head)
+        early = comment(1, "early", f"/atlas-review {UNIT} disputed fix 古い")  # 最初の印より前に書かれた
+        comments = [{**early, "created_at": "2026-12-01T00:00:00Z"}]
+        review = {**comment(1, "alice", f"/atlas-review {UNIT} confirmed"), "commit_id": head, "state": "APPROVED"}
+        review["submitted_at"] = review.pop("created_at")
+        (self.tmp / "reviews.json").write_text(json.dumps([review]), encoding="utf-8")
         (self.tmp / "comments.json").write_text(json.dumps(comments), encoding="utf-8")
         gh = self.bin / "gh"
         gh.write_text(
             "#!/bin/sh\n"
             f'echo "$@" >> "{self.tmp}/gh.log"\n'
             'case "$*" in\n'
-            '  *"pulls/7 --jq .merged"*) echo true;;\n'
+            f'  *"pulls/7 --jq"*) echo "true {merged} {head} 2026-12-20T09:00:00Z";;\n'
+            f'  *"pulls/7/reviews"*) cat "{self.tmp}/reviews.json";;\n'
             '  *"--jq"*) ;;\n'
             f'  *"issues/7/comments"*"body=@"*) cat "$(echo "$*" | sed "s/.*body=@//")" > "{self.tmp}/posted.md";;\n'
             f'  *"issues/7/comments"*) cat "{self.tmp}/comments.json";;\n'
@@ -258,12 +309,13 @@ class EndToEndTest(ReviewCase):
         posted = (self.tmp / "posted.md").read_text("utf-8")
         self.assertTrue(posted.startswith(atlas_ci.COMMENT_MARKER))
         self.assertIn(UNIT, posted)
-        self.run_job("atlas-pr-review", "record", self.env(PR="7"))
+        self.assertRegex(posted, f"(?m)^<!-- codebase-atlas:head {head} since [0-9TZ:-]+ -->$")
+        self.run_job("atlas-pr-review", "record", self.env(PR="7"), last=1)  # 古い行があることを知らせて exit 1
         self.assertEqual(self.remote_log()[0], "atlas: review from PR #7")
         sh(self.source, "git", "pull", "-q", "origin", self.mainline)
         [s] = self.ledger()
         self.assertEqual((s["reviewer"], s["via"]), ("github:alice", {"kind": "pr", "ref": "#7"}))
-        self.assertEqual(s["basis_commit"], head)
+        self.assertEqual(s["basis_commit"], merged)
 
 
 class TemplateTest(unittest.TestCase):
@@ -282,6 +334,16 @@ class TemplateTest(unittest.TestCase):
                 parser.parse_args(argv)  # 合わなければ SystemExit
                 calls += 1
         self.assertGreaterEqual(calls, 5)
+
+    def test_write_permissions_are_given_per_job(self):
+        """fork の PR でも動くので、PR を読むだけのジョブに本線へ書く権限を渡さない（#174）。"""
+        text = (TEMPLATES / "atlas-pr-review.yml").read_text("utf-8")
+        top, jobs = text.split("\njobs:\n")
+        self.assertNotIn(": write", top)
+        first, second = jobs.split("\n  record:\n")
+        self.assertIn("contents: read", first)
+        self.assertNotIn("contents: write", first)
+        self.assertIn("contents: write", second)
 
     def test_templates_never_check_out_pr_code(self):
         text = (TEMPLATES / "atlas-pr-review.yml").read_text("utf-8")

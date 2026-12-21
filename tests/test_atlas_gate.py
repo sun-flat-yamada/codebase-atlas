@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -44,7 +45,9 @@ args = sys.argv[1:]
 with open(os.environ["FAKE_GITLEAKS_CALLS"], "a", encoding="utf-8") as log:
     log.write(" ".join(args[:1]) + "\\n")
 assert args[0] == "dir"
+assert "--ignore-gitleaks-allow" in args
 root = args[1]
+assert not os.path.exists(os.path.join(root, ".gitleaks.toml"))  # あれば本物はそれを設定として読む
 report = args[args.index("--report-path") + 1]
 found = []
 for d, _, files in os.walk(root):
@@ -301,6 +304,19 @@ class SecretTest(GateCase):
         self.assertEqual([(rel, f["line"]) for rel, f in found], [("facts/a.jsonl", 2), ("queue/b.jsonl", 2)])
         self.assertEqual(len(calls.read_text("utf-8").splitlines()), 1)  # ファイルごとに起動しない
 
+    def test_the_targets_gitleaks_settings_do_not_weaken_the_scan(self):
+        """解析対象の .gitleaks.toml を検査器に設定として読ませない（中身は検査する。#153）。"""
+        fake = self.tmp / "fake_gitleaks.py"
+        fake.write_text(FAKE_GITLEAKS, encoding="utf-8")
+        os.environ["FAKE_GITLEAKS_CALLS"] = str(self.tmp / "calls.txt")
+        root = self.tmp / "tree"
+        root.mkdir()
+        (root / ".gitleaks.toml").write_text(f"# {FAKE_KEY}\n", encoding="utf-8")
+        with unittest.mock.patch.dict(os.environ):
+            del os.environ["ATLAS_SECRET_SCANNER"]
+            found = atlas_run.scan_files({"ATLAS_SECRET_SCANNER": f"{sys.executable} {fake}"}, root, [".gitleaks.toml"])
+        self.assertEqual([(rel, f["line"]) for rel, f in found], [(".gitleaks.toml", 1)])
+
     def test_secret_in_bundle_fails_the_gate(self):
         self.commit("ai-knowledge/items/net/leak.md", f"token: '{FAKE_KEY}'\n")
         rc, out, _ = self.r("gate", "milestone")
@@ -446,6 +462,26 @@ class GateTest(GateCase):
         rc, out, _ = self.r("gate", "finish")
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.r("finish")[0], 0)
+
+    def test_optional_verification_still_requires_impact_claims_to_be_verified(self):
+        """検証が任意でも、高影響の宣言を持つ単位は検証まで終わっていないと数える（完了のゲートと同じ。#164）。"""
+        cfg = {"ATLAS_VERIFY": "optional"}
+        self.assertTrue(atlas_run.unit_finished({"gen": "done"}, cfg, False))
+        self.assertFalse(atlas_run.unit_finished({"gen": "done"}, cfg, True))
+        self.assertTrue(atlas_run.unit_finished({"gen": "done", "verify": "verified"}, cfg, True))
+        spec = self.plan_with_unit()
+        self.assertEqual(self.ask(spec)[0], 0)
+        conf = self.repo / "atlas.config.env"
+        conf.write_text(conf.read_text("utf-8").replace("ATLAS_VERIFY=required", "ATLAS_VERIFY=optional"), "utf-8")
+        ledger = self.repo / "facts" / "ledger.jsonl"
+        facts = [json.loads(x) for x in ledger.read_text("utf-8").splitlines()]
+        self.commit_all("optional")
+        plan = str(self.repo / "01-plan" / "units")
+        self.assertEqual(run("units", "pending", "--repo", str(self.repo), "--plan", plan)[1], "")
+        facts[0].update(impact="absence", scope="src/")
+        ledger.write_text("".join(json.dumps(f, ensure_ascii=False) + "\n" for f in facts), encoding="utf-8")
+        self.commit_all("impact")
+        self.assertIn("mod/net\tverify", run("units", "pending", "--repo", str(self.repo), "--plan", plan)[1])
 
     def test_tampered_evidence_fails(self):
         spec = self.plan_with_unit()
