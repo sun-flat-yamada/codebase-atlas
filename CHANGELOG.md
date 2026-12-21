@@ -8,6 +8,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- S0 pilot of #34 on mimalloc (`bench/s0-mimalloc/`, report in `docs/evaluations/2026-12-21-s0-mimalloc.md`):
+  the investigation workflow ran end to end on 78 units (1,105 facts, 77 units verified), with the steps,
+  the unit builder and a scorer that checks the knowledge against reference documents held out of the snapshot.
+- On a redo, the generator gets the reason the last attempt failed: the stage-1 problems or the verifier's
+  rejection. Stage-1 problems name the word that made a claim high-impact.
 - TypeScript build-time constants in configuration views (#145): `tools/atlas_tsconst.py extract` reads one
   configuration's constants from the build settings (Vite `define`, webpack `DefinePlugin`, Bun `--define` in a
   `package.json` script, Angular `fileReplacements` and the replacing `environment.*.ts`, or `--define KEY=VALUE`),
@@ -176,6 +181,12 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Found on the mimalloc S0 pilot (#34): `G-NEVER-BUILT` is checked only when a knowledge run (explore, update,
+  audit) finishes; units read the view at the same place `atlas_view.py build --materialize` writes it;
+  `units order` puts dependencies first; graphify no longer calls an LLM unless `GRAPHIFY_BACKEND` is set, and a
+  snapshot inside `.git/` is not taken for a work tree; a materialized view holds every file the configuration
+  reads; excerpts mark the lines the configuration skips, and a reference made only of such lines is invalid;
+  an output with no claims is invalid; verifier outcomes are committed at once.
 - Mixed encodings in the investigation workflow (#93): target files are now read per file and, when a file mixes
   encodings, per line. A BOM selects UTF-8, UTF-16 or UTF-32; UTF-16 without a BOM is recognised when it is mostly
   ASCII or every newline has the two-byte form; the new setting `ATLAS_SOURCE_ENCODING_MAP` (`'glob=encoding'`,

@@ -1,0 +1,284 @@
+[
+ {
+  "id": "layer-prim",
+  "from": "src/readme.md",
+  "any": [
+   "_mi_prim_",
+   "プリミティブ"
+  ]
+ },
+ {
+  "id": "layer-os",
+  "from": "src/readme.md",
+  "any": [
+   "_mi_os_"
+  ]
+ },
+ {
+  "id": "layer-arena",
+  "from": "src/readme.md",
+  "any": [
+   "arena",
+   "アリーナ"
+  ]
+ },
+ {
+  "id": "layer-page",
+  "from": "src/readme.md",
+  "any": [
+   "_mi_page_",
+   "mi_page_t"
+  ]
+ },
+ {
+  "id": "layer-alloc",
+  "from": "src/readme.md",
+  "any": [
+   "\\bmi_malloc\\b"
+  ]
+ },
+ {
+  "id": "free-list-per-page",
+  "from": "readme.md#free list sharding",
+  "any": [
+   "local_free",
+   "page->free\\b",
+   "ページ.{0,20}フリーリスト"
+  ]
+ },
+ {
+  "id": "thread-free-list",
+  "from": "readme.md#free list multi-sharding",
+  "any": [
+   "xthread_free",
+   "thread_free"
+  ]
+ },
+ {
+  "id": "eager-purge",
+  "from": "readme.md#eager page purging",
+  "any": [
+   "purge",
+   "パージ",
+   "decommit"
+  ]
+ },
+ {
+  "id": "secure-mode",
+  "from": "readme.md#Secure Mode",
+  "any": [
+   "MI_SECURE",
+   "セキュア"
+  ]
+ },
+ {
+  "id": "guard-pages",
+  "from": "readme.md#secure",
+  "any": [
+   "guard ?page",
+   "ガードページ"
+  ]
+ },
+ {
+  "id": "encoded-free-list",
+  "from": "readme.md#secure",
+  "any": [
+   "MI_ENCODE_FREELIST",
+   "mi_ptr_encode",
+   "暗号化"
+  ]
+ },
+ {
+  "id": "randomized-allocation",
+  "from": "readme.md#secure",
+  "any": [
+   "_mi_random",
+   "ランダム"
+  ]
+ },
+ {
+  "id": "first-class-heaps",
+  "from": "readme.md#first-class heaps",
+  "any": [
+   "mi_heap_new\\b"
+  ]
+ },
+ {
+  "id": "heap-destroy",
+  "from": "readme.md#first-class heaps",
+  "any": [
+   "mi_heap_destroy"
+  ]
+ },
+ {
+  "id": "theap",
+  "from": "include/readme.md",
+  "any": [
+   "theap"
+  ]
+ },
+ {
+  "id": "subprocess",
+  "from": "readme.md",
+  "any": [
+   "subproc"
+  ]
+ },
+ {
+  "id": "huge-os-pages",
+  "from": "readme.md#Environment Options",
+  "any": [
+   "large_os_pages",
+   "huge_os_pages",
+   "reserve_huge"
+  ]
+ },
+ {
+  "id": "numa",
+  "from": "readme.md#Environment Options",
+  "any": [
+   "numa"
+  ]
+ },
+ {
+  "id": "dynamic-override",
+  "from": "readme.md#Dynamic override",
+  "any": [
+   "LD_PRELOAD",
+   "DYLD_INSERT",
+   "interpose",
+   "__libc_malloc"
+  ]
+ },
+ {
+  "id": "static-override",
+  "from": "readme.md#Static override",
+  "any": [
+   "MI_MALLOC_OVERRIDE",
+   "alloc-override",
+   "MI_OVERRIDE"
+  ]
+ },
+ {
+  "id": "guarded-mode",
+  "from": "readme.md#Guarded Mode",
+  "any": [
+   "MI_GUARDED",
+   "guarded"
+  ]
+ },
+ {
+  "id": "mte",
+  "from": "readme.md#Memory Tagging (MTE)",
+  "any": [
+   "\\bMTE\\b",
+   "MI_MTE",
+   "memory tag"
+  ]
+ },
+ {
+  "id": "pac",
+  "from": "readme.md#Pointer Authentication (PAC)",
+  "any": [
+   "\\bPAC\\b",
+   "MI_PAC"
+  ]
+ },
+ {
+  "id": "cheri",
+  "from": "readme.md#Pointer Capabilities (CHERI)",
+  "any": [
+   "CHERI"
+  ]
+ },
+ {
+  "id": "profiling",
+  "from": "readme.md#Profiling",
+  "any": [
+   "pprof"
+  ]
+ },
+ {
+  "id": "etw",
+  "from": "readme.md#ETW",
+  "any": [
+   "\\bETW\\b"
+  ]
+ },
+ {
+  "id": "valgrind",
+  "from": "readme.md#Valgrind",
+  "any": [
+   "valgrind"
+  ]
+ },
+ {
+  "id": "asan",
+  "from": "readme.md#ASAN",
+  "any": [
+   "\\bASAN\\b",
+   "address.?sanitizer"
+  ]
+ },
+ {
+  "id": "stats",
+  "from": "readme.md#Environment Options",
+  "any": [
+   "mi_stats_print",
+   "show_stats"
+  ]
+ },
+ {
+  "id": "options-env",
+  "from": "readme.md#Environment Options",
+  "any": [
+   "MIMALLOC_",
+   "環境変数",
+   "getenv"
+  ]
+ },
+ {
+  "id": "debug-mode",
+  "from": "readme.md#Debug Mode",
+  "any": [
+   "MI_DEBUG"
+  ]
+ },
+ {
+  "id": "deferred-free",
+  "from": "readme.md#small and consistent",
+  "any": [
+   "deferred_free",
+   "heartbeat"
+  ]
+ },
+ {
+  "id": "qsbr",
+  "from": "doc/qsbr.md",
+  "any": [
+   "qsbr"
+  ]
+ },
+ {
+  "id": "abandoned-pages",
+  "from": "doc/mimalloc-doc.h",
+  "any": [
+   "abandon"
+  ]
+ },
+ {
+  "id": "thread-done",
+  "from": "doc/mimalloc-doc.h",
+  "any": [
+   "mi_thread_done",
+   "mi_thread_init"
+  ]
+ },
+ {
+  "id": "visit-blocks",
+  "from": "doc/mimalloc-doc.h",
+  "any": [
+   "mi_heap_visit_blocks"
+  ]
+ }
+]
