@@ -644,11 +644,11 @@ def stage1_problems(output: object, spec: dict, included: list[dict], view_root:
             )
         for ref in claim.get("source_refs", []):
             path, start, end = norm_path(ref["path"]), int(ref["start"]), int(ref["end"])
-            for sk in skipped:
-                if sk["path"] == path and start <= sk["end"] and sk["start"] <= end:
-                    problems.append(
-                        f"claims[{i}]: この構成では通らない範囲を根拠にしています: {path}:{sk['start']}-{sk['end']}"
-                    )
+            dead = [(sk["start"], sk["end"]) for sk in skipped if sk["path"] == path]
+            # 落とすのは、根拠の行がすべて通らないときだけ。#if/#else を含む関数全体のように、
+            # 通る行と通らない行をまたぐ根拠は普通にある（#34 S0 で 1 行の通らない行に引っかかり続けた）
+            if dead and all(any(a <= n <= b for a, b in dead) for n in range(start, end + 1)):
+                problems.append(f"claims[{i}]: この構成では通らない行だけを根拠にしています: {path}:{start}-{end}")
     return problems
 
 
