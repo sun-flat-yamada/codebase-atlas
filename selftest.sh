@@ -11368,6 +11368,10 @@ cc_has "インライン関数（定義）を公開 API に数える" "$_ccl" '	l
 cc_has "C++ の演算子を読む" "$_ccl" '	operatornew	decl$'
 cc_has "#if の両側の宣言を読む（プリプロセッサを通さない）" "$_ccl" '	lib_win	decl$'
 cc_not "注釈の中の宣言・関数型の typedef・変数を関数に数え" "$_ccl" 'lib_old|lib_cb_t|lib_count|lib_attr_size'
+_ccs=$(bash "$_ccg" list-surface "$CC" 2>>"$_cce")
+cc_has "list-surface が公開ヘッダの関数と、断面のソースの定義の行を出す（#151）" "$(printf '%s\n' "$_ccs" | tr '\n' ' ')" 'api	lib_alloc	\./include/lib\.h:10	decl .*api	lib_alloc	\./src/a\.c:4	def '
+cc_has "list-surface が関数形式のマクロを数える（落とし穴 13）" "$_ccs" '^api	lib_attr_size	\./include/lib\.h:4	decl$'
+cc_not "list-surface が公開ヘッダに無い関数と、値のマクロを数え" "$_ccs" 'lib_debug_dump|helper|LIB_API'
 cc_eq "ep が公開ヘッダ（install(FILES …)）の関数の名前を数える" "$(bash "$_ccg" ep "$CC" 2>>"$_cce")" 6
 cc_eq "EXPORT_MACRO の無いとき ep-export が unknown を返す" "$(bash "$_ccg" ep-export "$CC" 2>>"$_cce")" unknown
 _ccd=$(EXPORT_MACRO=LIB_API bash "$_ccg" ep-diff "$CC" 2>>"$_cce")
@@ -11390,7 +11394,7 @@ cc_eq "PUBLIC_HEADERS で公開ヘッダを指定できる" "$(PUBLIC_HEADERS='^
 ln -s "$CC" "$WORK/c-cpp-link"
 cc_eq "シンボリックリンクで渡しても同じ数を返す" "$(bash "$_ccg" ep "$WORK/c-cpp-link" 2>>"$_cce")" 6
 [ -s "$_cce" ] && ng "★playbook[c-cpp]: 走査が標準エラーに出力した（$(head -c 300 "$_cce")）" || ok "playbook[c-cpp]: 走査が標準エラーを出さない"
-rm -rf "$CC" "$_cce" "$WORK/c-cpp-link"; unset CC _ccg _cce _ccl _ccd _ccm _cctu _ccview _ccb
+rm -rf "$CC" "$_cce" "$WORK/c-cpp-link"; unset CC _ccg _cce _ccl _ccd _ccm _cctu _ccview _ccb _ccs
 
 # --- Struts 1 ＋ EJB 2.x の Playbook（java-struts1-ejb2）の走査が「拾うべきもの」と「拾ってはいけないもの」を区別すること ---
 # 【なぜ検査するか】このスタックの分母は Java のコードでなく配備記述子（struts-config.xml / ejb-jar.xml / web.xml / ベンダの記述子）か

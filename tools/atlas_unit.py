@@ -27,6 +27,8 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+import atlas_surface
+
 GENERATOR = "atlas_unit/3"  # 文脈の組み立て方・スキーマ・項目の書式を変えたら上げる（入力指紋に入る）
 DEFAULT_BUDGET_TOKENS = 24000
 CLAIM_KINDS = ["responsibility", "invariant", "dependency", "flow", "api", "note"]
@@ -429,6 +431,10 @@ def build_body(spec: dict, source_root: Path, dep_summaries: dict[str, dict]) ->
             if approx_tokens(line) > room:
                 line = line.encode("utf-8")[: room * 4].decode("utf-8", "ignore") + "…"
             head.append(line)
+    if spec.get("must_name"):
+        head.append(
+            "## 必ず述べる名前（どれも省略せずに主張の文に書く）\n\n" + "\n".join(f"- {n}" for n in spec["must_name"])
+        )
     head.append("## 根拠（行番号つき。根拠はこの範囲の path:行 で示す）")
     text = "\n\n".join(head) + "\n"
     meta: dict = {"sources": [], "truncated": False}
@@ -636,6 +642,10 @@ def stage1_problems(output: object, spec: dict, included: list[dict], view_root:
         return ["claims が空です。根拠つきの主張を 1 つ以上書く"]
     problems = check_refs(output, included, view_root)
     skipped = load_skipped(spec, view_root)
+    if spec.get("must_name"):
+        problems += atlas_surface.missing_names(
+            output, list(spec["must_name"]), included, lambda rel: read_lines(view_root, rel)
+        )
     for i, claim in enumerate(output.get("claims", [])):
         impact = claim_impact(claim)
         if impact and not str(claim.get("scope", "")).strip():

@@ -44,6 +44,8 @@ bash playbooks/c-cpp/gate-snippets.sh stack <source>   # ビルドの仕組み�
   構成を減らすのは HOLD-1（`GP-106`）。`tu`・`mod-cc` は構成ごとの `compile_commands.json`（`COMPILE_COMMANDS`）で数える。
 - **公開ヘッダと公開の印（Phase 0）。** `PUBLIC_HEADERS`（未設定なら CMake の `install(FILES …)` のヘッダ、それも無ければ `include/`）と
   `EXPORT_MACRO`（`MYLIB_API` など）を `gate-config.env`（調査ワークフローでは `PLAYBOOK_PUBLIC_HEADERS`・`PLAYBOOK_EXPORT_MACRO`）に書く。
+- **設定項目の列挙型（調査ワークフローの計画のとき）。** 実行時オプションを列挙型で持つなら、そのタグを `PLAYBOOK_OPTION_ENUM` に書く。
+  `plan surface` が、公開 API と設定項目の名前を分母に固定し、述べていない名前を完了のゲートで止める（`enumeration.md` 落とし穴 13・14）。
 - **テスト・サンプル・同梱ライブラリを分母に含めるか。** 含めないなら `SCAN_EXCLUDE`（例: `'^\./(test|tests|examples|third_party)/'`）で外して ADR で処分する。
 - **単一の翻訳単位にまとめるビルド（unity build）か。** 翻訳単位の数はファイルの数ではない（`enumeration.md` 落とし穴 1）。
 
