@@ -4227,6 +4227,10 @@ for d in "$PB_DIR"/*/; do
   printf '{ "projects": { "app": { "root": "" } } }\n' > "$_gs_probe/real/ng/angular.json"
   printf "import { Routes } from '@angular/router';\nexport const routes: Routes = [{ path: 'x', component: XComponent }];\n" > "$_gs_probe/real/ng/src/app/app.routes.ts"
   printf "@Component({ selector: 'app-x', template: '' })\nexport class XComponent { constructor(private http: HttpClient) {} load() { return this.http.get('/x'); } }\n" > "$_gs_probe/real/ng/src/app/x.component.ts"
+  # C・C++ の Playbook 用（CMake のターゲット 1 つ ＋ 公開ヘッダの関数 1 つ ＋ <> の取り込み 1 つ）
+  mkdir -p "$_gs_probe/real/c/include"
+  printf 'add_library(cx src/x.c)\ninstall(FILES include/x.h DESTINATION include)\n' > "$_gs_probe/real/c/CMakeLists.txt"
+  printf '#include <stdio.h>\nint x_run(void);\n' > "$_gs_probe/real/c/include/x.h"
   ln -sfn "$_gs_probe/real" "$_gs_probe/link"
   _gs_diff=""
   for _k in ep bnd mod; do
