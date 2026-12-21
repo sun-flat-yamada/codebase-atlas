@@ -246,11 +246,11 @@ flowchart LR
 
 | 推奨 | 扱い |
 |---|---|
-| 1. 保存形式を OKF 準拠の Markdown 束に統一する | 項目名を OKF の `type`・`generated.at`・`verified` に対応付けられるように選んだ。変換するかは未決（#142） |
+| 1. 保存形式を OKF 準拠の Markdown 束に統一する | 採用（D27）。正本は項目と台帳のまま、`atlas_run.py okf` が OKF v0.3 の束（`okf/`）を決定的に書き出す（[optional-tools.md](../optional-tools.md)。#142） |
 | 2. AGENTS.md を短く保ち、束への参照だけを書く | 採用（`atlas_run.py pointer`。#12 D21・D22） |
 | 3. 手順の知識を Agent Skills で渡す | 採用。既定は切（#117・#12 D25） |
-| 4. 探索の土台に codebase-memory-mcp、精密な参照に Serena | 未決（#142）。いまは graphify（`GP-108`）と clangd の静的索引（#36）を使う |
-| 5. wiki 生成と差分更新は OpenWiki を土台か手本にする | 未決（#142）。差分更新は自前で作った（#112・#26） |
+| 4. 探索の土台に codebase-memory-mcp、精密な参照に Serena | 採用（D27）。作業者が使う任意の MCP サーバとして案内する（[optional-tools.md](../optional-tools.md)）。根拠と分母は構成ビュー・clangd（#36）・graphify（`GP-108`）のまま。必須にはしない（D25） |
+| 5. wiki 生成と差分更新は OpenWiki を土台か手本にする | 採用（D27）。比べる相手として A/B（#30）の方式に入れる（`tools/atlas_ab_openwiki.py`）。差分更新は自前（#112・#26）のまま |
 | 6. アーキテクチャ図は Structurizr DSL を生成対象にする | 採用（`human-knowledge/c4/`。#118）。最上位（区画と外部境界）は計画レビューで人が決める |
 | 7. ADR・用語集・ドメインモデルは下書きとして人の確認状態で区別する | 採用（ADR #44、用語の候補 #28、確認状態 #38） |
 | 8. 評価は過去の issue で A/B を取る | 道具は実装（#30）。実測は残り |
