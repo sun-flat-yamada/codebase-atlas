@@ -11,6 +11,8 @@ reverse-spec-flow は、Phase 1 で AI エージェントが書く構造マッ�
 
 graphify は tree-sitter の AST でソースを解析し（約 40 言語）、ファイル・クラス・関数・import・呼び出しのグラフを
 `graph.json` に書きます。`--code-only` では LLM を使わず、同じ入力から同じ結果を出します。
+ただし報告（`GRAPH_REPORT.md`）を作る `cluster-only` は、API キーが無いとコミュニティの名付けに `claude -p` を呼びます。
+`atlas_graph.py build` は `GRAPHIFY_BACKEND=none` を渡してこれを止めます（コードを黙って送らない。使うときは `GRAPHIFY_BACKEND` を明示する。#34）。
 codebase-atlas はこれを **AI エージェントとは独立した 2 つ目の数え方**として使い、次の 2 つを機械で確かめます。
 
 | 点検 | 内容 | 判定 |

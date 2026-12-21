@@ -346,6 +346,20 @@ class StructuredOutputTest(UnitPipelineCase):
         self.assertEqual(rc, atlas_run.EXIT_INVALID)
         self.assertIn("guess", err)
 
+    def test_retry_gets_the_reason_of_the_last_failure(self):
+        """やり直しでは、前の試行の 1 段目の理由を本文に足す。指紋は変えない（#34）。"""
+        os.environ["FAKE_OUTPUT"] = json.dumps(output(start=3, end=50))
+        self.assertEqual(self.ask(self.spec())[0], atlas_run.EXIT_INVALID)
+        os.environ["FAKE_OUTPUT"] = json.dumps(output())
+        self.assertEqual(self.ask(self.spec())[0], 0)
+        first, second = self.calls()
+        self.assertNotIn("前の出力が 1 段目の検査に落ちた理由", first["stdin"])
+        self.assertIn("前の出力が 1 段目の検査に落ちた理由", second["stdin"])
+        self.assertIn("渡していない範囲", second["stdin"])
+        invalid, done = self.records()[-2:]
+        self.assertEqual(invalid["input_fingerprint"], done["input_fingerprint"])
+        self.assertEqual(atlas_run.retry_feedback([done]), "")
+
 
 class FingerprintTest(UnitPipelineCase):
     def test_unchanged_unit_is_skipped_and_prompt_bump_redoes_only_it(self):
