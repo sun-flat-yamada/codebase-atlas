@@ -2,7 +2,8 @@
 
 #34 のテスト計画は Chromium の 3 段（S1〜S3）だが、その前に数万行の C の題材で 1 回通す（#34 の見解の「追加 1」）。
 題材は microsoft/mimalloc（MIT。C11・CMake）。結果と見つけたことは
-[docs/evaluations/2026-12-21-s0-mimalloc.md](../../docs/evaluations/2026-12-21-s0-mimalloc.md)。
+[docs/evaluations/2026-12-21-s0-mimalloc.md](../../docs/evaluations/2026-12-21-s0-mimalloc.md)、名前の分母（#151）を入れた後の
+測り直しは [2026-12-21-s0-surface.md](../../docs/evaluations/2026-12-21-s0-surface.md)。
 
 このフォルダは**手順と採点の道具だけ**を置く。調査の成果（台帳・項目・走行の記録）は解析対象のリポジトリの
 `codebase-atlas/` に残り、ここには入れない（#65）。
