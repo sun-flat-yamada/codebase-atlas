@@ -86,6 +86,18 @@ class GateTest(ReviewCase):
         )
         self.assertEqual(atlas_run.never_built_problems(self.repo, self.facts()), [])
 
+    def test_never_built_waits_for_a_knowledge_run(self):
+        """setup・plan の走行の finish では G-NEVER-BUILT を求めない。事実を作る走行（explore など）で求める（#34）。"""
+        self.write_table()
+        cfg = atlas_run.load_config(self.repo)
+        branch = atlas_run.current_branch(self.repo)
+        state = atlas_run.load_state(self.repo)
+        for kind, expected in (("setup", False), ("plan", False), ("explore", True), ("audit", True)):
+            state["runs"][branch]["kind"] = kind
+            atlas_run.save_state(self.repo, state)
+            problems = atlas_run.gate_problems(self.repo, cfg, "finish")
+            self.assertEqual(any("G-NEVER-BUILT" in p for p in problems), expected, kind)
+
     def test_many_problems_are_capped(self):
         many = {"files": {f"src/f{n:03}.c": [{"lines": [1, 1], "configs": []}] for n in range(30)}, "unknown": {}}
         path = self.repo / atlas_run.PRESENCE_FILE

@@ -275,6 +275,23 @@ class ContextTest(UnitPipelineCase):
         mods = [i for i, u in enumerate(units) if u.startswith("mod/")]
         self.assertEqual(mods[1] - mods[0], 1)  # 前置きが同じ単位は続く
 
+    def test_units_order_puts_dependencies_first(self):
+        """下位の単位（depends_on）を先に並べる。前置きの順だけだと ask が「まだ終わっていない」で止まる（#34）。"""
+        self.commit("01-plan/prompts/api.md", "API を要約する\n")
+        self.spec("mod/a", depends_on=["api/z"])  # 前置きの順では先に来る
+        self.spec("api/z", prompt="01-plan/prompts/api.md", depends_on=["mod/b"])
+        self.spec("mod/b", depends_on=["gone/x"])  # 並べる単位の外の依存先は数えない
+        self.spec("mod/c")
+        rc, out, err = run("units", "order", "--repo", str(self.repo), "--specs", str(self.specs))
+        self.assertEqual(rc, 0, err)
+        units = [line.split("\t")[1] for line in out.splitlines()]
+        self.assertLess(units.index("mod/b"), units.index("api/z"))
+        self.assertLess(units.index("api/z"), units.index("mod/a"))
+        self.spec("mod/b", depends_on=["mod/a"])  # 輪
+        rc, _, err = run("units", "order", "--repo", str(self.repo), "--specs", str(self.specs))
+        self.assertEqual(rc, 2)
+        self.assertIn("輪", err)
+
 
 class StructuredOutputTest(UnitPipelineCase):
     def test_item_is_assembled_and_passes_checks(self):

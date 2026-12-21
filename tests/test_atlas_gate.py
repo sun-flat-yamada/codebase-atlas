@@ -386,7 +386,10 @@ class GateTest(GateCase):
         rc, _, err = self.ask(self.spec(view="cfg-a"))
         self.assertEqual(rc, 2)
         self.assertIn("構成ビュー cfg-a がこの機械にありません", err)
-        view = atlas_run.views_root(self.repo) / "cfg-a"
+        # atlas_view.py build --materialize と同じ置き場（views/<構成>/view/）。記録（skipped.json）だけでは読まない
+        (atlas_run.views_root(self.repo) / "cfg-a").mkdir(parents=True)
+        self.assertEqual(self.ask(self.spec(view="cfg-a"))[0], 2)
+        view = atlas_run.view_dir(self.repo, "cfg-a")
         (view / "src").mkdir(parents=True)
         (view / "src" / "net.c").write_text((self.source / "src" / "net.c").read_text("utf-8"), encoding="utf-8")
         data["view"] = "cfg-a"
