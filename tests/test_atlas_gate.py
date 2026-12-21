@@ -69,6 +69,7 @@ class GateCase(UnitPipelineCase):
 
     def plan_with_unit(self) -> Path:
         """setup を終え、計画（単位の定義つき）を承認して、explore を始める。"""
+        self.commit(atlas_run.PRESENCE_FILE, json.dumps({"files": {}, "unknown": {}}))  # 構成で変わる行は無い
         self.assertEqual(self.r("finish")[0], 0)
         self.assertEqual(self.r("start", "plan")[0], 0)
         spec = self.spec()
@@ -424,7 +425,7 @@ class GateTest(GateCase):
         view = atlas_run.view_dir(self.repo, "cfg-a")
         (view / "src").mkdir(parents=True)
         (view / "src" / "net.c").write_text((self.source / "src" / "net.c").read_text("utf-8"), encoding="utf-8")
-        data["view"] = "cfg-a"
+        data.update(view="cfg-a", presence="cfg-a")
         spec.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         self.commit_all("view")
         rc, _, err = self.ask(spec)
@@ -433,9 +434,15 @@ class GateTest(GateCase):
         facts = (self.repo / "facts" / "ledger.jsonl").read_text("utf-8")
         self.assertIn('"view":"cfg-a"', facts)
         self.assertNotIn(str(view), facts)  # 台帳に機械のパスを残さない
-        self.assertEqual(self.r("gate", "milestone")[0], 0)
-        # 別の機械（構成ビューを作っていない）では、根拠の捏造ではなく、ビューが無いと知らせる
+        rc, out, _ = self.r("gate", "milestone")
+        self.assertEqual(rc, 0, out)
+        # 別の機械（構成ビューを作っていない CI など）では、断面と presence.json から作り直して確かめる（#163）
         view.rename(view.with_name("moved"))
+        rc, out, _ = self.r("gate", "milestone")
+        self.assertEqual(rc, 0, out)
+        # presence.json も無ければ、根拠の捏造ではなく、ビューが無いと知らせる
+        (self.repo / atlas_run.PRESENCE_FILE).unlink()
+        self.commit_all("no presence")
         rc, out, _ = self.r("gate", "milestone")
         self.assertEqual(rc, 1)
         self.assertIn("構成ビュー cfg-a がこの機械にありません", out)

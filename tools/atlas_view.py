@@ -25,6 +25,7 @@ TypeScript のビルド時定数（#145）は `ts-build` で同じ形の正本�
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import os
 import re
@@ -36,6 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import atlas_tsconst  # noqa: E402
+import atlas_unit  # noqa: E402
 
 PP_TRACE_ENV = "ATLAS_PP_TRACE"
 SOURCE_EXTS = frozenset(".c .cc .cpp .cxx .c++ .m .mm .h .hh .hpp .hxx .h++ .inl .ipp .tcc".split())
@@ -222,13 +224,37 @@ def write(out: Path, result: dict, source: Path, materialize: bool) -> None:
         for r in result["skipped"]:
             by_path.setdefault(r["path"], set()).update(range(r["start"], r["end"] + 1))
         for rel, blank in sorted(by_path.items()):
-            text = (source / rel).read_bytes().decode("utf-8", "replace").splitlines(keepends=True)
-            body = "".join(
-                ("\n" if line.endswith("\n") else "") if n in blank else line for n, line in enumerate(text, 1)
-            )
             dest = out / "view" / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(body, encoding="utf-8")
+            dest.write_bytes(blank_lines((source / rel).read_bytes(), blank))
+
+
+def blank_lines(data: bytes, blank: set[int]) -> bytes:
+    """blank の行（1 始まり）を空にした中身。行は改行だけで分け、残す行はバイト列のまま写す（#85・#168）。
+
+    文字列に直して書くと、UTF-8 でない行が壊れ、断面と合わないビューになる。
+    """
+    if not blank:
+        return data
+    codec, unit = "", 1
+    for name, bom in (("utf-32-le", codecs.BOM_UTF32_LE), ("utf-32-be", codecs.BOM_UTF32_BE)):
+        if data.startswith(bom):
+            codec, unit = name, 4
+    if not codec:
+        enc = atlas_unit.inspect_source(data).encoding.lower().replace("_", "-")
+        if enc.startswith("utf-16"):
+            codec, unit = "utf-16-be" if enc.endswith("be") or data.startswith(codecs.BOM_UTF16_BE) else "utf-16-le", 2
+    newline = "\n".encode(codec) if codec else b"\n"
+    out, n, at = bytearray(), 1, 0
+    while at < len(data):
+        end = data.find(newline, at)
+        while end >= 0 and (end - at) % unit:  # 2 バイト・4 バイトの区切りに合う改行だけ
+            end = data.find(newline, end + 1)
+        stop = len(data) if end < 0 else end + len(newline)
+        line = data[at:stop]
+        out += (newline if end >= 0 else b"") if n in blank else line
+        n, at = n + 1, stop
+    return bytes(out)
 
 
 def presence(out: Path, configs: list[str]) -> dict:

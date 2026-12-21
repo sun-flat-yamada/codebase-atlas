@@ -332,7 +332,7 @@ def dependency_view(output: dict) -> dict:
     high = sorted(
         (
             str(c.get("kind", "")),
-            str(c.get("impact", "")),
+            claim_impact(c),
             " ".join(str(c.get("scope", "")).split()),
             tuple(
                 sorted(
@@ -342,7 +342,7 @@ def dependency_view(output: dict) -> dict:
             ),
         )
         for c in output.get("claims", [])
-        if c.get("impact")
+        if claim_impact(c)  # 生成役が付け忘れて、文から拾ったものも（#162）
     )
     return {
         "title": output.get("title", ""),
@@ -431,6 +431,7 @@ def build_body(spec: dict, source_root: Path, dep_summaries: dict[str, dict]) ->
             head.append(line)
     head.append("## 根拠（行番号つき。根拠はこの範囲の path:行 で示す）")
     text = "\n\n".join(head) + "\n"
+    start_of_sources = len(text)
     meta: dict = {"sources": [], "truncated": False}
     skipped = load_skipped(spec, source_root)
     for src in spec["sources"]:
@@ -457,6 +458,8 @@ def build_body(spec: dict, source_root: Path, dep_summaries: dict[str, dict]) ->
             text += "\n（上限のため、ここで切り詰めた。続きは別の単位で扱う）\n"
             break
     meta["approx_tokens"] = approx_tokens(text)
+    # 根拠の部分だけのハッシュ（下位の要約を除く）。根拠が変わったのに作り直していない単位を見分ける（#172）
+    meta["sources_sha256"] = sha256_text(text[start_of_sources:])
     return text, meta
 
 
@@ -879,8 +882,12 @@ def impact_note(fact: dict) -> str:
     return f"〔高影響: {IMPACT_LABEL.get(fact['impact'], fact['impact'])}・検証範囲: {fact.get('scope', '')}{state}〕"
 
 
+YAML_SPECIAL_RE = re.compile(r"[,\[\]\"']|\s#|^[#&*!|>%@`{]|^\s|\s$")
+
+
 def yaml_list(values: list[str]) -> str:
-    return "[" + ", ".join(values) + "]"
+    # 区切りや注釈に読める字のある値だけ引用符で囲む（パスの , や # 。#152）
+    return "[" + ", ".join(json.dumps(v, ensure_ascii=False) if YAML_SPECIAL_RE.search(v) else v for v in values) + "]"
 
 
 def render_item(

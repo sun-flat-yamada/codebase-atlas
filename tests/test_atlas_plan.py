@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import atlas_plan  # noqa: E402
 import atlas_run  # noqa: E402
-from test_atlas_run import RunnerCase, run, sh  # noqa: E402
+from test_atlas_run import RunnerCase, definition, run, sh  # noqa: E402
 
 GRAPH = ROOT / "tests" / "fixtures" / "graphify-out" / "graph.json"
 
@@ -371,7 +371,7 @@ class PlanCommandTest(RunnerCase):
         self.assertEqual(data["terms"][0]["term"], "order")
 
     def test_init_sample_render_and_check(self):
-        self.commit("01-plan/units/a.json", json.dumps({"unit": "web/a"}))
+        self.commit("01-plan/units/a.json", json.dumps(definition("web/a")))
         self.assertEqual(self.plan("init", "--graph", str(GRAPH), "--depth", "5")[0], 0)
         model = atlas_plan.load_model(self.repo)
         self.assertEqual(
@@ -406,6 +406,8 @@ class PlanCommandTest(RunnerCase):
         self.assertEqual(rc, 1)
         self.assertIn("part がありません", err)
         self.assertEqual(self.plan("render")[0], 0)
+        self.assertIn("part がありません", self.r("gate", "milestone")[1])  # 節目のゲートも定義の形を見る（#162）
+        self.commit("01-plan/units/b.json", json.dumps(definition("web/b")))
         self.assertEqual(self.r("gate", "milestone")[0], 0)
 
     def test_measure_appends_checkpoints(self):

@@ -48,6 +48,11 @@ def run(*argv: str) -> tuple[int, str, str]:
     return rc, out.getvalue(), err.getvalue()
 
 
+def definition(unit: str, **extra) -> dict:
+    """中身を見ないテストのための、形の合った単位の定義。"""
+    return {"unit": unit, "part": "p", "type": "module", "key": f"module:{unit}", "sources": [], **extra}
+
+
 class RunnerCase(unittest.TestCase):
     def setUp(self) -> None:
         patcher = mock.patch.dict(os.environ, GIT_ENV)
@@ -66,8 +71,13 @@ class RunnerCase(unittest.TestCase):
         self.repo = self.source / atlas_run.ATLAS_DIR
 
     # ---- 手順の部品 ----
+    plan_coverage = "off"  # 多くのテストの単位は 1 ファイルだけなので切る。test_atlas_progress.py が on で確かめる
+
     def init(self) -> None:
-        rc, _, err = run("init", str(self.source), "legacy")
+        template = atlas_run.CONFIG_TEMPLATE
+        off = template.replace("ATLAS_PLAN_COVERAGE=on", f"ATLAS_PLAN_COVERAGE={self.plan_coverage}")
+        with mock.patch.object(atlas_run, "CONFIG_TEMPLATE", off):
+            rc, _, err = run("init", str(self.source), "legacy")
         self.assertEqual(rc, 0, err)
 
     def r(self, *argv: str) -> tuple[int, str, str]:
@@ -667,7 +677,7 @@ class ResumeTest(AskCase):
         planned = self.repo / "01-plan" / "units"
         planned.mkdir(parents=True, exist_ok=True)
         for u in ("u-verified", "u-new"):
-            (planned / f"{u}.json").write_text(json.dumps({"unit": u}), encoding="utf-8")
+            (planned / f"{u}.json").write_text(json.dumps(definition(u)), encoding="utf-8")
         sh(self.repo, "git", "add", "-A")
         sh(self.repo, "git", "commit", "-q", "-m", "records")
         state = self.state()

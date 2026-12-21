@@ -515,6 +515,7 @@ def evidence_hash(
     commit: str,
     symbols: dict[str, dict] | None = None,
     with_definitions: bool = False,
+    legacy: bool = False,
 ) -> tuple[str, list[dict]]:
     """単位の根拠のハッシュ（コード側）。read(commit, path) は解析対象のある断面のファイルの行（無ければ None）。
 
@@ -524,6 +525,7 @@ def evidence_hash(
     見つけられなかったときに、宣言の行ではなく記号で探す（宣言の行が同じ範囲が複数ある・宣言の行そのものが
     変わったとき。#24）。中身が同じ範囲が見つかれば、記号は使わない（索引が古くても誤らない）。
     with_definitions: 範囲が参照するマクロと型の定義のハッシュも入れる（definition_digest。#125）。
+    legacy: 前の作り方（事実の ID を入れる）。前に記録した確認と比べるためだけに使う（evidence_changed）。
     """
     rows, trace = [], []
     current: dict[
@@ -545,13 +547,21 @@ def evidence_hash(
                 digest = GONE
             else:
                 digest = token_hash(new[s - 1 : e], s, path)  # type: ignore[index]
-            row = f"{f['id']}\t{ref['path']}\t{digest}\t{f.get('presence', '')}"
+            # 事実の ID は入れない（主張の文から作るので、言い回しだけで変わる。本文の版は item_versions が見る。#152）
+            row = f"{ref['path']}\t{digest}\t{f.get('presence', '')}"
             if with_definitions and state != GONE:
                 defs = definition_digest(path, new, s, e, read, commit)  # type: ignore[arg-type]
                 row += f"\tdefs:{defs}" if defs else ""
-            rows.append(row)
+            rows.append(f"{f['id']}\t{row}" if legacy else row)
             trace.append({"fact": f["id"], "path": ref["path"], "state": state, "start": s, "end": e})
+    if not legacy:
+        rows = sorted(set(rows))  # 主張の分け方や並びでも変えない
     return "sha256:" + hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest(), trace
+
+
+def evidence_changed(recorded: str, now: dict) -> bool:
+    """記録した根拠のハッシュがいまと違うか。前の作り方（ID 入り）の記録も、同じなら通す（#152）。"""
+    return recorded not in (now["evidence_hash"], now.get("evidence_hash_legacy"))
 
 
 # ---- 監査（#38） ----------------------------------------------------------------------------------
@@ -614,7 +624,7 @@ def audit(
             continue
         if s.get("item_versions", {}) != current[u["id"]]["item_versions"]:
             add(u["id"], "unreviewed", "本文を作り直した（前回の確認は previous の記録）", s)
-        elif s["evidence_hash"] != current[u["id"]]["evidence_hash"]:
+        elif evidence_changed(s["evidence_hash"], current[u["id"]]):
             add(u["id"], "stale", "根拠のコードが変わった", s)
         elif u.get("kind") in TIME_KINDS:
             days = IMPORTANT_EXPIRY_DAYS if u.get("important") else EXPIRY_DAYS
@@ -789,11 +799,13 @@ def update_worklist(
     facts: list[dict],
     specs: list[dict],
     referrers: dict[str, set[str]] | None = None,
+    outdated: dict[str, str] | None = None,
 ) -> dict:
     """差分更新の作業リスト（#112）: 作り直す生成の単位と、その理由。同じ差分と同じ計画からは同じ一覧。
 
     - 単位の定義の根拠の範囲（sources）が変わった行を含む、またはその名前が変わった
     - 単位の事実の根拠が変わった（直接）・名前が変わった（移動）・根拠のファイルを参照するファイルが変わった（被参照）
+    - 前に作ったときと、いま読む根拠が違う（outdated。構成ビューの差で、通る行だけが変わったときも含む。#172）
     - 下位の単位（depends_on）が作り直しになった（入力指紋が変わるので、上位もたどる）
     まだどの単位の根拠にもなっていない新しいファイルは、別に出す（計画に足すかは人が決める）。
     作業リストに入っても、入力指紋が前回と同じ単位は ask が呼ばずに通す（#14）。
@@ -803,6 +815,8 @@ def update_worklist(
     for path in changed:
         near |= (referrers or {}).get(path, set())
     reasons: dict[str, set[str]] = defaultdict(set)
+    for unit, why in (outdated or {}).items():
+        reasons[unit].add(why)
     known = set()
 
     def overlaps(ref: dict) -> bool:
