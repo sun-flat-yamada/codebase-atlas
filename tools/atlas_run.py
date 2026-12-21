@@ -2898,12 +2898,18 @@ def retry_feedback(records: list[dict]) -> str:
     （#34 S0 で、3 回とも同じ理由で落ちた単位があった）。理由は入力指紋にも文脈のハッシュにも入れない:
     指紋は単位の入力（コード・前置き）で決まり、やり直しの回数では変わらない。
     """
-    if not records or records[-1].get("status") != "invalid" or not records[-1].get("error"):
+    if not records or not records[-1].get("error"):
+        return ""
+    status = records[-1].get("status")
+    if status == "invalid":
+        heading = "前の出力が 1 段目の検査に落ちた理由（直して出し直す）"
+    elif status == "rejected":
+        # 検証役の差し戻しも同じ: 理由を渡さないと、同じ言い過ぎを繰り返して保留になる（#34 S0）
+        heading = "前の出力を検証役が差し戻した理由（直して出し直す）"
+    else:
         return ""
     reasons = [r.strip() for r in str(records[-1]["error"]).split("; ") if r.strip()]
-    return (
-        "\n\n## 前の出力が 1 段目の検査に落ちた理由（直して出し直す）\n\n" + "\n".join(f"- {r}" for r in reasons) + "\n"
-    )
+    return f"\n\n## {heading}\n\n" + "\n".join(f"- {r}" for r in reasons) + "\n"
 
 
 def cmd_units_order(args: argparse.Namespace) -> int:

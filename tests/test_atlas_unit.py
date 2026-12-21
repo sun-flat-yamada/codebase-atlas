@@ -388,6 +388,9 @@ class StructuredOutputTest(UnitPipelineCase):
         invalid, done = self.records()[-2:]
         self.assertEqual(invalid["input_fingerprint"], done["input_fingerprint"])
         self.assertEqual(atlas_run.retry_feedback([done]), "")
+        rejected = {"status": "rejected", "error": "F-x: 根拠と逆"}
+        self.assertIn("検証役が差し戻した理由", atlas_run.retry_feedback([done, rejected]))
+        self.assertIn("F-x: 根拠と逆", atlas_run.retry_feedback([done, rejected]))
 
 
 class FingerprintTest(UnitPipelineCase):
