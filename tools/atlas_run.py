@@ -2788,7 +2788,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
             return 0
         extra = ["--append-system-prompt-file", str(ctx["prefix_path"])]
         extra += ["--json-schema", atlas_unit.canonical(atlas_unit.ITEM_SCHEMA)]
-        prompt = (prompt + "\n\n" if prompt else "") + ctx["body"]
+        prompt = (prompt + "\n\n" if prompt else "") + ctx["body"] + retry_feedback(all_unit_records(repo, unit))
     else:
         prompt, red = atlas_unit.redact(prompt, scan_text(cfg, prompt))  # 秘密は伏せてから送る（#27）
         ctx = {"meta": {"redactions": red}} if red else {}
@@ -2889,6 +2889,21 @@ def cmd_ask(args: argparse.Namespace) -> int:
     if proc.stderr:
         sys.stderr.write(proc.stderr)
     return EXIT_REFUSED
+
+
+def retry_feedback(records: list[dict]) -> str:
+    """前の試行が 1 段目の検査に落ちたとき、その理由を本文の最後に足す（#16 のやり直しを、同じ誤りで使い切らない）。
+
+    同じ文脈を送り直すだけだと、生成役は同じ誤り（高影響の語に scope が無い、など）を繰り返し、上限で保留になる
+    （#34 S0 で、3 回とも同じ理由で落ちた単位があった）。理由は入力指紋にも文脈のハッシュにも入れない:
+    指紋は単位の入力（コード・前置き）で決まり、やり直しの回数では変わらない。
+    """
+    if not records or records[-1].get("status") != "invalid" or not records[-1].get("error"):
+        return ""
+    reasons = [r.strip() for r in str(records[-1]["error"]).split("; ") if r.strip()]
+    return (
+        "\n\n## 前の出力が 1 段目の検査に落ちた理由（直して出し直す）\n\n" + "\n".join(f"- {r}" for r in reasons) + "\n"
+    )
 
 
 def cmd_units_order(args: argparse.Namespace) -> int:
