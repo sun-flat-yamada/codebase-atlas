@@ -7,8 +7,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -198,6 +201,34 @@ class DevcontainerTest(unittest.TestCase):
             with self.subTest(host=host):
                 # 「.」だけや「.com」のような広すぎる指定を入れない。
                 self.assertRegex(host, r"^\.?[a-z0-9-]+(\.[a-z0-9-]+)+$")
+
+    def test_egress_does_not_match_addresses_by_reverse_lookup(self) -> None:
+        # #216: -n が無いと、squid は IP アドレスで指定された宛先を、持ち主が自由に決められる逆引きの名前で照合する。
+        conf = (EGRESS / "squid.conf").read_text(encoding="utf-8")
+        acls = [ln.split() for ln in conf.splitlines() if ln.startswith("acl ") and " dstdomain " in ln]
+        self.assertEqual([a[:4] for a in acls], [["acl", "allowed_hosts", "dstdomain", "-n"]])
+        self.assertIn("%{http_connect}", CHECK_EGRESS.read_text(encoding="utf-8"))
+
+    def test_egress_check_reads_the_answer_to_an_address(self) -> None:
+        # #216: 偽の curl で、IP アドレスへの CONNECT が 200（通した）・403（断った）・応答なしのときの結果を見る。
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "curl"
+            fake.write_text(
+                "#!/bin/sh\n"
+                'case "$*" in\n'
+                "  *http_connect*) printf '%s' \"$FAKE_CONNECT\"; exit 56 ;;\n"
+                "  *http_code*) printf 200 ;;\n"
+                "  *) exit 56 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            for connect, strict, code in (("403", "1", 0), ("200", "0", 1), ("000", "0", 0), ("000", "1", 1)):
+                env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "HTTPS_PROXY": "http://egress:3128"}
+                env |= {"FAKE_CONNECT": connect, "ATLAS_EGRESS_STRICT": strict}
+                with self.subTest(connect=connect, strict=strict):
+                    proc = subprocess.run(["bash", str(CHECK_EGRESS)], env=env, capture_output=True)
+                    self.assertEqual(proc.returncode, code, proc.stderr.decode("utf-8"))
 
     def test_egress_check_is_copied_and_run(self) -> None:
         self.assertTrue(CHECK_EGRESS.is_file())

@@ -26,7 +26,8 @@
                                    "cache_creation_input_tokens", "cost_usd"}}
 
 サブコマンド:
-  run     問題ファイルと方式ファイルで走らせ、結果を results.jsonl に追記する（同じ問題・方式・回は走らせ直さない）
+  run     問題ファイルと方式ファイルで走らせ、結果を results.jsonl に追記する（同じ問題・方式・回は走らせ直さない。
+          方式の cmd か env を変えたら、別の方式として走らせ直す）
   report  results.jsonl から方式ごとの平均と差の表（Markdown か JSON）を出す
 
 終了コード: 0 = 問題なし / 1 = 失敗した走行がある / 2 = 入力の不備
@@ -43,6 +44,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import atlas_unit  # noqa: E402
 
 SCORES = ("files_recall_at_k", "symbols_f1", "presence_match", "gate_pass")
 USAGE = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "cost_usd")
@@ -88,6 +92,16 @@ def load_arms(path: Path) -> dict[str, dict]:
 
 def problems_sha(data: dict) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def arm_sha(arm: dict) -> str:
+    """方式の定義（cmd と env）のハッシュ。名前が同じでも、定義を変えたら別の方式として扱う（#208）。
+
+    方式のスクリプトの中身は見ない。中身を変えたら、cmd の引数か env に版を書いて区別する。
+    """
+    env = {str(k): str(v) for k, v in (arm.get("env") or {}).items()}
+    text = json.dumps({"cmd": arm["cmd"], "env": env}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def arm_order(arms: list[str], qid: str, repeat: int, seed: str) -> list[str]:
@@ -136,6 +150,7 @@ def run_arm(arm: dict, payload: dict, timeout: float) -> tuple[dict | None, str,
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",  # 1 バイトの文字化けで、走行全体を止めない
             env=env,
             timeout=timeout,
         )
@@ -160,17 +175,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     sha = problems_sha(problems)
     done = {
-        (r["question"], r["arm"], r["repeat"])
+        (r["question"], r["arm"], r["repeat"], r.get("arm_sha256"))  # 定義の分からない前の版の記録は使い回さない
         for r in read_results(out)
         if r.get("problems_sha256") == sha and r.get("status") == "done"
     }
+    shas = {name: arm_sha(arm) for name, arm in arms.items()}
     k = int(problems.get("k", 10))
     failed = 0
-    with out.open("a", encoding="utf-8") as log:
+    with out.open("a", encoding="utf-8", newline="\n") as log:
         for repeat in range(1, args.repeats + 1):
             for q in problems["questions"]:
                 for position, name in enumerate(arm_order(list(arms), q["id"], repeat, args.seed), 1):
-                    if (q["id"], name, repeat) in done:
+                    if (q["id"], name, repeat, shas[name]) in done:
                         continue
                     payload = {
                         "id": q["id"],
@@ -192,6 +208,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         "usage": {u: usage.get(u) for u in USAGE},
                         "elapsed_s": round(elapsed, 3),
                         "problems_sha256": sha,
+                        "arm_sha256": shas[name],
                         "seed": args.seed,
                     }
                     failed += got is None
@@ -225,13 +242,38 @@ def summarize(records: list[dict]) -> dict:
     return arms
 
 
-def diff(summary: dict, a: str, b: str) -> dict:
-    """b − a。A と A の差は物差しの揺れの大きさ。"""
-    out = {}
+def current_arms(records: list[dict]) -> tuple[list[dict], dict[str, int]]:
+    """方式ごとに、最後に走らせた定義の記録だけを残す。(残した記録, 方式 → 外した記録の数)"""
+    latest = {r["arm"]: r.get("arm_sha256") for r in records}
+    kept = [r for r in records if r.get("arm_sha256") == latest[r["arm"]]]
+    dropped: dict[str, int] = {}
+    for r in records:
+        if r.get("arm_sha256") != latest[r["arm"]]:
+            dropped[r["arm"]] = dropped.get(r["arm"], 0) + 1
+    return kept, dropped
+
+
+def value_of(record: dict, key: str) -> float | None:
+    if key == "elapsed_s":
+        return record["elapsed_s"]
+    return record["scores"].get(key) if key in SCORES else record["usage"].get(key)
+
+
+def diff(records: list[dict], a: str, b: str) -> tuple[dict, dict]:
+    """(b − a の平均, 比べた組の数)。両方の方式が答えた同じ問題・同じ回だけで比べる（#208）。
+
+    方式ごとの平均どうしを引くと、難しい問題で失敗した方式が良く見える。A と A の差は物差しの揺れの大きさ。
+    """
+    by = {
+        n: {(r["question"], r["repeat"]): r for r in records if r["arm"] == n and r["status"] == "done"} for n in (a, b)
+    }
+    both = sorted(set(by[a]) & set(by[b]))
+    out, pairs = {}, {"answered": len(both)}
     for key in (*SCORES, *USAGE, "elapsed_s"):
-        x, y = summary[a].get(key), summary[b].get(key)
-        out[key] = None if x is None or y is None else round(y - x, 4)
-    return out
+        rows = [(value_of(by[a][q], key), value_of(by[b][q], key)) for q in both]
+        gaps = [y - x for x, y in rows if x is not None and y is not None]
+        out[key], pairs[key] = mean(gaps), len(gaps)
+    return out, pairs
 
 
 def fmt(v: object) -> str:
@@ -247,14 +289,19 @@ def cmd_report(args: argparse.Namespace) -> int:
     shas = sorted({r.get("problems_sha256") for r in records})
     if len(shas) > 1:
         raise InputError(f"問題ファイルの版が混ざっています（--problems-sha256 で選ぶ）: {', '.join(shas)}")
+    records, dropped = current_arms(records)
+    for name, n in sorted(dropped.items()):
+        print(f"方式 {name} の、いまと違う定義で走らせた記録 {n} 件は使いません", file=sys.stderr)
     summary = summarize(records)
     names = list(summary)
     base = args.base or names[0]
     if base not in summary:
         raise InputError(f"方式 {base} の結果がありません")
-    diffs = {n: diff(summary, base, n) for n in names if n != base}
+    compared = {n: diff(records, base, n) for n in names if n != base}
+    diffs = {n: d for n, (d, _) in compared.items()}
+    pairs = {n: p for n, (_, p) in compared.items()}
     if args.format == "json":
-        report = {"problems_sha256": shas[0], "base": base, "arms": summary, "diff_from_base": diffs}
+        report = {"problems_sha256": shas[0], "base": base, "arms": summary, "diff_from_base": diffs, "pairs": pairs}
         print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
     cols = ["runs", "failed", *SCORES, *USAGE, "elapsed_s", "cache_read_first", "cache_read_later"]
@@ -263,9 +310,16 @@ def cmd_report(args: argparse.Namespace) -> int:
     lines += [f"| {n} | " + " | ".join(fmt(summary[n][c]) for c in cols) + " |" for n in names]
     if diffs:
         dcols = [*SCORES, *USAGE, "elapsed_s"]
-        lines += ["", f"基準（{base}）との差", "", "| 方式 | " + " | ".join(dcols) + " |"]
-        lines.append("|" + "---|" * (len(dcols) + 1))
-        lines += [f"| {n} | " + " | ".join(fmt(d[c]) for c in dcols) + " |" for n, d in diffs.items()]
+        lines += [
+            "",
+            f"基準（{base}）との差（両方が答えた同じ問題・同じ回の組で比べる）",
+            "",
+            "| 方式 | 組 | " + " | ".join(dcols) + " |",
+        ]
+        lines.append("|" + "---|" * (len(dcols) + 2))
+        lines += [
+            f"| {n} | {pairs[n]['answered']} | " + " | ".join(fmt(d[c]) for c in dcols) + " |" for n, d in diffs.items()
+        ]
     print("\n".join(lines))
     return 0
 
@@ -303,4 +357,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    atlas_unit.utf8_stdio()
     sys.exit(main())

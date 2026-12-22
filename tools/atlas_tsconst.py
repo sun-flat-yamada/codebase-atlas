@@ -1169,4 +1169,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    atlas_unit.utf8_stdio()
     sys.exit(main())

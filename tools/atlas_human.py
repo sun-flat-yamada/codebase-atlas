@@ -73,8 +73,54 @@ def is_conditional(presence: str) -> bool:
     return bool(presence) and str(presence).strip().lower() != "all"
 
 
-def presence_mentions(presence: str, config: str) -> bool:
-    return bool(re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(config)}(?![A-Za-z0-9_.-])", presence or ""))
+PRESENCE_TOKEN_RE = re.compile(r"\s*(\|\||&&|!|\(|\)|[A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def applies_in(presence: str, config: str) -> bool:
+    """presence の条件が、構成 config で成り立つか。`!cfg-a` は cfg-a では成り立たず、ほかの構成で成り立つ（#219）。
+
+    名前は構成の名前（atlas_run.py の G-PRESENCE が確かめる）。読めない書き方は、否定なしで名前が出てくるかで決める。
+    """
+    text, at = (presence or "").strip(), 0
+    tokens: list[str] = []
+    while at < len(text) and (m := PRESENCE_TOKEN_RE.match(text, at)):
+        tokens.append(m.group(1))
+        at = m.end()
+
+    def either() -> bool:
+        value = both()
+        while tokens and tokens[0] == "||":
+            tokens.pop(0)
+            value = both() or value
+        return value
+
+    def both() -> bool:
+        value = one()
+        while tokens and tokens[0] == "&&":
+            tokens.pop(0)
+            value = one() and value
+        return value
+
+    def one() -> bool:
+        t = tokens.pop(0)
+        if t == "!":
+            return not one()
+        if t == "(":
+            value = either()
+            if tokens.pop(0) != ")":
+                raise ValueError(presence)
+            return value
+        if t in ("||", "&&", ")"):
+            raise ValueError(presence)
+        return t == config
+
+    try:
+        value = either()
+        if not tokens and at == len(text):
+            return value
+    except (IndexError, ValueError):
+        pass
+    return bool(re.search(rf"(?<![A-Za-z0-9_.!-]){re.escape(config)}(?![A-Za-z0-9_.-])", text))
 
 
 # 人の確認状態の印（#113）。確認済み・修正して確認は印を付けない。否認は載せたうえで使わないと明示する。
@@ -256,7 +302,7 @@ def render(
     lines = chapter(make_id, CONFIGURATIONS, "all", "構成の違い", [f["id"] for f in conditional])
     lines += ["構成（00-setup/configurations.lock.json）ごとに、条件つきで効く事実の数。", ""]
     lines += ["| 構成 | 条件つきの事実 |", "|---|---|"]
-    lines += [f"| {c} | {sum(presence_mentions(f['presence'], c) for f in conditional)} |" for c in configs]
+    lines += [f"| {c} | {sum(applies_in(f['presence'], c) for f in conditional)} |" for c in configs]
     if not configs:
         lines.append("| （構成が確定していません） | - |")
     lines.append("")

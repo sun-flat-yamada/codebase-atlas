@@ -317,7 +317,13 @@ def gh_api(method: str, route: str, fields: Mapping[str, str] | None = None) -> 
 
 def repo_slug() -> str:
     url = subprocess.run(
-        ["git", "remote", "get-url", "origin"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
+        ["git", "remote", "get-url", "origin"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
     ).stdout.strip()
     m = re.search(r"github\.com[/:]([^/]+)/([^/]+?)(?:\.git)?$", url)
     if not m:
@@ -534,7 +540,13 @@ def cmd_finish(args: argparse.Namespace, sleep: Callable[[float], None] = time.s
 
 def current_branch() -> str:
     return subprocess.run(
-        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
     ).stdout.strip()
 
 

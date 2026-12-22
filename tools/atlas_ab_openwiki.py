@@ -33,6 +33,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import atlas_unit  # noqa: E402
+
 PATH_RE = re.compile(r"(?<![\w./-])((?:[\w.-]+/)*[\w.-]+\.[A-Za-z0-9]+)(?::\d+(?:-\d+)?)?")
 TICK_RE = re.compile(r"`([^`\n]+)`")
 SYMBOL_RE = re.compile(r"^[A-Za-z_][\w:.~]*(?:\(\))?$")
@@ -85,4 +88,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    atlas_unit.utf8_stdio()
     sys.exit(main())

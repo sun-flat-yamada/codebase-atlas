@@ -23,6 +23,8 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
+import atlas_unit
+
 MAX_BYTES = 2_000_000  # これより大きいファイルは読まない（生成物・データ）
 TOP_MACROS = 30
 MAX_LINE = 2000  # 1 行が長すぎるもの（生成物・細工した入力）は、ここで切る。JSON は切らない
@@ -907,12 +909,11 @@ def survey(root: Path, commit: str, excluded: Callable[[str], bool] = lambda _p:
 
 def cell(text: object) -> str:
     """表のセルに入れられる形（解析対象の文字列で表や見出しが崩れないように）。"""
-    s = re.sub(r"\s+", " ", str(text)).strip()
-    return s.replace("\\", "\\\\").replace("|", "\\|").replace("[", "\\[").replace("`", "'").replace("<", "&lt;")
+    return atlas_unit.table_cell(str(text).replace("`", "'")).replace("[", "\\[")
 
 
 def code(text: object) -> str:
-    s = re.sub(r"\s+", " ", str(text)).strip().replace("`", "'").replace("|", "\\|")
+    s = atlas_unit.code_cell(str(text).replace("`", "'"))
     return f"`{s}`" if s else ""
 
 

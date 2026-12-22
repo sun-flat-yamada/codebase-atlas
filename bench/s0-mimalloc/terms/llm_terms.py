@@ -58,7 +58,7 @@ def claude(system: str, body: str, model: str) -> tuple[dict, dict]:
             + ["--system-prompt", system, "--json-schema", json.dumps(SCHEMA)],
             input=body,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             cwd=cwd,
             timeout=900,
         )
@@ -105,9 +105,10 @@ def main() -> None:
         )
         got, usage = claude(RULE.format(n=a.limit) + "用語は渡した候補から選び、名寄せする。", body, a.model)
         out = {"mode": "name", "model": a.model, "terms": got["terms"], "usage": usage, "input_chars": len(body)}
-    Path(a.out).write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    Path(a.out).write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8", newline="\n")
     print(a.out, len(out["terms"]), out["usage"])
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     main()

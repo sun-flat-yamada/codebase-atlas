@@ -2,7 +2,7 @@
 """atlas_run.py — コードベース調査ワークフローの入口（調査ランナー）。
 
 コードベース調査は、仕様生成ワークフロー（init.sh・Phase 0〜4・gates.sh）から独立したワークフローである
-（docs/designs/investigation-workflow.md。#12 D16）。このツールはその入口で、解析対象の隣に
+（docs/designs/investigation-workflow.md。#12 D16）。このツールはその入口で、
 解析対象のリポジトリの中に調査の置き場 ``codebase-atlas/``（ツールの写し・設定・台帳・ナレッジ）を作り（#65）、
 解析用ブランチでの走行を始めて、調査の本線 ``atlas/<名前>`` へ取り込むまでを受け持つ（#49）。
 ナレッジの正本は解析対象のリポジトリに残り、codebase-atlas のリポジトリには何も戻らない。
@@ -852,7 +852,11 @@ def tool_versions() -> dict[str, str]:
     versions = {"atlas_run": label, "python": platform.python_version(), "git": git(Path.cwd(), "--version")}
     for name, cmd in (("graphify", ["graphify", "--version"]), ("clang", ["clang", "--version"])):
         if shutil.which(cmd[0]):
-            out = subprocess.run(cmd, capture_output=True, text=True).stdout.strip().splitlines()
+            out = (
+                subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                .stdout.strip()
+                .splitlines()
+            )
             versions[name] = out[0] if out else ""
     return versions
 
@@ -1002,7 +1006,9 @@ def framework_commit() -> str:
     """codebase-atlas の checkout のコミット。写す対象に未コミットの変更があれば -dirty を付ける（#34）。"""
 
     def out(*args: str) -> str | None:
-        proc = subprocess.run([*GIT, "-C", str(FRAMEWORK_ROOT), *args], capture_output=True, text=True)
+        proc = subprocess.run(
+            [*GIT, "-C", str(FRAMEWORK_ROOT), *args], capture_output=True, text=True, encoding="utf-8", errors="replace"
+        )
         return proc.stdout.strip() if proc.returncode == 0 else None
 
     commit = out("rev-parse", "HEAD")
@@ -1124,7 +1130,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     (repo / ".gitattributes").write_text(ATLAS_ATTRIBUTES, encoding="utf-8", newline="\n")
     for d in SKELETON_DIRS:
         (repo / d).mkdir(exist_ok=True)
-        (repo / d / ".gitkeep").write_text("", encoding="utf-8")
+        (repo / d / ".gitkeep").write_text("", encoding="utf-8", newline="\n")
     (repo / DECISIONS_FILE).write_text(DECISIONS_TEMPLATE, encoding="utf-8", newline="\n")
     (repo / LESSONS_FILE).write_text(LESSONS_TEMPLATE, encoding="utf-8", newline="\n")
     for rel, text in rendered_review_states(repo).items():  # 最初の確認の前から、入口の案内する場所に置く（#212）
@@ -1188,6 +1194,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
         [*GIT, "-C", str(repo), "merge", "--no-ff", "-q", "-m", f"atlas: sync {src}", src],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if proc.returncode != 0:
         git(repo, "merge", "--abort", check=False)
@@ -1414,6 +1422,8 @@ def merge_into_mainline(repo: Path, cfg: dict[str, str], branch: str, what: str)
         [*GIT, "-C", str(repo), "merge", "--no-ff", "-q", "-m", f"atlas: {what} {branch}", branch],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if proc.returncode != 0 and not settle_projections(repo):
         git(repo, "merge", "--abort", check=False)
@@ -2393,7 +2403,11 @@ def review_base_text(repo: Path, base: str) -> str | None:
     if not git_ok(repo, "rev-parse", "--verify", f"{base}^{{commit}}"):
         return None
     proc = subprocess.run(
-        [*GIT, "-C", str(repo), "show", f"{base}:./{atlas_review.STATUS_FILE}"], capture_output=True, text=True
+        [*GIT, "-C", str(repo), "show", f"{base}:./{atlas_review.STATUS_FILE}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     return proc.stdout if proc.returncode == 0 else ""
 
@@ -3877,7 +3891,7 @@ def redacted_tree(cfg: dict[str, str], repo: Path, root: Path) -> Path:
         found.setdefault(rel, []).append(f)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not found:
-        clean.write_text("", encoding="utf-8")
+        clean.write_text("", encoding="utf-8", newline="\n")
         return root
     tmp = Path(tempfile.mkdtemp(prefix=f"{key}.", dir=dest.parent)) / "tree"  # 並んで走る区画と重ならない
     try:
@@ -6125,12 +6139,8 @@ def render_queue(repo: Path) -> str:
 
 
 def md_cell(value: object) -> str:
-    """表の 1 マス。| と改行で表が崩れないようにする（#50。型の Foo | Bar や論理和が入りうる）。
-
-    もとの値の | の直前にある \\ は、足した \\ と組になって | を区切りに戻すので、先に 2 つにする（#165）。
-    """
-    text = str(value).replace("\r\n", "\n").replace("\n", "<br>")
-    return re.sub(r"(\\*)\|", lambda m: m.group(1) * 2 + "\\|", text)
+    """表の 1 マス。改行を <br> で残すほかは atlas_unit.table_cell と同じ（#50・#165・#209）。"""
+    return "<br>".join(atlas_unit.table_cell(x) for x in str(value).split("\n"))
 
 
 def commit_queue(repo: Path, base: Path, kind: str, message: str) -> None:
@@ -6774,7 +6784,5 @@ def main(argv: Iterable[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.stderr.reconfigure(encoding="utf-8")
+    atlas_unit.utf8_stdio()
     sys.exit(main())

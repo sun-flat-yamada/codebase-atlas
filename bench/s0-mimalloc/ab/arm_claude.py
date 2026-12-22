@@ -36,7 +36,7 @@ def prepare(target: Path, knowledge: bool) -> Path:
     root = Path(os.environ["AB_WORK"]) / ("with-knowledge" if knowledge else "code-only")
     if not root.is_dir():
         tmp = root.with_name(f"{root.name}.{os.getpid()}")
-        names = subprocess.run(["git", "ls-files", "-z"], cwd=target, capture_output=True, text=True, check=True).stdout
+        names = subprocess.run(["git", "ls-files", "-z"], cwd=target, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", check=True).stdout
         for rel in names.split("\0"):
             if not rel or rel.startswith("codebase-atlas/"):
                 continue
@@ -59,7 +59,7 @@ def main() -> None:
         + ["--json-schema", json.dumps(SCHEMA)],
         input=q["prompt"],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",
         cwd=cwd,
     )
     res = json.loads(proc.stdout) if proc.stdout.strip() else {}
@@ -72,4 +72,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     main()

@@ -196,6 +196,47 @@ def strict_decode(data: bytes, enc: str) -> str | None:
         return None
 
 
+def utf8_stdio() -> None:
+    """標準出力・標準エラーを UTF-8・LF にする。各スクリプトの入口で呼ぶ（#205）。
+
+    `atlas_view.py presence > presence.json` のようにリダイレクトした出力が、OS の文字コードと改行にならないように。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", newline="\n")
+
+
+# ---- Markdown の表に入れる値（#209） ---------------------------------------------------------------
+
+CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+MD_PUNCT = re.escape("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+
+
+def code_cell(value: object) -> str:
+    """表の中の `…` に入れる値。| の直前の \\ は、足した \\ と組になって | を区切りに戻すので、2 つにする。"""
+    text = re.sub(r"\s+", " ", str(value)).strip()
+    return re.sub(r"(\\*)\|", lambda m: m.group(1) * 2 + "\\|", text)
+
+
+def table_cell(value: object) -> str:
+    """表の 1 マス（1 行）。もとの値の \\・|・<・改行で、列が割れたり文字が消えたりしないようにする。
+
+    `…` で囲まれた部分では \\ も &lt; もそのまま表示されるので、| だけを直す。
+    """
+    text = re.sub(r"\s+", " ", str(value)).strip()
+
+    def plain(s: str) -> str:
+        s = re.sub(rf"(\\+)(?=[{MD_PUNCT}]|$)", lambda m: m.group(1) * 2, s)
+        s = re.sub(r"&(?=#?\w+;)", "&amp;", s)
+        return s.replace("|", "\\|").replace("<", "&lt;")
+
+    out, at = [], 0
+    for m in CODE_SPAN_RE.finditer(text):
+        out += [plain(text[at : m.start()]), code_cell(m.group(0))]
+        at = m.end()
+    return "".join([*out, plain(text[at:])])
+
+
 def _split(text: str) -> list[str]:
     """行は \\n だけで分ける（行末の \\r は外す）。str.splitlines() は改ページ（\\x0c）なども行の区切りにするので、
     エディタや Claude Code の Read が数える行番号とずれる（#85）。"""
@@ -1057,6 +1098,7 @@ def render_item(
 
 
 if __name__ == "__main__":
+    utf8_stdio()
     if sys.argv[1:] == ["schema"]:
         print(json.dumps(ITEM_SCHEMA, ensure_ascii=False, indent=2, sort_keys=True))
         sys.exit(0)

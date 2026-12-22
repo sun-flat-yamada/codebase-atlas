@@ -22,6 +22,7 @@ import json
 import re
 
 import atlas_review
+import atlas_unit
 
 GENERATOR = "atlas_deliver/1"  # 投影の書き方を変えたら上げる
 DELIVER_DIR = "deliverables"
@@ -113,7 +114,7 @@ def cell(value: object, field: str) -> str:
     text = re.sub(r"\s+", " ", str(value or "")).strip()
     if not text:
         return "—" if field in ("presence", "impact") else UNKNOWN  # 条件・高影響の無いことは空欄（知らないのとは違う）
-    return text.replace("|", "\\|")
+    return atlas_unit.table_cell(text)
 
 
 def render_table(ch: dict, records: list[dict]) -> str:
@@ -265,5 +266,5 @@ def render_feedback(events: list[dict]) -> str:
             label[f["status"]],
             f.get("note", ""),
         ]
-        lines.append("| " + " | ".join(re.sub(r"\s+", " ", str(c)).replace("|", "\\|") for c in cells) + " |")
+        lines.append("| " + " | ".join(atlas_unit.table_cell(c) for c in cells) + " |")
     return "\n".join(lines) + "\n"

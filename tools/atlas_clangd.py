@@ -29,6 +29,9 @@ import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import atlas_unit  # noqa: E402
+
 INDEXER_ENV = "ATLAS_CLANGD_INDEXER"
 CLANGD_ENV = "ATLAS_CLANGD"
 
@@ -317,4 +320,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    atlas_unit.utf8_stdio()
     sys.exit(main())
