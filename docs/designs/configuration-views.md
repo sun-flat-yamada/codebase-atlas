@@ -115,7 +115,9 @@ flowchart TB
 6. **条件の表を作る。** 全構成の結果を重ね、行の範囲ごとに「成り立つ構成の集合」を持つ `presence.json` を作る
    （`atlas_view.py presence`）。どれかの構成で UNKNOWN のファイルは `unknown` に構成の名前を残す。
    `posix.c`・`win.c` のようにファイルごと分かれる条件と、一部の構成でしか読まないヘッダは、`unbuilt` に
-   「ビルドに入らない構成」を残す（#200。`files` の行の `configs` にも、その構成は入れない）。
+   「ビルドに入らない構成」を残す（#200。`files` の行の `configs` にも、その構成は入れない）。C/C++ と TypeScript の構成を
+   1 つの表に重ねられるように、構成の種類を `kinds` に残し、ファイルが構成で分かれるかは同じ種類の中で比べる。
+   失敗した翻訳単位のある構成で読まれなかったヘッダは、「入らない」と言わず `unknown` に入れる。
    ナレッジの項目はこの表から presence condition を引く。
 7. **索引と分析に使う。** graphify は構成ビューに対して動かす（構成ごとの分母）。clangd は構成ごとの
    `compile_commands.json` を指す。AI が読むのも構成ビューで、根拠は原典の `path:line` で書く。
@@ -132,9 +134,10 @@ flowchart TB
     unknown.json                    # {"tus": [{"tu", "exit", "reason"}], "files": [UNKNOWN のファイル]}
     built.txt                       # この構成で読んだファイル
     unbuilt.txt                     # どの翻訳単位にも現れないソース
+    view.json                       # {"kind": "c" か "ts"}
     scope.json                      # --include で絞ったときだけ: 範囲の glob と、動かした翻訳単位の数
     view/...                        # 構成ビュー（--materialize のときだけ。原典と同じ相対パス・同じ行数）
-  presence.json                     # {"files": { "<相対パス>": [{"lines": [a, b], "configs": [...]}] }, "unknown": { "<相対パス>": [構成] }, "unbuilt": { "<相対パス>": [ビルドに入らない構成] }（あるときだけ）, "scope": [glob]（絞ったときだけ）}
+  presence.json                     # {"files": { "<相対パス>": [{"lines": [a, b], "configs": [...]}] }, "unknown": { "<相対パス>": [構成] }, "unbuilt": { "<相対パス>": [ビルドに入らない構成] }（あるときだけ）, "kinds": { "<構成>": "c" か "ts" }（unbuilt があるときだけ）, "scope": [glob]（絞ったときだけ）}
 ```
 
 `presence.json` と `configurations.lock.json` は小さいので調査の置き場（`00-setup/`）に入れる。構成ビュー本体は作り直せる
@@ -213,9 +216,9 @@ python3 tools/atlas_view.py presence --out views --configs pro lite > 00-setup/p
 - `.tsx`・`.jsx`・`.js`・`.mjs`・`.cjs` は JSX として字句にする（地の文のアポストロフィや閉じタグを文字列・正規表現と読まない。#179）。
 - 定数の名前が出てこないファイルは字句にしない。`*.d.ts` は見ない。
 - `node_modules`・`.git`・`.angular` は読まない。`dist`・`build`・`out`・`coverage` は、断面のルートか、`package.json`・
-  `angular.json`・`tsconfig.json` と並んでいるときだけ出力の置き場と見なして読まない（`src/build/` は読む。#203）。
+  `angular.json`・`tsconfig.json` と並んでいるときだけ出力の置き場と見なして読まない（`src` の下は読む。#203）。
   読まなかった置き場は標準エラーに名前とファイル数を出し、中のファイルは `unbuilt.txt` に載せる。
-  ビルドのスクリプトなど、ソースとして読みたいものは `ts-build --read-dir <ディレクトリ>` で足す。
+  ビルドのスクリプトなど、ソースとして読みたいものは `ts-build --read-dir <ディレクトリ>` で足す（置き場の中の一部だけでもよい）。
 
 
 ## セットアップ時の調査と確定
