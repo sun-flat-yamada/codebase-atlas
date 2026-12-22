@@ -243,6 +243,18 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Configuration views no longer miss conditions or call live code dead:
+  - `presence.json` has `unbuilt` (#200): files that only some configurations build, such as `posix.c` and `win.c`, and
+    headers that only some of them read. `G-PRESENCE` refuses a fact about such a file with no presence, with `all`, or with
+    a configuration that does not build it. A `presence.json` without the field is read as before; rebuild it to get the check.
+    A translation unit that fails before reading anything is UNKNOWN, not "not built".
+  - Angular (#201): a configuration without `fileReplacements` now reads the files that other configurations replace, so a
+    multi-project workspace no longer gets an empty table. `targets` is read as well as `architect`.
+  - A key followed by a spread (`{ A: 'false', ...overrides }`) is undecided (#202); its branches used to be called dead.
+  - `ts-build` reads `src/build/` and the like (#203). `dist`, `build`, `out` and `coverage` are left out only at the root or next to
+    `package.json`, `angular.json` or `tsconfig.json`; they are named on stderr, listed in `unbuilt.txt`, and `--read-dir` reads them.
+  - `atlas_clangd.py index` (#215) exits 1 and names the translation units that clangd-indexer could not process (it used
+    to report a partial index as complete), and a failed run keeps the previous index.
 - Review, audit and context fixes from the same re-check:
   - A truncated context ends at a declaration boundary instead of inside a function (#196). Units whose context is
     truncated are reported as outdated once.

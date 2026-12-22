@@ -3321,6 +3321,11 @@ def dead_lines(presence: dict, view: str, rel: str) -> set[int]:
     }
 
 
+def absent_in(presence: dict, view: str, rel: str) -> bool:
+    """presence.json で、ファイル rel が構成 view のビルドに入らないか（#200。欄の無い古い表では偽）。"""
+    return view in presence.get("unbuilt", {}).get(rel, [])
+
+
 def view_text(
     repo: Path, view: str, rel: str, source: atlas_unit.SourceText | None, presence: dict | None
 ) -> atlas_unit.SourceText | None:
@@ -3334,6 +3339,8 @@ def view_text(
         return atlas_unit.inspect_source(path.read_bytes(), rel=rel) if path.is_file() else None
     if source is None or presence is None or atlas_view.beyond_scope(presence.get("scope", []), rel):
         return None  # 範囲の外は、ビューがある機械でもファイルが無い
+    if absent_in(presence, view, rel):
+        return None  # ビルドに入らないファイルは、構成ビューにも写さない
     dead = dead_lines(presence, view, rel)
     lines = ["" if n in dead else x for n, x in enumerate(source.lines, 1)]
     return atlas_unit.SourceText(lines, source.encoding, tuple(n for n in source.lossy if n not in dead))
@@ -5462,7 +5469,9 @@ def capped(problems: list[str], what: str) -> list[str]:
 
 
 def presence_problems(repo: Path, facts: list[dict]) -> list[str]:
-    """G-PRESENCE: 構成で変わる範囲（どれかの構成で通らない行）を根拠に持つ事実に、presence があるか。
+    """G-PRESENCE: 構成で変わる範囲を根拠に持つ事実に、presence があるか。
+
+    構成で変わるのは、どれかの構成で通らない行と、一部の構成でだけビルドに入るファイル（#200）。
 
     presence.json が無いうちは調べない（構成が複数なら、完了のゲートが無いことを知らせる。#178）。
     all は「すべての構成」なので、変わる範囲には使えない。構成の名前を書いた条件は、その構成で根拠の行が
@@ -5473,6 +5482,9 @@ def presence_problems(repo: Path, facts: list[dict]) -> list[str]:
         return []
     known = set(lock_configs(repo))
     known |= {c for rows in table.get("files", {}).values() for r in rows for c in r["configs"]} if known else set()
+    # 構成の一覧が読めない古い設定でも、表に出てくる名前で比べる
+    every = known | {c for key in ("unbuilt", "unknown") for cs in table.get(key, {}).values() for c in cs}
+    every |= {c for rows in table.get("files", {}).values() for r in rows for c in r["configs"]}
     problems = []
     for f in sorted(facts, key=lambda x: x["id"]):
         cond = str(f.get("presence", "") or "").strip()
@@ -5489,6 +5501,13 @@ def presence_problems(repo: Path, facts: list[dict]) -> list[str]:
             ]
             continue
         for ref in f.get("refs", []):
+            if atlas_view.partly_built(table, ref["path"], every):
+                absent = table["unbuilt"][ref["path"]]
+                problems.append(
+                    f"一部の構成でだけビルドに入るファイルを根拠に持つ事実に presence がありません（G-PRESENCE）: "
+                    f"{f['id']} {ref['path']}（ビルドに入らない構成: {', '.join(absent)}）"
+                )
+                break
             rows = atlas_view.overlapping(table, ref["path"], int(ref["start"]), int(ref["end"]))
             if rows:
                 configs = sorted({c for r in rows for c in r["configs"]}) or ["どの構成でも通らない"]
@@ -5519,7 +5538,9 @@ def presence_mismatch(cond: str, fact: dict, table: dict, known: set[str]) -> li
     for name in dict.fromkeys(names):
         # 根拠が複数あれば、どれかの行が通ればよい（構成ごとの枝を並べて引く主張もある）
         if refs and all(
-            set(range(int(r["start"]), int(r["end"]) + 1)) <= dead_lines(table, name, r["path"]) for r in refs
+            absent_in(table, name, r["path"])
+            or set(range(int(r["start"]), int(r["end"]) + 1)) <= dead_lines(table, name, r["path"])
+            for r in refs
         ):
             where = "、".join(f"{r['path']}:{r['start']}-{r['end']}" for r in refs)
             out.append(f"は合いません: {where} は {name} では 1 行も通りません")

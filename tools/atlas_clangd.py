@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -43,21 +44,36 @@ def tool(env: str, default: str) -> list[str]:
 # ---- 索引を作る -----------------------------------------------------------------------------------
 
 
-def build_index(compile_commands: Path, out: Path, fmt: str = "binary") -> None:
-    """compile_commands.json の全翻訳単位から静的索引を作る（構成ごとに 1 回）。"""
+# clangd-indexer は、一部の翻訳単位に失敗しても部分的な索引を出して 0 で終わる。失敗は標準エラーにだけ出る
+FAILED_TU_RE = re.compile(r"(?:Error while processing|Failed to run action on) (.+?)\.?$")
+
+
+def build_index(compile_commands: Path, out: Path, fmt: str = "binary") -> list[str]:
+    """compile_commands.json の全翻訳単位から静的索引を作る（構成ごとに 1 回）。返すのは、解析に失敗した翻訳単位。
+
+    一時ファイルに書き、索引ができたときだけ out に置く（失敗しても前の索引を壊さない。#215）。
+    """
     db = compile_commands / "compile_commands.json" if compile_commands.is_dir() else compile_commands
     if not db.is_file():
         raise ClangdError(f"compile_commands.json がありません: {db}")
     argv = [*tool(INDEXER_ENV, "clangd-indexer"), "--executor=all-TUs", f"--format={fmt}", str(db)]
     out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("wb") as fh:
-        try:
-            proc = subprocess.run(argv, stdout=fh, stderr=subprocess.PIPE)
-        except FileNotFoundError as e:
-            raise ClangdError(f"clangd-indexer が見つかりません（{INDEXER_ENV} で指定できます）: {argv[0]}") from e
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-5:]
-        raise ClangdError(f"clangd-indexer が失敗しました（exit {proc.returncode}）: " + " / ".join(err))
+    part = out.with_name(out.name + ".part")
+    try:
+        with part.open("wb") as fh:
+            try:
+                proc = subprocess.run(argv, stdout=fh, stderr=subprocess.PIPE)
+            except FileNotFoundError as e:
+                raise ClangdError(f"clangd-indexer が見つかりません（{INDEXER_ENV} で指定できます）: {argv[0]}") from e
+        log = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        if proc.returncode != 0:
+            raise ClangdError(f"clangd-indexer が失敗しました（exit {proc.returncode}）: " + " / ".join(log[-5:]))
+        if not part.stat().st_size:
+            raise ClangdError("clangd-indexer の索引が空です: " + " / ".join(log[-5:]))
+        os.replace(part, out)
+    finally:
+        part.unlink(missing_ok=True)
+    return sorted({m.group(1) for line in log if (m := FAILED_TU_RE.search(line.strip()))})
 
 
 # ---- YAML の索引を読む ------------------------------------------------------------------------------
@@ -277,8 +293,15 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         if args.cmd == "index":
-            build_index(Path(args.compile_commands), Path(args.out), args.format)
+            failed = build_index(Path(args.compile_commands), Path(args.out), args.format)
             print(f"wrote {args.out}")
+            if failed:  # 欠けた索引を、全部入った索引と取り違えない
+                shown = "、".join(failed[:5]) + (f" ほか {len(failed) - 5} 件" if len(failed) > 5 else "")
+                print(
+                    f"warning: 解析に失敗した翻訳単位が {len(failed)} 件あり、索引に欠けがあります: {shown}",
+                    file=sys.stderr,
+                )
+                return 1
         elif args.cmd == "symbols":
             text = Path(args.index).read_text(encoding="utf-8")
             for sym in symbols(text, Path(args.root) if args.root else None):

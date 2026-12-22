@@ -31,16 +31,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import atlas_unit  # noqa: E402
 
 TS_EXTS = frozenset(".ts .tsx .mts .cts .js .jsx .mjs .cjs".split())
-SKIP_DIRS = frozenset("node_modules .git dist build out .angular coverage".split())
+SKIP_DIRS = frozenset("node_modules .git .angular".split())  # どこにあってもソースではない
+OUTPUT_DIRS = frozenset("dist build out coverage".split())  # パッケージの直下にあるときだけ、出力の置き場と見なす
+PACKAGE_FILES = ("package.json", "angular.json", "tsconfig.json")
 IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
 NUMBER_RE = re.compile(r"(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|(?:\d[\d_]*\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)n?")
 PUNCTS = sorted(
@@ -408,6 +412,8 @@ def object_entries(
             j = k
             while j < end and tokens[j][1] != ",":
                 j = pairs.get(j, j) + 1
+            # スプレッドは前に書いた同じ名前のキーを上書きできるので、前のキーの値も決まらない（#202）
+            out = [(key, False, None, at) for key, _, _, at in out]
             out.append((prefix + "...", False, None, line))
             k = j + 1
             continue
@@ -510,20 +516,23 @@ class Table:
 
     def angular(self, angular_json: Path, project: str, configuration: str | None) -> None:
         data = json.loads(angular_json.read_text(encoding="utf-8"))
-        try:
-            build = data["projects"][project]["architect"]["build"]
-        except KeyError as e:
-            raise TsError(f"{angular_json}: projects.{project}.architect.build がありません") from e
+        spec = data.get("projects", {}).get(project, {})
+        # architect は、新しいワークスペースでは targets と書ける
+        build = (spec.get("targets") or spec.get("architect") or {}).get("build")
+        if not isinstance(build, dict):
+            raise TsError(f"{angular_json}: projects.{project} に architect.build（targets.build）がありません")
         root = angular_json.parent
-        replacements = []
-        if configuration:
-            conf = build.get("configurations", {}).get(configuration)
-            if conf is None:
-                raise TsError(f"{angular_json}: 構成 {configuration} がありません")
-            replacements = conf.get("fileReplacements", [])
-        files = {r["replace"]: r["with"] for r in replacements}
-        envs = sorted({*files, *self.environment_files(root)})
-        for replace in envs:
+        configurations = build.get("configurations", {})
+        if configuration and configuration not in configurations:
+            raise TsError(f"{angular_json}: 構成 {configuration} がありません")
+        base = replacements(build.get("options", {}))
+        files = {**base, **replacements(configurations.get(configuration, {}))} if configuration else base
+        # ほかの構成の差し替え元は、差し替えの無いこの構成ではそのまま使う（#201）
+        originals = {r for c in configurations.values() for r in replacements(c)}
+        source_root = str(spec.get("sourceRoot") or Path(spec.get("root") or "") / "src")
+        originals |= {f"{d}/environments/environment.ts" for d in ("src", Path(source_root).as_posix())}
+        originals = {r for r in originals if (root / r).is_file()}
+        for replace in sorted(x for x in {*files, *originals} if Path(x).suffix.lower() in TS_EXTS):
             actual = root / files.get(replace, replace)
             tokens, pairs = read_tokens(actual)
             for k in range(len(tokens) - 4):
@@ -535,8 +544,9 @@ class Table:
                             j += 1
                     if j + 1 < len(tokens) and tokens[j][1] == "=" and tokens[j + 1][1] == "{":
                         entries = object_entries(tokens, pairs, j + 1, code_values=False)
-                        values = {key: to_json(v) for key, ok, v, _ in entries if ok}
-                        unknown = sorted(key for key, ok, _, _ in entries if not ok)
+                        last = {key: (ok, v) for key, ok, v, _ in entries}  # 同じキーは後ろが勝つ
+                        values = {key: to_json(v) for key, (ok, v) in last.items() if ok}
+                        unknown = sorted(key for key, (ok, _) in last.items() if not ok)
                         self.imports.append(
                             {
                                 "name": name,
@@ -547,14 +557,6 @@ class Table:
                         )
                         self.evidence.append({"key": name, "path": self.rel(actual), "line": tokens[k][2]})
 
-    @staticmethod
-    def environment_files(root: Path) -> list[str]:
-        """差し替えの無い構成でも、既定の environment.ts を読む（その構成の値）。"""
-        out = []
-        for p in sorted(root.glob("src/environments/environment.ts")):
-            out.append(p.relative_to(root).as_posix())
-        return out
-
     def dump(self) -> dict:
         return {
             "values": {k: to_json(v) for k, v in sorted(self.values.items())},
@@ -562,6 +564,19 @@ class Table:
             "imports": sorted(self.imports, key=lambda x: (x["from"], x["name"])),
             "evidence": self.evidence,
         }
+
+
+def replacements(conf: dict) -> dict[str, str]:
+    """angular.json の 1 つの構成の fileReplacements（元のファイル → 差し替え先）。
+
+    古い書き方の src・replaceWith も読む。
+    """
+    out = {}
+    for r in conf.get("fileReplacements", []):
+        before, after = r.get("replace", r.get("src")), r.get("with", r.get("replaceWith"))
+        if before and after:
+            out[Path(before).as_posix()] = after
+    return out
 
 
 def strip_ext(path: str) -> str:
@@ -1013,30 +1028,58 @@ def to_ranges(lines: set[int]) -> list[list[int]]:
     return out
 
 
-def source_files(root: Path, exclude: Path | None) -> list[str]:
-    out = []
-    for p in sorted(root.rglob("*")):
-        rel = p.relative_to(root)
-        if p.suffix.lower() in TS_EXTS and not p.name.endswith(".d.ts") and in_scope(p, root, exclude):
-            out.append(rel.as_posix())
-    return out
+def source_files(
+    root: Path, exclude: Path | None, read_dirs: Iterable[str] = ()
+) -> tuple[list[str], dict[str, list[str]]]:
+    """(読むファイル, 出力の置き場と見なして読まないディレクトリ → その中のファイル)。どちらも断面からの相対。
+
+    dist・build・out・coverage は、断面のルートか、パッケージの設定（package.json など）と並んでいるときだけ出力の
+    置き場と見なす。src/build/ のような普通のソースのディレクトリは読む（#203）。
+    """
+    keep = {Path(d).as_posix() for d in read_dirs}
+    found: list[str] = []
+    excluded: dict[str, list[str]] = {}
+
+    def is_output(here: Path, name: str) -> bool:
+        rel = (here / name).relative_to(root).as_posix()
+        if name not in OUTPUT_DIRS or rel in keep:
+            return False
+        return here == root or any((here / f).is_file() for f in PACKAGE_FILES)
+
+    for top, dirs, names in os.walk(root):
+        here = Path(top)
+        dirs[:] = sorted(
+            d for d in dirs if d not in SKIP_DIRS and not (exclude and (here / d).resolve().is_relative_to(exclude))
+        )
+        rel = here.relative_to(root).as_posix()
+        inside = next((d for d in excluded if rel.startswith(d + "/")), None)
+        if inside is None and here != root and is_output(here.parent, here.name):
+            inside = rel
+            excluded[rel] = []
+        into = found if inside is None else excluded[inside]
+        into += [
+            (here / n).relative_to(root).as_posix()
+            for n in names
+            if Path(n).suffix.lower() in TS_EXTS and (here / n).is_file()
+        ]
+    missing = sorted(d for d in keep if not (root / d).is_dir())
+    if missing:
+        raise TsError(f"--read-dir のディレクトリがありません: {', '.join(missing)}")
+    return sorted(found), {d: sorted(fs) for d, fs in sorted(excluded.items()) if fs}
 
 
-def in_scope(p: Path, root: Path, exclude: Path | None) -> bool:
-    if not p.is_file() or any(part in SKIP_DIRS for part in p.relative_to(root).parts[:-1]):
-        return False
-    return exclude is None or not p.resolve().is_relative_to(exclude)
+def build(source: Path, defines: dict, exclude: Path | None = None, read_dirs: Iterable[str] = ()) -> dict:
+    """atlas_view.build と同じ形の結果（skipped・variance・unknown・unbuilt・translation_units）。
 
-
-def build(source: Path, defines: dict, exclude: Path | None = None) -> dict:
-    """atlas_view.build と同じ形の結果（skipped・variance・unknown・unbuilt・translation_units）。"""
+    出力の置き場と見なして読まなかったファイルは unbuilt に入れ、置き場ごとの数を excluded に残す（#203）。
+    """
     root = source.resolve()
     outside = exclude.resolve() if exclude is not None else None
     words = {k.split(".")[0] for k in [*defines.get("values", {}), *defines.get("unknown", [])]}
     words |= {e["name"] for e in defines.get("imports", [])}
     skipped, failed, conditions = [], [], []
-    files = source_files(root, outside)
-    types = [p.relative_to(root).as_posix() for p in sorted(root.rglob("*.d.ts")) if in_scope(p, root, outside)]
+    found, excluded = source_files(root, outside, read_dirs)
+    files = [f for f in found if not f.endswith(".d.ts")]
     for rel in files:
         text = "\n".join(atlas_unit.inspect_source((root / rel).read_bytes()).lines)
         if not any(re.search(rf"(?<![\w$]){re.escape(w)}(?![\w$])", text) for w in words):
@@ -1055,8 +1098,9 @@ def build(source: Path, defines: dict, exclude: Path | None = None) -> dict:
         "skipped": skipped,
         "variance": {},
         "unknown": {"tus": failed, "files": sorted(f["tu"] for f in failed), "conditions": conditions},
-        "unbuilt": [],
-        "built": sorted({*files, *types}),  # 構成ビューに写すファイル（通らない行の無いものも。#179）
+        "unbuilt": sorted(f for fs in excluded.values() for f in fs),
+        "excluded": {d: len(fs) for d, fs in excluded.items()},
+        "built": found,  # 構成ビューに写すファイル（通らない行の無いものも。#179）
         "translation_units": len(files),
     }
 
