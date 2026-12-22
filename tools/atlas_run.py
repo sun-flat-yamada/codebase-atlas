@@ -59,7 +59,9 @@ import codecs
 import csv
 import datetime as _dt
 import fnmatch
+import functools
 import hashlib
+import itertools
 import json
 import os
 import platform
@@ -72,7 +74,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -80,6 +82,7 @@ import atlas_c4  # noqa: E402
 import atlas_campaign  # noqa: E402
 import atlas_ci  # noqa: E402
 import atlas_deliver  # noqa: E402
+import atlas_gaps  # noqa: E402
 import atlas_graph  # noqa: E402
 import atlas_human  # noqa: E402
 import atlas_okf  # noqa: E402
@@ -1494,9 +1497,13 @@ def cmd_finish(args: argparse.Namespace) -> int:
     before = git(repo, "rev-parse", "HEAD")
     record_denominator(repo, cfg, branch)
     try:
+        if run["kind"] in ("explore", "update", "audit"):
+            record_gaps(repo, cfg, branch)
         run_gate(repo, cfg, "finish")
     except BaseException:  # ゲートのコマンドが無い・途中で止めたときも
-        git(repo, "reset", "-q", "--keep", before, check=False)  # 分母の記録は、合格したときだけ残す（#34 S0）
+        git(
+            repo, "reset", "-q", "--keep", before, check=False
+        )  # 分母と述べていない所の記録は、合格したときだけ残す（#34 S0）
         raise
     merge_into_mainline(repo, cfg, branch, "finish")
     run["status"] = "merged"
@@ -1672,12 +1679,27 @@ def scope_lines(repo: Path) -> list[str]:
     path = repo / atlas_units.REPORT
     report = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     beyond = report.get("outside_include", 0) + report.get("outside_exclude", 0)
-    if not beyond:
-        return []
-    return [
-        f"- 調べた範囲は、計画で絞ってある（{atlas_units.REPORT} の include・exclude）。"
-        f"ソースのファイルのうち {beyond} 件は調べていない。項目が無いことは、機能が無いことを示さない。"
-    ]
+    lines = []
+    if beyond:
+        lines.append(
+            f"- 調べた範囲は、計画で絞ってある（{atlas_units.REPORT} の include・exclude）。"
+            f"ソースのファイルのうち {beyond} 件は調べていない。項目が無いことは、機能が無いことを示さない。"
+        )
+    path = repo / atlas_gaps.GAPS_FILE
+    gaps = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    count = len(gaps.get("gaps", [])) + len(gaps.get("other_configs", []))
+    if count:
+        lines.append(
+            f"- 調べたファイルの中にも、どの事実も根拠にしていないコードが {count} か所ある"
+            f"（一覧は {atlas_gaps.GAPS_FILE}。"
+            f"続けて {gaps['min_lines']} 行以上の所と、読んだ構成では通らない所）。そこのことはコードを読む。"
+        )
+    if gaps.get("unread"):
+        lines.append(
+            f"- 構成ビューが無く、述べていないコードを数えられなかったファイルが {len(gaps['unread'])} 件ある"
+            f"（{atlas_gaps.GAPS_FILE} の unread）。"
+        )
+    return lines
 
 
 def render_ai_entry(repo: Path) -> str:
@@ -2178,7 +2200,7 @@ def rendered_deliverable(repo: Path, fmt: Path) -> tuple[str, dict[str, str]]:
             spec,
             template,
             read_items(repo),
-            read_ledger(repo),
+            with_applies(repo, read_ledger(repo)),
             states,
             ledger.read_text(encoding="utf-8") if ledger.is_file() else "",
             to_be,
@@ -3594,6 +3616,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
     prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else ""
     extra: list[str] = []
     ctx: dict = {}
+    earlier: dict | None = None
     if spec:
         try:
             ctx = prepare_unit(repo, branch, spec, view_root, model, cfg, effort)
@@ -3616,6 +3639,9 @@ def cmd_ask(args: argparse.Namespace) -> int:
         feedback, fixing = retry_feedback(all_unit_records(repo, unit))
         if fixing:
             feedback += atlas_unit.previous_output(find_output(repo, branch, unit))
+        elif args.redo and ctx["meta"]["sources_sha256"] == generated_from(all_unit_records(repo, unit)):
+            earlier = find_output(repo, branch, unit)  # コードが同じなら、前の正しい事実を残して足させる（#232）
+            feedback += atlas_unit.output_to_extend(earlier)
         feedback, _ = atlas_unit.redact(feedback, scan_text(cfg, feedback))
         prompt = (prompt + "\n\n" if prompt else "") + ctx["body"] + feedback
     else:
@@ -3675,6 +3701,19 @@ def cmd_ask(args: argparse.Namespace) -> int:
             record.update(status="held", error=f"{held}: {error}")
     if status == "done":
         if spec:
+            output, marked = atlas_gaps.mark_comment_claims(output, lambda rel: atlas_unit.read_lines(view_root, rel))
+            if marked:  # 注釈だけが根拠の主張に断りを足した数（#230）
+                record["comment_only_marked"] = marked
+            output = atlas_unit.with_includes(output, spec)
+            if earlier:
+                lost = atlas_gaps.no_longer_cited(earlier, output)
+                if lost:
+                    record["no_longer_cited"] = lost
+                    more = f" ほか {len(lost) - 5} か所" if len(lost) > 5 else ""
+                    print(
+                        f"note: 前の出力は根拠にしていて、今度は触れていない範囲: {'、'.join(lost[:5])}{more}",
+                        file=sys.stderr,
+                    )
             record["item_id"] = write_unit_outputs(repo, branch, spec, output, view_root, model)
             record["output_sha256"] = atlas_unit.sha256_text(atlas_unit.canonical(output))
         if unit:
@@ -4037,6 +4076,12 @@ def unit_state(records: list[dict]) -> dict:
                 state["fp"] = r.get("input_fingerprint", "")
                 state.pop("verify", None)
     return state
+
+
+def generated_from(records: list[dict]) -> str:
+    """いちばん新しい出力を作ったときの、根拠のコードのハッシュ。"""
+    made = [r for r in records if r.get("phase", "generate") == "generate" and r["status"] == "done"]
+    return str(made[-1].get("sources_sha256", "")) if made else ""
 
 
 def next_step(st: dict) -> str:
@@ -4775,6 +4820,8 @@ def cmd_plan_units(args: argparse.Namespace) -> int:
             lambda f: atlas_plan.partition_of(f, model["partitions"]),
             graph_deps,
             args.budget_tokens,
+            present,
+            args.group_lines,
         )
     except atlas_unit.UnitError as e:
         raise InputError(str(e)) from e
@@ -4815,6 +4862,11 @@ def cmd_plan_units(args: argparse.Namespace) -> int:
     for path, spec in wanted.items():
         write_json(path, spec)
     report["kept_by_hand"] = sorted(kept)
+    refresh_ranges(repo, source)
+    elsewhere = lines_of_other_configs(
+        repo, source, {s["path"]: x["view"] for x in specs for s in x["sources"] if x.get("view")}
+    )
+    report["other_config_lines"] = elsewhere  # 読む構成では通らず、ほかの構成で通る行（#238）
     by_people = [spec for path, spec in old.items() if path not in ours and spec["type"] != atlas_surface.UNIT_TYPE]
     read = {atlas_unit.norm_path(s["path"]) for spec in by_people for s in spec["sources"]} | set(files)
     beyond = sum(atlas_units.is_source(f, globs) for f in set(present) - shut_out - read)
@@ -4829,6 +4881,11 @@ def cmd_plan_units(args: argparse.Namespace) -> int:
         f"単位にしないファイル {len(report['left_out'])}・外した依存の辺 {len(report['cut_dependencies'])}）"
         f" 詳しくは {atlas_units.REPORT}"
     )
+    if elsewhere:
+        print(
+            f"note: 読む構成では通らず、ほかの構成で通る所が {len(elsewhere)} か所あります（{atlas_units.REPORT} の "
+            "other_config_lines）。どの単位にも渡らないので、生成の後に plan gaps で単位を足す"
+        )
     if beyond:
         print(
             f"note: --include の外のソースのファイルが {beyond} 件あります。調べないと決めたら、"
@@ -4841,6 +4898,309 @@ def cmd_plan_units(args: argparse.Namespace) -> int:
     loose = sorted(s["unit"] for s in wanted.values() if s["part"] == "unassigned")
     if loose:
         print(f"note: どの区画にも入らない単位 {len(loose)} 件（例: {loose[0]}）", file=sys.stderr)
+    return sync_units(repo, model)
+
+
+# ---- 述べていないコード（#227・#238）と、仕組みごとの単位（#233） ---------------------------------------
+
+
+def unit_specs(repo: Path) -> list[tuple[Path, dict]]:
+    out = []
+    for p in sorted((repo / atlas_plan.UNITS_DIR).glob("*.json")):
+        try:
+            out.append((p, atlas_unit.load_spec(p)))
+        except (atlas_unit.UnitError, json.JSONDecodeError) as e:
+            raise InputError(f"{p}: {e}") from e
+    return out
+
+
+def source_reader_at(source: Path) -> Callable[[str], list[str] | None]:
+    """断面の写しからファイルの行を読む。無いファイルは None。"""
+
+    @functools.cache
+    def read(rel: str) -> list[str] | None:
+        return atlas_unit.read_lines(source, rel) if (source / rel).is_file() else None
+
+    return read
+
+
+def lines_of_other_configs(repo: Path, source: Path, views: dict[str, str]) -> list[dict]:
+    """読む構成（パス → 構成）では通らず、ほかの構成で通るコードの範囲。通るか分からない構成のことは言わない。"""
+    table = load_presence(repo)
+    if table is None:
+        return []
+    read, out = source_reader_at(source), []
+    for rel, view in sorted(views.items()):
+        lines = read(rel)
+        if lines is None or view in table.get("unknown", {}).get(rel, []):
+            continue
+        code = set(atlas_gaps.code_lines(rel, lines))
+        for row in table.get("files", {}).get(rel, []):
+            a, b = row["lines"]
+            if view not in row["configs"] and row["configs"] and code & set(range(a, b + 1)):
+                out.append({"path": rel, "start": a, "end": b, "configs": row["configs"]})
+    return out
+
+
+def refresh_ranges(repo: Path, source: Path) -> None:
+    """範囲を決めて作った単位（plan gaps・plan mechanism）の行番号と依存先を、いまの断面と計画に合わせる。
+
+    依存先も直すのは、ファイルの分け方やまとめ方が変わると、前の依存先の単位が無くなるから。
+    """
+    read = source_reader_at(source)
+    for path, spec in unit_specs(repo):
+        if spec.get("made_by") not in (atlas_gaps.GAP_MADE_BY, atlas_gaps.MECHANISM_MADE_BY):
+            continue
+        fresh, lost = atlas_gaps.relocate(spec, read)
+        fresh = {**fresh, "depends_on": summaries_for(repo, fresh)}
+        if fresh != spec:
+            write_json(path, fresh)
+        if lost:
+            print(
+                f"note: {spec['unit']} の範囲の中身が変わりました: {', '.join(lost[:3])}"
+                f"（{path.name} の範囲を直すか、要らなければ消して plan sync-units）",
+                file=sys.stderr,
+            )
+
+
+def gap_table(repo: Path, cfg: dict[str, str], source: Path, minimum: int) -> dict:
+    """どの事実も根拠にしていないコードの一覧（決定的。LLM は使わない）。
+
+    数えるのは、単位が読む構成ビューで通るコード。名前の単位（surface）が読むのは宣言の抜粋だけなので、ファイルの
+    読む構成は決めないが、その事実の根拠は「述べた」に数える。
+    """
+    views: dict[str, str] = {}
+    own = (atlas_gaps.GAP_MADE_BY, atlas_gaps.MECHANISM_MADE_BY)
+    for _, spec in unit_specs(repo):
+        if spec.get("type") != atlas_surface.UNIT_TYPE and spec.get("made_by") not in own:
+            for s in spec["sources"]:
+                views.setdefault(atlas_unit.norm_path(s["path"]), str(spec.get("view", "") or ""))
+    cited: dict[str, dict[str, set[int]]] = {}
+    for f in read_ledger(repo):
+        for r in f.get("refs", []):
+            by_view = cited.setdefault(r["path"], {}).setdefault(str(f.get("view", "") or ""), set())
+            by_view.update(range(int(r["start"]), int(r["end"]) + 1))
+    table, read = load_presence(repo), source_reader_at(source)
+    out: dict = {"min_lines": minimum, "code_lines": 0, "cited_lines": 0, "gaps": [], "other_configs": [], "unread": []}
+    for rel, view in sorted(views.items()):
+        lines = read(rel)
+        if lines is not None and view:
+            text = view_text(repo, view, rel, atlas_unit.SourceText(lines, "", ()), table)
+            lines = text.lines if text is not None else None
+        if lines is None:
+            out["unread"].append(rel)
+            continue
+        code = atlas_gaps.code_lines(rel, lines)
+        seen = set().union(*cited.get(rel, {}).values())
+        out["code_lines"] += len(code)
+        out["cited_lines"] += sum(n in seen for n in code)
+        out["gaps"] += [
+            {"path": rel, "start": a, "end": b, "code_lines": n, "view": view}
+            for a, b, n in atlas_gaps.uncited_runs(code, seen, minimum)
+        ]
+    for row in lines_of_other_configs(repo, source, {rel: v for rel, v in views.items() if v}):
+        seen = set().union(*(cited.get(row["path"], {}).get(c, set()) for c in row["configs"]))
+        here = set(range(row["start"], row["end"] + 1)) & set(atlas_gaps.code_lines(row["path"], read(row["path"])))
+        if here - seen:
+            out["other_configs"].append(row)
+    return out
+
+
+def snapshot_tree(repo: Path) -> Path:
+    branch = run_branch(current_branch(repo))
+    return source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
+
+
+def record_gaps(repo: Path, cfg: dict[str, str], branch: str) -> None:
+    """走行の終わりに、述べていないコードの一覧を残し、AI 用の入口に件数を書く（#227）。"""
+    if not read_ledger(repo):
+        return
+    write_json(repo / atlas_gaps.GAPS_FILE, gap_table(repo, cfg, snapshot_tree(repo), atlas_gaps.MIN_LINES))
+    rebuild_index(repo)
+    if git(repo, "status", "--porcelain", "--", "facts", "ai-knowledge"):
+        git(repo, "add", "-A", "--", "facts", "ai-knowledge")
+        git(repo, "commit", "-q", "-m", f"atlas: gaps of {branch}")
+
+
+def cmd_units_gaps(args: argparse.Namespace) -> int:
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    if args.min_lines < 1:
+        raise InputError("--min-lines は 1 以上にしてください")
+    table = gap_table(repo, load_config(repo), snapshot_tree(repo), args.min_lines)
+    if args.json:
+        print(json.dumps(table, ensure_ascii=False, indent=1))
+        return 0
+    total, seen = table["code_lines"], table["cited_lines"]
+    share = f"（{seen * 100 / total:.1f}%）" if total else ""
+    print(f"コード {total} 行・どれかの事実の根拠 {seen} 行{share}")
+    for g in table["gaps"]:
+        print(f"{g['path']}:{g['start']}-{g['end']}\t{g['code_lines']} 行")
+    for g in table["other_configs"]:
+        print(f"{g['path']}:{g['start']}-{g['end']}\t通る構成: {', '.join(g['configs'])}")
+    for rel in table["unread"]:
+        print(f"note: 構成ビューが無く読めない: {rel}", file=sys.stderr)
+    return 0
+
+
+def place_unit(repo: Path, spec: dict, prompt: str, default: str) -> None:
+    """単位の定義と、無ければ既定の規約・手順を置く。"""
+    for rel, text in ((atlas_units.CONVENTIONS, atlas_units.DEFAULT_CONVENTIONS), (prompt, default)):
+        if not (repo / rel).is_file():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text, encoding="utf-8", newline="\n")
+            print(f"wrote {rel}（既定。解析対象に合わせて直す）")
+    path = repo / atlas_plan.UNITS_DIR / f"{atlas_unit.slug(spec['unit'])}.json"
+    if path.is_file() and json.loads(path.read_text(encoding="utf-8"))["unit"] != spec["unit"]:
+        raise InputError(f"単位の定義のファイル名が重なります: {spec['unit']}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(path, spec)
+
+
+def readers_of(repo: Path, rel: str, ranges: list[tuple[int, int]]) -> list[str]:
+    """rel の範囲を受け持つ、ファイルごとの単位（要約を文脈に添えるため）。"""
+    return sorted(
+        spec["unit"]
+        for _, spec in unit_specs(repo)
+        if spec.get("made_by") == atlas_units.MADE_BY
+        and any(s["path"] == rel and s["start"] <= b and a <= s["end"] for s in spec["sources"] for a, b in ranges)
+    )
+
+
+def summaries_for(repo: Path, spec: dict) -> list[str]:
+    """範囲を決めて作った単位の依存先。述べていないコードの単位は、文脈を小さく保つため 2 つまで。"""
+    found = {u for s in spec["sources"] for u in readers_of(repo, s["path"], [(s["start"], s["end"])])}
+    return sorted(found)[: 2 if spec["made_by"] == atlas_gaps.GAP_MADE_BY else None]
+
+
+def cmd_plan_gaps(args: argparse.Namespace) -> int:
+    """述べていないコードだけを調べる単位を足す（#227・#238）。前の単位と事実は変えない。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    working_run(repo, load_state(repo))
+    model = atlas_plan.load_model(repo)
+    if args.budget_tokens < 2000 or args.min_lines < 1:
+        raise InputError("--budget-tokens は 2000 以上、--min-lines は 1 以上にしてください")
+    if not read_ledger(repo):
+        raise InputError("事実がまだありません。先にファイルごとの単位を生成してください")
+    source = snapshot_tree(repo)
+    refresh_ranges(repo, source)
+    table, presence, read = gap_table(repo, cfg, source, args.min_lines), load_presence(repo), source_reader_at(source)
+    specs = [s for _, s in unit_specs(repo)]
+    asked: dict[tuple[str, str], set[int]] = {}  # もう単位にした範囲。何度も同じ所を聞かない
+    for s in specs:
+        for x in s["sources"] if s.get("made_by") == atlas_gaps.GAP_MADE_BY else ():
+            asked.setdefault((x["path"], s.get("view", "")), set()).update(range(x["start"], x["end"] + 1))
+    todo: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    for g in table["gaps"]:
+        todo.setdefault((g["path"], g["view"]), []).append((g["start"], g["end"]))
+    for g in table["other_configs"]:
+        todo.setdefault((g["path"], g["configs"][0]), []).append((g["start"], g["end"]))
+    names, made = {s["unit"] for s in specs}, []
+    for (rel, view), ranges in sorted(todo.items()):
+        if args.include and not atlas_units.matches(rel, args.include):
+            continue
+        ranges = [r for r in ranges if not set(range(r[0], r[1] + 1)) <= asked.get((rel, view), set())]
+        text = read(rel)
+        shown = view_text(repo, view, rel, atlas_unit.SourceText(text, "", ()), presence) if view else None
+        lines = shown.lines if shown is not None else text
+        ranges = atlas_gaps.merged(atlas_gaps.widen(lines, a, b) for a, b in ranges)
+        room = args.budget_tokens - atlas_units.HEAD_ROOM_TOKENS - atlas_units.SUMMARY_TOKENS * 2
+        for part in atlas_gaps.pack(lines, ranges, room):
+            n = next(i for i in itertools.count(1) if f"gap/{rel}:{i}" not in names)
+            name = f"gap/{rel}:{n}"
+            names.add(name)
+            spec: dict = {
+                "unit": name,
+                "part": atlas_plan.partition_of(rel, model["partitions"]),
+                "type": "module",
+                "key": f"gap:{rel}:{n}",
+                "made_by": atlas_gaps.GAP_MADE_BY,
+                "prefix": [atlas_units.CONVENTIONS],
+                "prompt": atlas_gaps.GAP_PROMPT,
+                "sources": [atlas_gaps.source_range(rel, text, a, b) for a, b in part],
+                "budget_tokens": args.budget_tokens,
+            }
+            spec["depends_on"] = summaries_for(repo, spec)
+            if view:
+                spec.update(view=view, presence=view, configs=[view])
+            made.append(spec)
+    bad = [s["unit"] for s in made if not UNIT_RE.match(s["unit"])]
+    if bad:
+        raise InputError(f"単位の名前に使えない文字を含むパスがあります: {', '.join(bad[:5])}（--include で絞る）")
+    for spec in made:
+        place_unit(repo, spec, atlas_gaps.GAP_PROMPT, atlas_gaps.DEFAULT_GAP_PROMPT)
+    print(
+        f"gaps {len(table['gaps'])}・ほかの構成だけで通る所 {len(table['other_configs'])}"
+        f" → 足した単位 {len(made)}（units order で順を出し、ask・verify で動かす）"
+    )
+    return sync_units(repo, model)
+
+
+SOURCE_RANGE_RE = re.compile(r"(.+?)(?::(\d+)-(\d+))?")
+
+
+def cmd_plan_mechanism(args: argparse.Namespace) -> int:
+    """複数のファイルにまたがる仕組みを、問いとファイルの範囲から 1 つの単位にする（#233）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    branch = working_run(repo, load_state(repo))
+    model = atlas_plan.load_model(repo)
+    name = f"mech/{args.name}"
+    if not NAME_RE.match(args.name):
+        raise InputError(f"仕組みの名前は英小文字・数字・ハイフンにしてください: {args.name}")
+    if not args.question.strip():
+        raise InputError("--question に、この仕組みについて知りたいことを書いてください")
+    old = [(p, s) for p, s in unit_specs(repo) if s["unit"] == name]
+    if old and not args.force:
+        raise InputError(f"単位 {name} はもうあります（書き直すなら --force）")
+    if not args.view and len(lock_configs(repo)) > 1:
+        raise InputError("構成が複数あります。読む構成ビューを --view で指定してください")
+    source = source_export(repo, run_snapshot(repo, branch) or source_snapshot(repo.parent))
+    root = unit_view_root(repo, {"view": args.view}, source)
+    read, sources = source_reader_at(source), []
+    for given in args.source:
+        m = SOURCE_RANGE_RE.fullmatch(given)
+        rel = atlas_unit.norm_path(m.group(1))
+        lines = read(rel) if ".." not in Path(rel).parts else None
+        if lines is None or not (root / rel).is_file():
+            raise InputError(f"ファイルがありません（構成 {args.view or '—'}）: {rel}")
+        a, b = (int(m.group(2)), int(m.group(3))) if m.group(2) else (1, len(lines))
+        if not 1 <= a <= b <= len(lines):
+            raise InputError(f"範囲が正しくありません: {given}（{len(lines)} 行のファイル）")
+        sources.append(atlas_gaps.source_range(rel, lines, a, b))
+    if args.view:
+        require_in_view_scope(repo, args.view, [s["path"] for s in sources])
+    first = sources[0]["path"]
+    spec: dict = {
+        "unit": name,
+        "part": args.part or atlas_plan.partition_of(first, model["partitions"]),
+        "type": "mechanism",
+        "key": f"mechanism:{args.name}",
+        "made_by": atlas_gaps.MECHANISM_MADE_BY,
+        "question": " ".join(args.question.split()),
+        "prefix": [atlas_units.CONVENTIONS],
+        "prompt": atlas_gaps.MECHANISM_PROMPT,
+        "sources": sources,
+        "depends_on": sorted({u for s in sources for u in readers_of(repo, s["path"], [(s["start"], s["end"])])}),
+        "budget_tokens": args.budget_tokens,
+    }
+    if args.view:
+        spec.update(view=args.view, presence=args.view, configs=[args.view])
+    if not NAME_RE.match(spec["part"]):
+        raise InputError(f"区画の名前が使えません: {spec['part']}")
+    summaries = min(args.budget_tokens // 2, atlas_units.SUMMARY_TOKENS * len(spec["depends_on"]))
+    room = args.budget_tokens - atlas_units.HEAD_ROOM_TOKENS - summaries
+    skipped = atlas_unit.load_skipped(spec, root)
+    sizes = [sum(atlas_unit.approx_tokens(x + "\n") for x in atlas_unit.excerpt(root, s, skipped)) for s in sources]
+    if sum(sizes) > room:  # 切り詰めると、仕組みの後ろの段階が黙って抜ける
+        rows = "\n".join(f"  {s['path']}:{s['start']}-{s['end']} 約 {n}" for s, n in zip(sources, sizes, strict=True))
+        raise InputError(
+            f"本文の上限に収まりません（約 {sum(sizes)} トークン・使えるのは {room}）。"
+            f"範囲（パス:開始-終了）で絞るか --budget-tokens を上げてください:\n{rows}"
+        )
+    if old:
+        spec = atlas_units.carry_over(spec, old[0][1])
+    place_unit(repo, spec, atlas_gaps.MECHANISM_PROMPT, atlas_gaps.DEFAULT_MECHANISM_PROMPT)
+    print(f"unit {name}（{len(sources)} か所・約 {sum(sizes)} トークン）")
     return sync_units(repo, model)
 
 
@@ -6507,6 +6867,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     un = sub.add_parser("units", help="単位の進み具合")
     uns = un.add_subparsers(dest="units_cmd", required=True)
+    ug = with_repo(uns.add_parser("gaps", help="どの事実も根拠にしていないコードを数える（LLM は使わない。#227）"))
+    ug.add_argument("--min-lines", type=int, default=atlas_gaps.MIN_LINES, help="コードが何行続いたら数えるか")
+    ug.add_argument("--json", action="store_true", help="JSON で出す")
+    ug.set_defaults(func=cmd_units_gaps)
     up = with_repo(uns.add_parser("pending", help="計画した単位のうち、終わっていないもの"))
     up.add_argument("--plan", required=True, help="単位の名前を 1 行に 1 つ書いたファイルか、単位の定義のフォルダ")
     up.set_defaults(func=cmd_units_pending)
@@ -6586,7 +6950,27 @@ def build_parser() -> argparse.ArgumentParser:
     pu.add_argument("--graph", help="graph.json（依存を #include でなくコードグラフの辺から取る）")
     pu.add_argument("--budget-tokens", type=int, default=atlas_unit.DEFAULT_BUDGET_TOKENS, help="1 単位の本文の上限")
     pu.add_argument("--force", action="store_true", help="同じ名前の、人が書いた定義も置き換える")
+    pu.add_argument(
+        "--group-lines",
+        type=int,
+        default=0,
+        help="同じ場所・同じ名前のヘッダと実装を、合わせてこの行数までなら 1 単位にする（既定: まとめない。#234）",
+    )
     pu.set_defaults(func=cmd_plan_units)
+    pg = with_repo(pls.add_parser("gaps", help="どの事実も根拠にしていないコードだけを調べる単位を足す（#227）"))
+    pg.add_argument("--min-lines", type=int, default=atlas_gaps.MIN_LINES, help="コードが何行続いたら数えるか")
+    pg.add_argument("--include", action="append", default=[], help="単位を足すファイルの glob（既定: すべて）")
+    pg.add_argument("--budget-tokens", type=int, default=atlas_unit.DEFAULT_BUDGET_TOKENS, help="1 単位の本文の上限")
+    pg.set_defaults(func=cmd_plan_gaps)
+    pc = with_repo(pls.add_parser("mechanism", help="複数のファイルにまたがる仕組みの単位を作る（#233）"))
+    pc.add_argument("name", help="仕組みの名前（英小文字・数字・ハイフン）")
+    pc.add_argument("--question", required=True, help="知りたいこと（1〜2 文）")
+    pc.add_argument("--source", action="append", required=True, help="パス か パス:開始-終了（繰り返す。読む順）")
+    pc.add_argument("--view", default="", help="読む構成ビュー")
+    pc.add_argument("--part", default="", help="区画（既定: 最初のファイルの区画）")
+    pc.add_argument("--budget-tokens", type=int, default=atlas_unit.DEFAULT_BUDGET_TOKENS, help="本文の上限")
+    pc.add_argument("--force", action="store_true", help="同じ名前の仕組みを書き直す")
+    pc.set_defaults(func=cmd_plan_mechanism)
     with_repo(pls.add_parser("sync-units", help="単位の一覧を 01-plan/units に合わせる")).set_defaults(
         func=cmd_plan_sync_units
     )

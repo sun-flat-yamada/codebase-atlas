@@ -11404,6 +11404,20 @@ printf 'install(FILES inc/t.hpp DESTINATION ${INC_DIR})\ninstall(FILES inc/u.h\n
 cc_eq "置き場の変数（DESTINATION より後ろ）を、決められないヘッダと知らせない" "$(bash "$_ccg" list-surface "$CC/tpl" 2>&1 >/dev/null)" ""
 printf 'set(T TYPE ) install(FILES inc/t.hpp DESTINATION ${D}) install(FILES\n  inc/u.h DESTINATION ${D})\n' > "$CC/tpl/CMakeLists.txt"
 cc_eq "1 行に並んだ install(FILES …) のヘッダを全部読む" "$(bash "$_ccg" public-headers "$CC/tpl" 2>&1 | tr '\n' ' ')" './inc/t.hpp ./inc/u.h '
+# install(DIRECTORY …) で配る題材（#236）
+mkdir -p "$CC/dirs/inc/internal/x" "$CC/dirs/inc/a" "$CC/dirs/src"
+for _h in inc/t.h inc/a/u.hpp inc/a/u_impl.h inc/internal/x/v.h src/no.h; do printf 'int f(void);\n' > "$CC/dirs/$_h"; done
+printf 'install(DIRECTORY inc/\n  DESTINATION ${D} FILES_MATCHING PATTERN "*.h" PATTERN internal EXCLUDE)\n' > "$CC/dirs/CMakeLists.txt"
+cc_eq "install(DIRECTORY …) の PATTERN と EXCLUDE に従う" "$(bash "$_ccg" public-headers "$CC/dirs" 2>&1 | tr '\n' ' ')" './inc/a/u_impl.h ./inc/t.h '
+printf 'install(DIRECTORY "${PROJECT_SOURCE_DIR}/inc" TYPE INCLUDE REGEX "_impl" EXCLUDE PATTERN internal EXCLUDE)\ninstall(DIRECTORY ${GEN}/x DESTINATION y)\n' > "$CC/dirs/CMakeLists.txt"
+cc_eq "install(DIRECTORY …) の全部のヘッダから REGEX の除外を引く" "$(bash "$_ccg" public-headers "$CC/dirs" 2>/dev/null | tr '\n' ' ')" './inc/a/u.hpp ./inc/t.h '
+mkdir -p "$CC/dirs/build"; cp "$CC/dirs/inc/t.h" "$CC/dirs/build/"
+printf '%s\n' 'install(DIRECTORY . DESTINATION x FILES_MATCHING REGEX "\\.h$" PATTERN internal EXCLUDE)' > "$CC/dirs/CMakeLists.txt"
+cc_eq "install(DIRECTORY …) は CMake の書き方の REGEX を読み、SCAN_EXCLUDE とビルドの置き場を除く" "$(SCAN_EXCLUDE='src/' bash "$_ccg" public-headers "$CC/dirs" 2>&1 | tr '\n' ' ')" './inc/a/u_impl.h ./inc/t.h '
+printf 'install(DIRECTORY inc DESTINATION x FILES_MATCHING PATTERN "*.md")\ninstall(DIRECTORY ${GEN}/x DESTINATION y)\n' > "$CC/dirs/CMakeLists.txt"
+cc_has "条件に合うヘッダの無い install(DIRECTORY …) を知らせる" "$(bash "$_ccg" public-headers "$CC/dirs" 2>&1 >/dev/null)" '合うヘッダが無い'
+cc_has "決められない install(DIRECTORY …) を知らせる" "$(bash "$_ccg" public-headers "$CC/dirs" 2>&1 >/dev/null)" 'DIRECTORY .*GEN'
+rm -rf "$CC/dirs"  # 下の playbook ごとの検査（$CC 全体を走査する）に混ぜない
 # C++ のクラスの公開メンバと、設定の構造体（落とし穴 17・18。#34 の RocksDB の S0 で 0 件だった）
 cat > "$CC/tpl/inc/u.h" <<'EOF'
 class Db {

@@ -1,0 +1,27 @@
+{
+ "note": "2026-12-22 の結果の見直し（docs/evaluations/2026-12-22-results-review.md）で、根拠のコードと照らした事実。",
+ "method": "Python の random.seed(1) と random.sample で、kind が flow・invariant で、高影響でなく、「コメント」を含まない事実から 20 件",
+ "facts": [
+  "F-include-rocksdb-2b9312f92b",
+  "F-root-e8694d98f8",
+  "F-db-db-impl-8ea4311612",
+  "F-root-0ea1ac17f3",
+  "F-include-rocksdb-081f0b3015",
+  "F-root-b78189c398",
+  "F-root-91c7d60c80",
+  "F-root-9fc2c5cc32",
+  "F-root-6077898cc5",
+  "F-include-rocksdb-c2114a9fc6",
+  "F-db-db-impl-d01d9ad594",
+  "F-root-b0d4703b30",
+  "F-db-db-impl-54851d87a7",
+  "F-root-661ae46ab6",
+  "F-root-85e1203d05",
+  "F-db-db-impl-04607c940b",
+  "F-root-90d8b08c24",
+  "F-root-17a1a2a5f9",
+  "F-include-rocksdb-f1ecd0b37d",
+  "F-root-fae184ddc5"
+ ],
+ "wrong": {}
+}

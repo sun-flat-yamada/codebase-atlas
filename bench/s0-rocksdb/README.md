@@ -50,4 +50,6 @@ bash playbooks/c-cpp/gate-snippets.sh list-surface $SNAP > surface.tsv   # PUBLI
 python3 -I bench/s0-rocksdb/score.py "$WORK/target" "$WORK/answer-key" $SNAP --surface surface.tsv --candidates cand.md --json score.json
 ```
 
-採点の軸は `score.py` の冒頭にある。要点（P）は語の一致だけでは決めない。`--candidates` が並べた事実を読んで、人が合否を付ける。
+採点の軸は `score.py` の冒頭にある。要点（P）は語の一致だけでは決めない。`--candidates` が並べた事実を読んで、人が合否を付け、
+`grades.json` の形（判定と、使った事実の ID）に残して `--grades` で集計する。抜き取りは `--sample <件数> --seed <種>` で選ぶ。
+`grades.json`・`review-sample.json` は S0 の記録。

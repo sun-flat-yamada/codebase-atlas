@@ -487,6 +487,8 @@ def build_body(spec: dict, source_root: Path, dep_summaries: dict[str, dict]) ->
             if approx_tokens(line) > room:
                 line = line.encode("utf-8")[: room * 4].decode("utf-8", "ignore") + "…"
             head.append(line)
+    if spec.get("question"):
+        head.append(f"## この単位の問い\n\n{spec['question']}")
     if spec.get("must_name"):
         head.append(
             "## 必ず述べる名前（どれも省略せずに主張の文に書く）\n\n" + "\n".join(f"- {n}" for n in spec["must_name"])
@@ -931,6 +933,25 @@ def previous_output(output: dict | None) -> str:
         + json.dumps(output, ensure_ascii=False, indent=1)
         + "\n"
     )
+
+
+def output_to_extend(output: dict | None) -> str:
+    """人が作り直すと決めた単位に、前の出力を見せる（#232）。見せないと、前にだけあった正しい事実が黙って消える。"""
+    if not output:
+        return ""
+    return (
+        "\n\n## 前の出力\n\n根拠のコードは前と同じ。コードと合っている主張は、文も根拠も変えずに残し、"
+        "足りない分を足す。コードと合わない主張は直すか消す。\n\n"
+        + json.dumps(output, ensure_ascii=False, indent=1)
+        + "\n"
+    )
+
+
+def with_includes(output: dict, spec: dict) -> dict:
+    """計画のときに解決した #include の先を、関係に足す（#231。生成役が選んだものだけでは半分しか残らない）。"""
+    have = {norm_path(r["target"]) for r in output.get("relations", []) if "include" in str(r["kind"]).lower()}
+    more = [{"target": t, "kind": "includes"} for t in spec.get("includes", []) if t not in have]
+    return {**output, "relations": [*output.get("relations", []), *more]} if more else output
 
 
 def previous_rejection(error: str) -> str:

@@ -21,7 +21,7 @@
 #   mod-cc                → compile_commands.json に翻訳単位を持つターゲットの数（経路B。CMake の生成物の置き場から読む）
 #   mod-diff              → ターゲットの 2 経路（ビルドの定義 / compile_commands.json）の名前の差分
 #   list-tu               → compile_commands.json の翻訳単位のファイル（重複を除く。断面からの相対）
-#   public-headers        → 公開ヘッダと判定したファイル（PUBLIC_HEADERS か、CMake の install(FILES …)）
+#   public-headers        → 公開ヘッダと判定したファイル（PUBLIC_HEADERS か、CMake の install(FILES …)・install(DIRECTORY …)）
 #   stack                 → ビルドの仕組み・言語・ファイル数（Phase 0 の確認用）
 #   scope                 → ディレクトリごとの C・C++ のファイル数（同梱ライブラリ・生成物を見つけて SCAN_EXCLUDE を決める）
 #   idents-function | idents-target | idents-table → 識別子の抽出（G-IDENT 用。出典の綴りで出す）
@@ -29,7 +29,7 @@
 # 環境変数（未設定なら生成先の 00-ingestion/gate-config.env の同名の行を読む。Phase 4 の再実行で付け忘れないように。
 # 調査ワークフローでは atlas.config.env の PLAYBOOK_<名前> で渡す）:
 #   SCAN_EXCLUDE      : 走査から外すパスの POSIX ERE（`./` 始まりの相対パスに当てる。例: '^\./(third_party|vendor)/'）
-#   PUBLIC_HEADERS    : 公開ヘッダのパスの POSIX ERE（未設定なら CMake の install(FILES …) に書かれたヘッダ。
+#   PUBLIC_HEADERS    : 公開ヘッダのパスの POSIX ERE（未設定なら CMake の install(FILES …)・install(DIRECTORY …) が配るヘッダ。
 #                       それも無ければ '^\./include/'）
 #   EXPORT_MACRO      : 公開の印のマクロ名（例: MYLIB_API・mi_decl_export）。未設定なら ep-export は unknown
 #   OPTION_ENUM       : 設定項目を並べた列挙型のタグ（空白区切り。例: mi_option_e）。未設定なら list-surface は option を出さない
@@ -442,12 +442,80 @@ members_of() {
     END { for (w in want) if (w != "*" && !(w in hit)) print N " の " w " の公開メンバが、公開ヘッダに見つかりません（名前空間は付けない。入れ子は Outer::Inner）" > "/dev/stderr" }' "$TMPD/members"
 }
 
-# 公開ヘッダ: PUBLIC_HEADERS（ERE）→ CMake の install(FILES …) に書かれたヘッダ → ./include/ の順に決める。
+# install(DIRECTORY …) が配るヘッダ: $1 = CMake のファイル、$2 = その場所（#236。フォルダごと配る題材で、分母が空になっていた）
+# FILES_MATCHING・PATTERN・REGEX・EXCLUDE を CMake と同じ意味で見る（PATTERN は名前全体、REGEX はパスの一部）。
+installed_dirs() {
+  tr -d '\r' < "$1" | sed 's/#.*//' | awk '
+    { all = all $0 " " }
+    END {
+      while (match(all, /install[ \t]*\([ \t]*DIRECTORY[ \t]/)) {
+        all = substr(all, RSTART + RLENGTH); depth = 1
+        for (i = 1; i <= length(all) && depth > 0; i++) {
+          c = substr(all, i, 1); if (c == "(") depth++; else if (c == ")") depth--
+        }
+        s = substr(all, 1, i - 2); all = substr(all, i); gsub(/"/, "", s)
+        q = split(s, e, /\\\\/); s = e[1]; for (k = 2; k <= q; k++) s = s "\\" e[k]  # CMake の文字列の \\ は \ のこと
+        n = split(s, a, /[ \t]+/); dirs = 1; only = 0; rules = ""; list = ""
+        for (k = 1; k <= n; k++) {
+          t = a[k]; if (t == "") continue
+          if (t == "FILES_MATCHING") { only = 1; dirs = 0 }
+          else if ((t == "PATTERN" || t == "REGEX") && k < n) {
+            dirs = 0; kind = t; v = a[++k]; drop = (a[k + 1] == "EXCLUDE"); if (drop) k++
+            rules = rules "\t" (drop ? "-" : "+") (kind == "REGEX" ? "r" : "p") v
+          }
+          else if (t ~ /^(DESTINATION|TYPE|FILE_PERMISSIONS|DIRECTORY_PERMISSIONS|USE_SOURCE_PERMISSIONS|OPTIONAL|MESSAGE_NEVER|CONFIGURATIONS|COMPONENT|EXCLUDE_FROM_ALL)$/) dirs = 0
+          else if (dirs) list = list "\n" t
+        }
+        m = split(list, b, "\n")
+        for (k = 1; k <= m; k++) if (b[k] != "") print b[k] "\t" only rules
+      }
+    }' | while IFS= read -r row; do
+      h="${row%%"$TAB"*}"; rules="${row#*"$TAB"}"; base="$2"
+      for v in CMAKE_CURRENT_SOURCE_DIR CMAKE_CURRENT_LIST_DIR; do h="${h/#\$\{$v\}/.}"; done
+      case "$h" in
+        '${CMAKE_SOURCE_DIR}'*|'${PROJECT_SOURCE_DIR}'*|'${'*'_SOURCE_DIR}'*) r=".${h#*\}}"; [ -d "./$r" ] && h="$r" && base=. ;;
+      esac
+      case "$h" in *'$'*) echo "公開ヘッダを決められません（変数を展開できない）: $1: install(DIRECTORY ${h})（PUBLIC_HEADERS で指定する）" >&2; continue ;; esac
+      [ -d "$base/$h" ] || continue
+      find "$base/$h" -type f \( -name '*.h' -o -name '*.hh' -o -name '*.hpp' -o -name '*.hxx' \) -print \
+        | RULES="$rules" TOP="${base%/}/${h%/}" awk '
+          # シェルの glob を、名前全体に合う ERE にする
+          function glob(g,   i, c, r) {
+            r = ""
+            for (i = 1; i <= length(g); i++) {
+              c = substr(g, i, 1)
+              if (c == "*") r = r "[^/]*"; else if (c == "?") r = r "[^/]"
+              else if (c ~ /[][A-Za-z0-9_\/-]/) r = r c; else r = r "[" c "]"
+            }
+            return "/" r "$"
+          }
+          # 途中のフォルダにも合う除外は、その下を全部落とす（CMake はそこへ降りない）
+          function hit(p, rule,   q) {
+            if (substr(rule, 2, 1) == "r") return p ~ substr(rule, 3)
+            q = glob(substr(rule, 3)); if (p ~ q) return 1
+            if (substr(rule, 1, 1) != "-") return 0
+            while (match(p, /\/[^\/]*$/) && RSTART - 1 > length(TOP)) { p = substr(p, 1, RSTART - 1); if (p ~ q) return 1 }
+            return 0
+          }
+          BEGIN { n = split(ENVIRON["RULES"], r, "\t"); TOP = ENVIRON["TOP"]; gsub(/\/\/+/, "/", TOP) }
+          { gsub(/\/\/+/, "/"); keep = !r[1]
+            for (k = 2; k <= n; k++) if (substr(r[k], 1, 1) == "+" && hit($0, r[k])) keep = 1
+            for (k = 2; k <= n; k++) if (substr(r[k], 1, 1) == "-" && hit($0, r[k])) keep = 0
+            if (keep) { print; some = 1 } }
+          END { if (NR && !some) print "公開ヘッダを決められません（条件に合うヘッダが無い）: install(DIRECTORY " TOP ")（PUBLIC_HEADERS で指定する）" > "/dev/stderr" }'
+    done
+}
+TAB="$(printf '\t')"
+# パスの途中の ./ と ../ をたたむ
+tidy_paths() { sed -e 's|/\./|/|g' -e 's|^\./\./|./|' -e ':a' -e 's|/[^/.][^/]*/\.\./|/|' -e 'ta'; }
+
+# 公開ヘッダ: PUBLIC_HEADERS（ERE）→ CMake の install(FILES …)・install(DIRECTORY …) が配るヘッダ → ./include/ の順に決める。
 public_headers() {
   if [ -n "$PUBLIC_HEADERS" ]; then
     list_files headers | grep -E -- "$PUBLIC_HEADERS" || true
     return
   fi
+  list_files headers > "$TMPD/heads"
   # 断面のルートを指す変数だけを展開する。ほかの変数（生成したヘッダの置き場など）は決められないので、落とさずに標準エラーで知らせる
   cmake_files | while IFS= read -r cf; do
     d="$(dirname -- "$cf")"
@@ -476,7 +544,9 @@ public_headers() {
           case "$h" in *'$'*) echo "公開ヘッダを決められません（変数を展開できない）: $cf: ${h}（PUBLIC_HEADERS で指定する）" >&2; continue ;; esac
           [ -f "$d/$h" ] && echo "$d/$h"
         done
-  done | sed -e 's|/\./|/|g' -e 's|^\./\./|./|' -e ':a' -e 's|/[^/.][^/]*/\.\./|/|' -e 'ta' | sort -u > "$TMPD/pub"
+    # フォルダごと配るものは、SCAN_EXCLUDE とビルドの置き場を除いた断面のヘッダに限る
+    installed_dirs "$cf" "$d" | tidy_paths | awk -v H="$TMPD/heads" 'FILENAME == H { a[$0] = 1; next } $0 in a' "$TMPD/heads" -
+  done | tidy_paths | sort -u > "$TMPD/pub"
   if [ -s "$TMPD/pub" ]; then cat "$TMPD/pub"; else list_files headers | grep -E '^\./include/' || true; fi
 }
 

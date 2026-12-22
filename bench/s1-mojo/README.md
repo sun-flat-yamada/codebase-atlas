@@ -59,4 +59,5 @@ bash $ATLAS/playbooks/c-cpp/gate-snippets.sh list-surface $SNAP > surface.tsv   
 python3 -I $ATLAS/bench/s1-mojo/score.py "$WORK/target" "$WORK/answer-key" $SNAP --surface surface.tsv --candidates cand.md --json score.json
 ```
 
-要点（P）は語の一致だけでは決めない。`--candidates` が並べた事実を読んで合否を付ける。
+要点（P）は語の一致だけでは決めない。`--candidates` が並べた事実を読んで、`grades.json` の形（判定と、使った事実の ID）に残し、
+`--grades` で集計する。抜き取りは `--sample <件数> --seed <種>` で選ぶ。`grades.json`・`review-sample.json` は S1 の記録。

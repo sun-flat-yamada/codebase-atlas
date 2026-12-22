@@ -24,7 +24,7 @@ import re
 import atlas_review
 import atlas_unit
 
-GENERATOR = "atlas_deliver/2"  # 投影の書き方を変えたら上げる
+GENERATOR = "atlas_deliver/3"  # 投影の書き方を変えたら上げる
 DELIVER_DIR = "deliverables"
 CURRENT = "current"
 UNKNOWN = "UNKNOWN"
@@ -117,6 +117,11 @@ def cell(value: object, field: str) -> str:
     return atlas_unit.table_cell(text)
 
 
+def shown(record: dict, field: str) -> object:
+    """欄の値。構成の条件は、根拠の行が同じに通る構成（applies）が分かればそれを書く（#228）。"""
+    return record.get(field) if field != "presence" else record.get("applies") or record.get("presence")
+
+
 def render_table(ch: dict, records: list[dict]) -> str:
     cols = [tuple(c) for c in ch["columns"]]
     if not any(f == "state" for _, f in cols):
@@ -125,7 +130,7 @@ def render_table(ch: dict, records: list[dict]) -> str:
     key = "type" if ch["source"] == "items" else "kind"
     mine = [r for r in records if not wanted or r.get(key) in wanted]
     lines = ["| " + " | ".join(h for h, _ in cols) + " |", "|" + "---|" * len(cols)]
-    lines += ["| " + " | ".join(cell(r.get(f), f) for _, f in cols) + " |" for r in mine]
+    lines += ["| " + " | ".join(cell(shown(r, f), f) for _, f in cols) + " |" for r in mine]
     if not mine:
         lines.append("| " + " | ".join(["（該当なし）", *[""] * (len(cols) - 1)]) + " |")
     return "\n".join(lines)

@@ -83,7 +83,7 @@ COMPILE_COMMANDS=build/<構成名> bash 03-audit/gate-snippets.sh list-tu <src> 
 関数がある。片方だけで数えると、呼べるのに仕様に無い関数か、呼べないのに仕様にある関数が出る。
 
 ### ルール
-1. **経路A**: 公開ヘッダ（`PUBLIC_HEADERS`、未設定なら CMake の `install(FILES …)` のヘッダ）のファイルの外側の段の関数の宣言・定義の名前。
+1. **経路A**: 公開ヘッダ（`PUBLIC_HEADERS`、未設定なら CMake の `install(FILES …)`・`install(DIRECTORY …)` のヘッダ）のファイルの外側の段の関数の宣言・定義の名前。
 2. **経路B**: 断面全体で、公開の印（`EXPORT_MACRO`）を含む宣言の名前。
 3. **経路A のみ**はインライン関数（ヘッダだけで完結する API）・C++ の演算子・印の付け忘れ。**経路B のみ**は内部のヘッダや `.c` にある公開の関数
    （テスト用・プラットフォームの入口・`malloc` の置き換え）。どちらも 1 件ずつ説明し、仕様に入れるかを ADR で決める。
