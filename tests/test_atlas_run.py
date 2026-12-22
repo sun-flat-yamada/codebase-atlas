@@ -344,6 +344,15 @@ class MainlineTest(RunnerCase):
         self.assertEqual(subject, f"atlas: milestone {explore}")
         self.assertEqual(self.r("check-mainline")[0], 0)
 
+    def test_the_message_says_where_to_change_the_settings(self):
+        self.init()
+        self.commit(atlas_run.LOCK_FILE, "{}")
+        self.assertEqual(self.r("finish")[0], 0)
+        self.commit(atlas_run.CONFIG_FILE, (self.repo / atlas_run.CONFIG_FILE).read_text("utf-8") + "\n# x\n")
+        rc, out, _ = self.r("check-mainline")
+        self.assertEqual(rc, 1)
+        self.assertIn("設定は解析用ブランチで変えて", out)
+
     def test_direct_commit_on_mainline_is_detected(self):
         self.init()
         self.commit(atlas_run.LOCK_FILE, "{}")
