@@ -21,8 +21,8 @@ TypeScript のビルド時定数（#145）は `ts-build` で同じ形の正本�
 - **ヘッダは、それを読む翻訳単位すべてで通らない行だけを空白にする。** 翻訳単位で食い違う行は `include-variance.json`。
 - **構文木は作らせない。** 前処理の判定に要らないので、中身を読み飛ばす包み（scan_wrapper）越しに読ませる。
   失敗したら、包まずに動かし直した結果を使う。
-- **`--include` の範囲の結果は、全部を動かしたときと同じ。** 範囲のファイルを読みうる翻訳単位を、字句の `#include` から
-  多めに選んで動かす。範囲の外のファイルのことは何も言わない（`scope.json`・`presence.json` の `scope`）。
+- **`--include` の範囲の通らない行は、全部を動かしたときと同じ。** 範囲のファイルを読みうる翻訳単位を、
+  字句の `#include` から多めに選んで動かす。範囲の外のファイルのことは何も言わない（`scope.json`・`presence.json` の `scope`）。
 - 生成ヘッダが無いと `#include` の解決に失敗する。先に作っておく（CMake の生成ターゲット・Kconfig の `make prepare`。
   docs/analysis-devcontainer.md）。
 """
@@ -36,6 +36,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -55,7 +56,12 @@ DROP_WITH_VALUE = frozenset("-o -MF -MT -MQ -Xclang".split())
 DROP_FLAGS = frozenset("-c -M -MM -MD -MMD -MG -MP -S -E".split())
 RANGE_RE = re.compile(r'^\s*Range: \["(.+):(\d+):\d+", "(.+):(\d+):\d+"\]')
 LOC_RE = re.compile(r'^\s*Loc: "(.+):\d+:\d+"')
-GENERATED_EXTS = SOURCE_EXTS | frozenset(".inc .def .gen .td".split())  # ビルドの置き場でたどるもの
+# #if を持ち、#include で読まれうるもの（unbuilt には SOURCE_EXTS だけを載せるが、範囲の中の結果にはこれも入れる）
+READ_EXTS = SOURCE_EXTS | frozenset(".inc .def .gen .td .tbl .x .s .cppm .ixx .cu .cuh .cl .hip".split())
+WRAP_TIMEOUT = 120  # 秒。包んだ実行がこれを超えたら（ふつうは 1 秒未満）、包まずに動かし直す
+# 包むと結果が変わるもの: 主ファイルと #include の段数を見るマクロと、モジュール（import は括弧の中では効かない）
+WRAP_MACROS_RE = re.compile(rb"__(?:INCLUDE_LEVEL|BASE_FILE)__")
+WRAP_FLAGS_RE = re.compile(r"-f(?:no-)?(?:cxx-|implicit-|prebuilt-)?modules?\b|@|--config")
 DIRECTIVE_RE = re.compile(r"^\s*#")
 
 
@@ -90,26 +96,33 @@ def run_tu(entry: dict, work: Path | None = None) -> dict:
     work（一時フォルダ）があれば、構文木を作らせない包み越しに読む。失敗したら、包まずに動かし直した結果を正とする。
     """
     src = os.path.normpath(os.path.join(entry["directory"], entry["file"]))
-    wrapper = scan_wrapper(src, work) if work is not None else None
+    wrapper = scan_wrapper(entry, src, work) if work is not None else None
     if wrapper is not None:
-        result = trace(entry, src, str(wrapper), ["-w"])
-        if result["exit"] == 0 and src in result["entered"]:
+        result = trace(entry, src, str(wrapper), ["-w"], WRAP_TIMEOUT)
+        if result["exit"] == 0 and src in result["entered"] and not any(map(sees_main_file, result["entered"])):
             return result
     return trace(entry, src, src, [])
 
 
-def scan_wrapper(src: str, work: Path) -> Path | None:
+@functools.cache  # 同じヘッダを、多くの翻訳単位が読む
+def sees_main_file(path: str) -> bool:
+    """主ファイルや #include の段数を見るマクロを使うか（読めなければ、使うとする）。"""
+    try:
+        return bool(WRAP_MACROS_RE.search(Path(path).read_bytes()))
+    except OSError:
+        return True
+
+
+def scan_wrapper(entry: dict, src: str, work: Path) -> Path | None:
     """src を、知らない属性の引数として読ませるファイル。引数は括弧の対応だけを見て読み飛ばされ、前処理だけが走る。
 
     pp-trace は構文木まで作り、C++ では時間の大半がそこに掛かる（#34 の RocksDB で 1 翻訳単位 3.6 秒が 0.2 秒になる）。
-    包むと主ファイルが変わるので、それを見るマクロを使うファイルは包まない。
+    包むと主ファイルが変わるので、それを見るマクロを使うものと、モジュールを使うものは包まない。
     """
-    try:
-        data = Path(src).read_bytes()
-    except OSError:
+    path, flags = Path(src).as_posix(), entry_argv(entry)
+    if '"' in path or "\n" in path or sees_main_file(src):
         return None
-    path = Path(src).as_posix()
-    if '"' in path or "\n" in path or b"__INCLUDE_LEVEL__" in data or b"__BASE_FILE__" in data:
+    if any(WRAP_FLAGS_RE.match(a) or WRAP_MACROS_RE.search(os.fsencode(a)) for a in flags):
         return None
     fd, name = tempfile.mkstemp(suffix=Path(src).suffix, dir=work)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -117,12 +130,16 @@ def scan_wrapper(src: str, work: Path) -> Path | None:
     return Path(name)
 
 
-def trace(entry: dict, src: str, main_file: str, extra: list[str]) -> dict:
+def trace(entry: dict, src: str, main_file: str, extra: list[str], timeout: int | None = None) -> dict:
     """pp-trace を 1 回動かして出力を読む。main_file は src か、src を読む包み。"""
     pp = shlex.split(os.environ.get(PP_TRACE_ENV, "pp-trace"))
     argv = [*pp, "--callbacks=FileChanged,SourceRangeSkipped", main_file, "--", *entry_argv(entry), *extra]
     try:
-        proc = subprocess.run(argv, cwd=entry["directory"], capture_output=True, text=True, errors="replace")
+        proc = subprocess.run(
+            argv, cwd=entry["directory"], capture_output=True, text=True, errors="replace", timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        return {"tu": src, "exit": 124, "reason": f"{timeout} 秒で終わらない", "skipped": [], "entered": {}}
     except FileNotFoundError as e:
         raise ViewError(f"pp-trace が見つかりません（{PP_TRACE_ENV} で指定できます）: {pp[0]}") from e
     skipped: list[tuple[str, int, int]] = []
@@ -180,12 +197,15 @@ def rel_to(root: Path, path: str) -> str | None:
 
 
 INCLUDE_ARG_RE = re.compile(
-    r"^[ \t]*(?:/\*.*?\*/[ \t]*)*(?:#|%:)[ \t]*(include_next|include|import)\b[ \t]*(?:/\*.*?\*/[ \t]*)*"
+    r"^(?:[^\n]*\*/)?[ \t]*(?:#|%:)[ \t]*(?:/\*.*?\*/[ \t]*)*(include_next|include|import)\b[ \t]*(?:/\*.*?\*/[ \t]*)*"
     r'(?:"([^"\n]+)"|<([^>\n]+)>|(\S.*))',
     re.MULTILINE,
 )
-CONDITION_RE = re.compile(r"^\s*(?:/\*.*?\*/\s*)*(?:#|%:)\s*(\w+)\s*(.*)")
+CONDITION_RE = re.compile(r"^(?:.*\*/)?\s*(?:#|%:)\s*(?:/\*.*?\*/\s*)*(\w+)\s*(.*)")
+GUARD_NAME_RE = re.compile(r"(?i).*(?:H|HH|HPP|HXX|INC|INL|IPP|DEF|INCLUDED|INCLUDE|GUARD)_*")
 FORCED_INCLUDES = ("-include", "-imacros", "--include", "--imacros", "/FI", "-FI")
+INCLUDE_DIRS = ("-I", "-isystem", "-iquote", "-idirafter", "-cxx-isystem", "--include-directory", "-imsvc", "/I")
+REMAPS_RE = re.compile(r"-F(?!I)|-iframework|-ivfsoverlay|.*\.hmap$")  # #include の名前と、置き場のパスを付け替えるもの
 
 
 def source_text(path: Path) -> str:
@@ -195,11 +215,15 @@ def source_text(path: Path) -> str:
     except OSError:
         return ""
     text = "\n".join(atlas_unit.inspect_source(data).lines) if b"\0" in data[:4096] else data.decode("latin-1")
-    return re.sub(r"\\\r?\n", " ", text).replace("\r\n", "\n")
+    text = text.removeprefix("\ufeff").removeprefix("\xef\xbb\xbf").replace("??=", "#").replace("??/", "\\")
+    return re.sub(r"\\[ \t]*\r?\n", "", text).replace("\r\n", "\n")
 
 
 def has_conditions(text: str) -> bool:
-    """二重に読まないための囲み（#ifndef X・#define X）のほかに、条件の枝があるか。無ければ、読まれた行はすべて通る。"""
+    """二重に読まないための囲み（#ifndef X_H・#define X_H）のほかに、条件の枝があるか。無ければ、読まれた行は全部通る。
+
+    囲みらしくない名前（#ifndef BUF_SIZE・#define BUF_SIZE 1 のような既定値）は、枝があるとする。
+    """
     found = [(m.group(1), m.group(2).split()) for x in text.split("\n") if (m := CONDITION_RE.match(x))]
     branches = [i for i, (d, _) in enumerate(found) if d.startswith(("if", "el"))]
     if not branches:
@@ -209,8 +233,31 @@ def has_conditions(text: str) -> bool:
     if first[0] == "if":
         m = re.fullmatch(r"!\s*defined\s*\(?\s*(\w+)\s*\)?.*", " ".join(rest))
         name = m.group(1) if m and "&" not in " ".join(rest) and "|" not in " ".join(rest) else ""
-    guard = branches == [0] and name and found[1][0] == "define" and found[1][1][:1] == [name]
+    guard = branches == [0] and GUARD_NAME_RE.fullmatch(name) and found[1][0] == "define" and found[1][1][:1] == [name]
     return not (guard and found[-1][0] == "endif")
+
+
+def include_dirs(entry: dict) -> list[str]:
+    """コマンドの -I などのフォルダ（絶対パス）。"""
+    out, args = [], plain_args(entry_argv(entry))
+    for i, arg in enumerate(args):
+        for flag in INCLUDE_DIRS:
+            if arg == flag:
+                out += args[i + 1 : i + 2]
+            elif arg.startswith(flag):
+                out.append(arg[len(flag) :].lstrip("="))
+    return [os.path.normpath(os.path.join(entry["directory"], d)) for d in out if d]
+
+
+def plain_args(argv: list[str]) -> list[str]:
+    """前処理へ渡すための包み（-Wp,…・-Xpreprocessor）をほどいた引数。"""
+    out: list[str] = []
+    for arg in argv:
+        if arg.startswith("-Wp,"):
+            out += arg.split(",")[1:]
+        elif arg != "-Xpreprocessor":
+            out.append(arg)
+    return out
 
 
 class Readers:
@@ -223,16 +270,30 @@ class Readers:
     def __init__(self, entries: list[dict], root: Path, files: Iterable[str]) -> None:
         self.root = root
         self.mains = [os.path.normpath(os.path.join(e["directory"], e["file"])) for e in entries]
-        paths = [str(root / f) for f in files]
-        for d in sorted({os.path.normpath(e["directory"]) for e in entries}):
-            if not Path(d).resolve().is_relative_to(root):  # 中にあるものは files に入っている
-                paths += [
-                    str(p) for p in sorted(Path(d).rglob("*")) if p.suffix.lower() in GENERATED_EXTS and p.is_file()
-                ]
-        self.real = {os.path.realpath(p) for p in paths}
+        self.remapped = any(REMAPS_RE.match(a) for e in entries for a in entry_argv(e))
+        self.dir_links: set[str] = set()  # フォルダへのリンクの名前。それを通る #include は、置き場のパスと合わない
+        self.aliased: set[str] = set()  # 別の場所のリンクからも読めるファイル
         self.by_name: dict[str, list[str]] = {}
-        for p in sorted(self.real):
-            self.by_name.setdefault(os.path.basename(p).lower(), []).append(p)
+        paths = {str(root / f) for f in files}
+        for d in outside_dirs(entries, root):
+            for p in Path(d).rglob("*"):
+                if p.is_file():
+                    paths.add(str(p))
+                elif p.is_symlink():
+                    self.dir_links.add(p.name.lower())
+        self.dir_links |= {p.name.lower() for p in root.rglob("*") if p.is_symlink() and p.is_dir()}
+        names: dict[str, set[str]] = {}
+        self.real: set[str] = set()
+        for path in paths:
+            real = os.path.realpath(path)
+            self.real.add(real)
+            for name in (path, real):
+                names.setdefault(os.path.basename(name).lower(), set()).add(real)
+            if os.path.islink(path):
+                self.aliased.add(real)
+                # リンクの場所のパスは real と合わないので、名前だけで選ぶ
+                self.dir_links.add(os.path.basename(path).lower())
+        self.by_name = {k: sorted(v) for k, v in names.items()}
         self.readers: dict[str, set[str]] = {}  # ファイル → それを #include するファイル
         self.vague: set[str] = set()  # 何を読むか決められないファイル
         seen: set[str] = set()
@@ -240,8 +301,8 @@ class Readers:
         for e, main_file in zip(entries, self.mains, strict=True):
             here = os.path.realpath(main_file)
             work.append(here)
-            for name in self.forced(entry_argv(e), here):
-                self.link(here, self.candidates(name), work)
+            for name in self.forced(plain_args(entry_argv(e)), here):
+                self.link(here, [*self.candidates(name), *existing(os.path.join(e["directory"], name))], work)
         while work:
             here = work.pop()
             if here in seen:
@@ -254,21 +315,25 @@ class Readers:
                     continue
                 near = os.path.realpath(os.path.join(os.path.dirname(here), name))
                 quoted = m.group(2) and m.group(1) != "include_next"  # "…" はまず同じ場所を見る
-                self.link(here, [near] if quoted and near in self.real else self.candidates(name), work)
+                moved = here in self.aliased or (".." in name and self.dir_links)  # 同じ場所が、リンクの側のこともある
+                if quoted and near in self.real and not moved:
+                    self.link(here, [near], work)
+                else:
+                    self.link(here, [*self.candidates(name), *existing(near)], work)
 
     def forced(self, argv: list[str], here: str) -> list[str]:
         """コマンドで先に読ませるファイル（-include）。応答ファイル（@…）は中身を見ないので、決められないとする。"""
-        out, args = [], [a for a in argv if a != "-Xclang"]
-        for i, arg in enumerate(args):
+        out = []
+        for i, arg in enumerate(argv):
             if arg in FORCED_INCLUDES:
-                out += args[i + 1 : i + 2]
+                out += argv[i + 1 : i + 2]
             elif arg.startswith("@"):
                 self.vague.add(here)
             else:
                 out += [
                     arg[len(f) :].lstrip("=")
                     for f in FORCED_INCLUDES
-                    if arg.startswith(f) and arg != f and "pch" not in arg
+                    if arg.startswith(f) and arg[len(f) : len(f) + 1] != "-"  # -include-pch・--include-directory
                 ]
         return out
 
@@ -277,6 +342,8 @@ class Readers:
         while tail.startswith("../"):
             tail = tail[3:]
         same = self.by_name.get(tail.rsplit("/", 1)[-1], [])
+        if self.remapped or self.dir_links.intersection(tail.split("/")):
+            return same
         hits = [p for p in same if p.replace(os.sep, "/").lower().endswith("/" + tail.lstrip("/"))]
         return hits or same  # パスの後ろが合わないもの（-I の付け替え・リンク）は、名前だけで
 
@@ -298,11 +365,28 @@ class Readers:
         return [i for _, i in sorted(hits)]
 
 
+def existing(path: str) -> list[str]:
+    real = os.path.realpath(path)
+    return [real] if os.path.isfile(real) else []
+
+
+def outside_dirs(entries: list[dict], root: Path) -> list[str]:
+    """断面の外の、ビルドの置き場と -I のフォルダ（入れ子は外側だけ）。生成ヘッダがここにある。"""
+    dirs = {os.path.realpath(d) for e in entries for d in (e["directory"], *include_dirs(e))}
+    out: list[str] = []
+    for d in sorted(dirs):
+        inside = any(Path(d).is_relative_to(x) for x in (*out, root))
+        if d != os.sep and not inside and os.path.isdir(d):
+            out.append(d)
+    return out
+
+
 def run_scope(entries: list[dict], root: Path, want: set[str], files: list[str], run: Callable) -> list[dict]:
     """範囲 want の結果が、全部の翻訳単位を動かしたときと同じになるだけの翻訳単位を動かす。
 
     条件の枝があるファイルは、それを読みうる翻訳単位を全部動かす（通る行が翻訳単位で違いうる）。枝の無いファイルは、
-    読まれたことが 1 回分かればよいので、近い翻訳単位から順に、見つかるまで動かす。
+    読まれたことが 1 回分かればよいので、近い翻訳単位から順に、見つかるまで動かす（ほかの翻訳単位が失敗することは
+    見ないので、全部を動かすと UNKNOWN になる「枝の無いヘッダ」を、読まれたと言うことがある）。
     """
     readers = Readers(entries, root, files)
     plain = {f for f in want if not has_conditions(source_text(root / f))}
@@ -352,7 +436,12 @@ def build(
         and not (outside is not None and p.resolve().is_relative_to(outside))  # 出力先を断面の中に置いたとき
     )
     all_sources = [f for f in files if Path(f).suffix.lower() in SOURCE_EXTS]
-    want = {f for f in all_sources if atlas_units.matches(f, include)} if include else set(all_sources)
+    mains = {rel_to(root, os.path.normpath(os.path.join(e["directory"], e["file"]))) for e in entries}
+    want = {
+        f
+        for f in (files if include else [])
+        if (Path(f).suffix.lower() in READ_EXTS or f in mains) and atlas_units.matches(f, include)
+    }
     if include and not want:
         raise ViewError(f"--include に合うソースのファイルがありません: {' '.join(include)}")
     with (
@@ -418,10 +507,14 @@ def build(
             variance[rel] = to_ranges(some)
     built = set(seen_ok)
     if include:  # 範囲の外は、読む翻訳単位を全部は動かしていないので何も言わない
-        skipped = [r for r in skipped if r["path"] in want]
-        variance = {rel: rows for rel, rows in variance.items() if rel in want}
-        built, seen_failed = built & want, seen_failed & want
-        all_sources = [p for p in all_sources if p in want]
+
+        def inside(rel: str) -> bool:
+            return atlas_units.matches(rel, include)
+
+        skipped = [r for r in skipped if inside(r["path"])]
+        variance = {rel: rows for rel, rows in variance.items() if inside(rel)}
+        built, seen_failed = set(filter(inside, built)), set(filter(inside, seen_failed))
+        all_sources = list(filter(inside, all_sources))
     out = {
         "skipped": skipped,
         "variance": variance,
@@ -457,6 +550,8 @@ def include_closure(root: Path, starts: set[str], lines_of: Callable[[str], list
 
 def write(out: Path, result: dict, source: Path, materialize: bool) -> None:
     out.mkdir(parents=True, exist_ok=True)
+    if not materialize and view_scope(out) != result.get("scope", {}).get("include", []):
+        shutil.rmtree(out / "view", ignore_errors=True)  # 違う範囲で作った写しを、いまの結果と取り違えない
 
     def dump(name: str, obj: object) -> None:
         (out / name).write_text(json.dumps(obj, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
@@ -561,7 +656,7 @@ def view_scope(base: Path) -> list[str]:
 
 def beyond_scope(scope: list[str], path: str) -> bool:
     """path が、構成ビューを作った範囲の外のソースか（通るとも通らないとも言えない）。"""
-    return bool(scope) and Path(path).suffix.lower() in SOURCE_EXTS and not atlas_units.matches(path, scope)
+    return bool(scope) and Path(path).suffix.lower() in READ_EXTS and not atlas_units.matches(path, scope)
 
 
 def overlapping(presence: dict, path: str, start: int, end: int) -> list[dict]:

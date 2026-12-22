@@ -260,15 +260,96 @@ class ScopeTest(unittest.TestCase):
         _, ran = self.build("in/v.h")
         self.assertEqual(ran, {"macro.c", "forced.c", "generated.c", "joined.c", "response.c"})
 
+    def test_unusual_spellings_of_an_include_are_followed(self):
+        cond = "#ifdef A\n#endif\n"
+        self.add("in/v.h", cond)
+        self.add("in/config-linux.h", cond)
+        self.add("in/asm-x86/foo.h", cond)
+        self.add("other/asm/foo.h", "int decoy;\n")
+        self.add("in/pch.h", cond)
+        gen = self.root / "gen"  # ビルドの置き場（directory）の外の -I
+        gen.mkdir()
+        (gen / "VFwd").write_text('#include "../src/in/v.h"\n', encoding="utf-8")
+        (gen / "config.h").symlink_to(self.src / "in/config-linux.h")
+        (self.src / "asm").symlink_to(self.src / "in/asm-x86")
+        self.add("bom.c", '\ufeff#include "in/v.h"\n')
+        self.add("comment.c", '/* a\n b */ #include "in/v.h"\n')
+        self.add("split.c", '#inc\\\nlude "in/v.h"\n')
+        self.add("trigraph.c", '??=include "in/v.h"\n')
+        self.add("forward.c", "#include <VFwd>\n", flags=(f"-I{gen}",))
+        self.add("wp.c", "int a;\n", flags=("-Wp,-include,in/v.h",))
+        self.add("xpp.c", "int a;\n", flags=("-Xpreprocessor", "-include", "-Xpreprocessor", "in/v.h"))
+        self.add("link.c", "#include <config.h>\n", flags=("-isystem", str(gen)))
+        self.add("dirlink.c", "#include <asm/foo.h>\n")
+        self.add("pch.c", "int a;\n", flags=("--include=in/pch.h",))
+        self.add("none.c", "#include <stdio.h>\n", flags=(f"-I{gen}",))
+        for scope, expected in (
+            ("in/v.h", {"bom.c", "comment.c", "split.c", "trigraph.c", "forward.c", "wp.c", "xpp.c"}),
+            ("in/config-linux.h", {"link.c"}),
+            ("in/asm-x86/*", {"dirlink.c"}),
+            ("in/pch.h", {"pch.c"}),
+        ):
+            with self.subTest(scope):
+                self.assertEqual(self.build(scope)[1], expected)
+
+    def test_included_files_of_other_kinds_belong_to_the_scope(self):
+        self.add("t.inc", "#ifdef A\nint a;\n#endif\n")
+        self.add("a.c", '#include "t.inc"\n', enter=["t.inc"], ranges=[("t.inc", 1, 3)])
+        part, _ = self.build("t.*")
+        self.assertEqual((part["skipped"], part["built"]), ([{"path": "t.inc", "start": 2, "end": 2}], ["t.inc"]))
+        self.assertTrue(atlas_view.beyond_scope(["a.c"], "t.inc"))
+
+    def test_a_view_of_another_scope_is_not_left_behind(self):
+        self.add("a.c", "int a;\n")
+        self.add("b.c", "int b;\n")
+        out = self.root / "views/x"
+        full, part = self.build()[0], self.build("a.c")[0]
+        atlas_view.write(out, part, self.src, materialize=True)
+        atlas_view.write(out, part, self.src, materialize=False)
+        self.assertTrue((out / "view/a.c").is_file())
+        atlas_view.write(out, full, self.src, materialize=False)
+        self.assertFalse((out / "view").exists())
+
+    def test_the_wrapper_is_not_used_where_it_would_change_the_result(self):
+        self.add("a.c", "int a;\n")
+        self.add("level.c", "#if __INCLUDE_LEVEL__\n#endif\n")
+        entry, src = self.entries[0], str(self.src / "a.c")
+        self.assertIsNotNone(atlas_view.scan_wrapper(entry, src, self.root))
+        self.assertIsNone(atlas_view.scan_wrapper(self.entries[1], str(self.src / "level.c"), self.root))
+        for flag in ("-fmodules", "-fmodule-file=x.pcm", "-fcxx-modules", "@x.rsp", "-DL=__INCLUDE_LEVEL__"):
+            with self.subTest(flag):
+                e = {**entry, "arguments": ["cc", flag, "-c", src]}
+                self.assertIsNone(atlas_view.scan_wrapper(e, src, self.root))
+
+    def test_a_wrapped_run_that_hangs_or_meets_the_macro_is_done_again_plainly(self):
+        self.add("lv.h", "#if __INCLUDE_LEVEL__ == 1\nint a;\n#endif\n")
+        self.add("a.c", '#include "lv.h"\n')
+        entry, src, runs = self.entries[0], str(self.src / "a.c"), []
+        ok = {"tu": src, "exit": 0, "reason": "", "skipped": [], "entered": {src: 1, str(self.src / "lv.h"): 1}}
+
+        def fake(_entry, _src, main_file, _extra, _timeout=None):
+            runs.append(main_file == src)
+            return ok
+
+        with mock.patch.object(atlas_view, "trace", fake):
+            atlas_view.run_tu(entry, self.root)
+        self.assertEqual(runs, [False, True])
+        slow = self.root / "slow.py"
+        slow.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {atlas_view.PP_TRACE_ENV: f"{sys.executable} {slow}"}):
+            self.assertNotEqual(atlas_view.trace(entry, src, src, [], 1)["exit"], 0)
+
     def test_conditions_other_than_the_guard(self):
         for text, expected in (
             ("int a;\n", False),
-            ("#ifndef X\n#define X\nint a;\n#endif\n", False),
-            ("#if !defined(X)\n#define X\nint a;\n#endif  // X\n", False),
-            ("#ifndef X\n#define X\nint a;\n#else\nint b;\n#endif\n", True),
-            ("#ifndef X\nint a;\n#endif\n", True),
-            ("#ifndef X\n#define X 1\n#endif\nint a;\n#define Y\n", True),
-            ("#if !defined(X) && defined(Y)\n#define X\nint a;\n#endif\n", True),
+            ("#ifndef X_H\n#define X_H\nint a;\n#endif\n", False),
+            ("#if !defined(X_H_)\n#define X_H_ 1\nint a;\n#endif  // X_H_\n", False),
+            ("#ifndef BUF\n#define BUF 1\nint a;\n#endif\n", True),  # 既定値。先に決める翻訳単位では通らない
+            ("#ifndef X_H\n#define X_H\nint a;\n#else\nint b;\n#endif\n", True),
+            ("#ifndef X_H\nint a;\n#endif\n", True),
+            ("#ifndef X_H\n#define X_H 1\n#endif\nint a;\n#define Y\n", True),
+            ("#if !defined(X_H) && defined(Y)\n#define X_H\nint a;\n#endif\n", True),
+            ("/* a\n b */ #ifdef Y\nint a;\n#endif\n", True),
             ("#pragma once\n#ifdef Y\nint a;\n#endif\n", True),
         ):
             with self.subTest(text):
@@ -362,7 +443,7 @@ class RealPpTraceTest(unittest.TestCase):
                 (root / name).write_text(body, encoding="utf-8")
                 entry = {"directory": str(root), "file": name, "arguments": ["clang", *flags, "-c", name]}
                 src = str(root / name)
-                wrapper = atlas_view.scan_wrapper(src, root / "work")
+                wrapper = atlas_view.scan_wrapper(entry, src, root / "work")
                 with self.subTest(name):
                     quick = atlas_view.trace(entry, src, str(wrapper), ["-w"])
                     plain = atlas_view.trace(entry, src, src, [])

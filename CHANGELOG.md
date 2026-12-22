@@ -26,10 +26,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   `configurations.md`, `configurations.lock.json` and an ADR for the candidates left out. Every candidate must be adopted or
   excluded with a reason, and removing a configuration confirmed earlier needs one too (HOLD-1).
 - `atlas_view.py build --include <glob>` (#34) builds a configuration view for the investigated files only. It runs just
-  the translation units that can read those files, and the result for them equals a full run. `scope.json` and
+  the translation units that can read those files, and the skipped ranges for them equal a full run. `scope.json` and
   `presence.json` record the scope; `plan units`, `plan surface` and `G-PRESENCE` refuse files outside it.
 - `atlas_view.py build` no longer makes pp-trace build a syntax tree (#34: 335 s to 18 s for the 405 translation units
-  of RocksDB, same result). A unit that fails this way is run again as before.
+  of RocksDB, same result). A unit that fails this way, or uses modules or
+  `__INCLUDE_LEVEL__`, is run as before. A unit with only syntax errors is no longer UNKNOWN.
 - `ATLAS_VERIFY_REJECT=drop` (default for new installs, #34): when the verifier rejects some claims of a unit, only
   those claims are dropped and the rest are kept as verified, instead of redoing the whole unit. The dropped claims and
   reasons are recorded in `units.jsonl`. The unit is still redone when the verifier did not list every kept claim as
