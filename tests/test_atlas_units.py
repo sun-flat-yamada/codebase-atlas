@@ -107,6 +107,21 @@ class PlanUnitsTest(RunnerCase):
         self.assertEqual(self.units("--view", "rel", "--view", "dbg")[0], 0)
         self.assertEqual({p.name: p.read_bytes() for p in (self.repo / "01-plan" / "units").iterdir()}, before)
 
+    def test_narrowing_needs_a_decision_and_is_told_to_readers(self):
+        self.assertNotIn("調べた範囲", atlas_run.render_ai_entry(self.repo))
+        rc, out, err = self.units("--view", "rel", "--include", "src/main.c")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("scope:include", out)
+        commit = sh(self.source, "git", "rev-parse", "HEAD~0").strip()
+        cfg = {**atlas_run.load_config(self.repo), "ATLAS_PLAN_COVERAGE": "on"}
+        problems = atlas_run.coverage_problems(self.repo, cfg, commit)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("--include の外に、調べていないソースのファイルが 4 件", problems[0])
+        self.assertIn("ほかの 4 件は調べていない", (self.repo / "ai-knowledge" / "AGENTS.md").read_text("utf-8"))
+        path = self.repo / atlas_run.DECISIONS_FILE
+        path.write_text(path.read_text("utf-8") + "\n## ADR-1: 絞る\n\n- **分母から外す**: scope:include\n", "utf-8")
+        self.assertEqual(atlas_run.coverage_problems(self.repo, cfg, commit), [])
+
     def test_only_its_own_definitions_are_rewritten(self):
         self.assertEqual(self.units("--view", "dbg")[0], 0)
         folder = self.repo / "01-plan" / "units"
