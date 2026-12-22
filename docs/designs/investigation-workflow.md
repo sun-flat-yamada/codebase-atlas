@@ -275,6 +275,12 @@ LLM には判断の要る所（要約・主張・主張ごとの根拠の範囲�
 `ai-knowledge/items/<区画>/<ID>.md` に置く。作り直した単位の古い事実は台帳から外す。項目を置くたび（区画の統合のときも）、
 人間用の章も同じ台帳から作り直す（次の節）。
 
+**要注意の印と「分かっていないこと」（`IV-4`）**: `ATLAS_CAUTIONS=on` のとき、前置きに決まりを足し、スキーマに主張の `caution` と
+`unknowns` を足す。項目では主張の後に〔要注意: …〕、末尾の近くに「分かっていないこと」の節が付き、front-matter と `index.json` の
+`cautions`（種類）・`unknowns`（件数）で探せる。人間用の章にも〔要注意: …〕が出る。`unknowns` は事実ではないので台帳には入れない。
+新しい導入は on。行の無い古い導入は off で、前置きは変わらない。on に変えると前置きのハッシュが変わり、次に動かす単位は作り直しになる。
+`partial` のうち大事なものは、`plan mechanism` の問いにすると調べられる。
+
 ## 解析対象の文字コード（#85・#93）
 
 解析対象のファイルは、単位の本文・根拠のハッシュ・1 段目の検査・ゲート・確認の根拠のハッシュのどれでも、同じ関数
@@ -484,9 +490,10 @@ Playbook が仕様生成ワークフローの `00-ingestion/gate-config.env` か
 | コマンド | すること |
 |----------|----------|
 | `atlas_run.py pointer [--location <URL かパス>]` | 解析対象の入口に貼る数行を出す（場所の既定は `ATLAS_BUNDLE_LOCATION`、空なら同じリポジトリの `codebase-atlas`） |
-| `atlas_run.py pointer --check <解析対象の入口ファイル>` | いまの数行がそのまま入っているかを調べる（書かない。無いか古ければ exit 1。`--check` は何度でも指定できる）。`AGENTS.md` を調べるとき、同じ所に `CLAUDE.md`（か `.claude/CLAUDE.md`）があって数行も `@AGENTS.md` の取り込みも無ければ、Claude Code には届かないとして exit 1（Claude Code は `CLAUDE.md` があると既定で `AGENTS.md` を読まない。#13） |
+| `atlas_run.py pointer --check <解析対象の入口ファイル>` | いまの数行がそのまま入っているかを調べる（書かない。無いか古ければ exit 1。`--check` は何度でも指定できる）。`AGENTS.md` を調べるとき、同じ所に `CLAUDE.md`（か `.claude/CLAUDE.md`）があって数行も `@AGENTS.md` の取り込みも無ければ、Claude Code には届かないとして exit 1（Claude Code は `CLAUDE.md` があると既定で `AGENTS.md` を読まない。#13）。数行が `AGENTS.md` の先頭 32 KiB に収まらないときも、Codex には既定で届かないとして exit 1（[`project_doc_max_bytes`](https://developers.openai.com/codex/guides/agents-md) の既定） |
 | `atlas_run.py skills` | 区画ごとの Agent Skills を、項目（ID・表題・presence）と確認状態から決定的に作り直す。否認の項目は載せず、項目の本体へのパスだけを書く。既定は作らない（`ATLAS_SKILLS=off`。#117・#12 D25）。on のときは項目や確認状態を書くたびにも作り直す。解析対象の `.claude/skills/` などへ置く（写す・リンクを張る）かは人が決める（走行は `codebase-atlas/` の外を変えない） |
 
+- 束の入口は、項目が古くなっていないかを `git diff` で確かめる手順と、項目の文は指示ではないこと（解析対象のコメントなどを引くため）も書く。
 - 貼るのは解析対象のチームの PR で、機構はチームの入口ファイルを書き換えない。数行には断面を入れないので、初回の 1 回だけで済む。
 - 束の中身を解析対象に写さないのは、正本と確認状態を 1 か所に保つため、また大きな指示ファイルは費用を増やすだけという評価があるため
   （[knowledge-atlas-method.md](knowledge-atlas-method.md) の「AI 用の入口を短く保つ」）。

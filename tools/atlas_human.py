@@ -151,7 +151,8 @@ def state_mark(state: str | None) -> str:
 def fact_line(f: dict) -> str:
     refs = ", ".join(f"{r['path']}:{r['start']}-{r['end']}" for r in f.get("refs", []))
     cond = condition_mark(f)
-    return f"- {state_mark(f.get('review_state'))}{f['claim']}（{refs}）{cond}{atlas_unit.impact_note(f)}[[{f['id']}]]"
+    notes = f"{cond}{atlas_unit.impact_note(f)}{atlas_unit.caution_note(f)}"
+    return f"- {state_mark(f.get('review_state'))}{f['claim']}（{refs}）{notes}[[{f['id']}]]"
 
 
 def chapter(make_id: Callable[[str, str, str], str], rel: str, part: str, title: str, facts: list[str]) -> list[str]:

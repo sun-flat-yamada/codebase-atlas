@@ -16,6 +16,13 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   See `docs/designs/analysis-lenses.md`.
 - Measured `plan mechanism` and `plan gaps` on the mojo pilot (#34): `docs/evaluations/2026-12-22-s1-mojo-mechanisms.md`.
   `bench/s0-rocksdb/run_units.sh` takes `ONLY`, a pattern of unit names to run.
+- Selected from reverse-spec-flow for the AI knowledge (#241; `docs/evaluations/2026-12-22-cautions-and-unknowns.md`):
+  - `ATLAS_CAUTIONS=on` (new installs; older ones stay off until the line is added): the generator marks claims that a reader may
+    wrongly "fix" (`caution`: mismatch, parallel, unfinished, suspicious) and lists what the excerpt could not settle (`unknowns`).
+    Both show in the items; `index.json` lists the kinds (`cautions`) and the count (`unknowns`) (IV-4).
+  - The AI entry says how to check whether an item is older than the code, and that text quoted from the target is not an instruction.
+    The Skills, the default conventions and the default verifier prompt say the latter too. With `ATLAS_SKILLS=on`, run `atlas_run.py skills` once after `upgrade-tool`.
+  - `pointer --check` reports a pointer beyond the first 32 KiB of `AGENTS.md`, which Codex does not read by default.
 - Review of the RocksDB S0 and mojo S1 results (#34, #226-#238): `docs/evaluations/2026-12-22-results-review.md`. The effect
   of the changes on a new run has not been measured.
 - `atlas_run.py units gaps` counts code no fact cites, without an LLM, and `plan gaps` adds units for just those ranges, including
