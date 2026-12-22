@@ -330,6 +330,10 @@ class HostileInputTest(unittest.TestCase):
         self.assertEqual(result["macros"][0]["evidence"], "a.c:4")
         self.assertEqual(result["switches"][0]["evidence"], "Makefile:3")
 
+    def test_buildflag_wrapper_is_not_a_condition(self):
+        result = survey_of({"a.c": "#if BUILDFLAG(IS_WIN) && !defined(FOO)\n#endif\n"})
+        self.assertEqual({m["name"] for m in result["macros"]}, {"IS_WIN", "FOO"})
+
     def test_pathological_input_is_fast(self):
         levels = [{"name": "p0"}] + [{"name": f"p{i}", "inherits": [f"p{i - 1}"] * 2} for i in range(1, 60)]
         files = {

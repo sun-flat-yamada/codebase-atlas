@@ -840,6 +840,10 @@ def survey_matrix(found: Found, rel: str, lines: list[str], at: int) -> None:
 # ---- 条件マクロ ------------------------------------------------------------------------------
 
 
+# 条件そのものではなく、条件を尋ねる側の名前。BUILDFLAG(IS_WIN) は IS_WIN だけを数える（Chromium。#34）
+NOT_CONDITIONS = {"defined", "__has_include", "__has_feature", "__has_attribute", "__has_builtin", "BUILDFLAG"}
+
+
 def survey_macros(found: Found) -> list[dict]:
     """#if・#ifdef によく出るマクロの上位と、値を決めている所（ビルドのファイルで名前が出る最初の行）。"""
     tree = found.tree
@@ -859,7 +863,7 @@ def survey_macros(found: Found) -> list[dict]:
                 names = {
                     x for x in names if not re.match(rf"\s*#\s*define\s+{re.escape(x)}\s*(/[/*].*)?$", lines[i + 1])
                 }
-            for name in names - {"defined", "__has_include", "__has_feature", "__has_attribute", "__has_builtin"}:
+            for name in names - NOT_CONDITIONS:
                 count[name] += 1
                 first.setdefault(name, f"{rel}:{i + 1}")
     top = sorted(count.items(), key=lambda x: (-x[1], x[0]))[:TOP_MACROS]

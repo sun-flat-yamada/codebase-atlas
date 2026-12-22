@@ -617,6 +617,29 @@ class D {
 };
 typedef struct opts_s { int o1; union { int o2; }; enum { X1 } o3; } opts_t;
 struct Last final : public B { int l; };
+template <class T>
+class R {
+ public:
+  template <class U>
+    requires(std::is_same_v<T, U> || (sizeof(U) > 1))
+  void r1(U u);
+  int r2() const requires (sizeof(T) > 1);
+  template <class U>
+    requires requires(U u) { u.go(); }
+  void r3(U u);
+  void r4();
+  template <class U>
+    requires (sizeof(U)>1) && (sizeof(T)>1)
+  void r5(U u);
+  template <class U>
+    requires (!std::is_void_v<U>) || std::is_same<T, U>::value
+  void r6(U u);
+  template <class U>
+    requires std::is_same_v<T, U> && (sizeof(U) > 1)
+  T* r7(U u);
+  int my_requires;
+};
+struct Pkg { int requires, provides; };
 """
 
     def members(self, sub: str, **env: str) -> tuple[list[str], str]:
@@ -665,6 +688,8 @@ struct Last final : public B { int l; };
             "f1 a b c d x y kind k2 fp() u1 u2 named old() next size_ FOO_BAR() NAME_OF() text m n",
         )
         want = {"B": ["b()"], "C2": ["c()"], "T2": ["t"], "D": ["dd()"], "opts_t": ["o1", "o2", "o3"], "Last": ["l"]}
+        want["Pkg"] = ["requires", "provides"]  # C の名前
+        want["R"] = [f"r{i}()" for i in range(1, 8)] + ["my_requires"]  # C++20 の requires 節（#34 S1）
         self.assertEqual(got, want)
         defs = [r for r in self.members("list-surface")[0] if r.endswith("def")]
         self.assertEqual(defs, ["api\tinit\t./db.cc:8\tdef"])  # 名前空間つきの定義は数え、同じ名前のメンバは数えない

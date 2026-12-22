@@ -95,6 +95,11 @@ flowchart TB
      読めなかったもの）は、成功した翻訳単位からも見える
      共有ヘッダを含めて UNKNOWN（`GP-5`。失敗した翻訳単位で通る行を「通らない」と言わないため。#168）で、
      空白にもしないし「ビルドに入らない」ともしない。生成ヘッダが無いまま空白にすると、本当は動くコードが消えるため。
+   - **ビルドの clang が pp-trace の clang より新しいとき（#34）。** 警告の指定（`-W…`。`-Wno-…` は残す）は渡さない。
+     pp-trace の clang が知らないフラグは、前処理に関わらないと分かっている系統（診断・最適化の抑止など。`SOFT_FLAG_RE`）と、
+     `-fsanitize=` の知らない値だけを外し、外したものを `unknown.json` の `dropped` と stderr に残す。外した `-fsanitize=` の値を
+     読んだファイルの `#if` などが尋ねているとき（`__has_feature(alloc_token)` など）と、ほかの知らないフラグ（`-m…`・`-std=…`）が
+     あるときは、その翻訳単位を UNKNOWN にする。pp-trace は知らない引数があっても終了コード 0 で終わるので、エラーの文で見分ける。
    - **ディレクティブの行は残す。** pp-trace の範囲は両端の `#elif`・`#else`・`#endif` の行を含むが、ディレクティブの行
      （`\` で続く行を含む）は通らない行に数えない。
    - **調査の範囲だけに絞れる（`--include <glob>`。#34）。** 範囲の中の通らない行は、全部を動かしたときと同じにする。範囲のファイルを読みうる
@@ -131,7 +136,8 @@ flowchart TB
     compile_commands.json
     skipped.json                    # [{"path": "<相対パス>", "start": 開始行, "end": 終了行}, ...]（正本）
     include-variance.json           # { "<相対パス>": [[開始行, 終了行], ...] } 翻訳単位で食い違う行
-    unknown.json                    # {"tus": [{"tu", "exit", "reason"}], "files": [UNKNOWN のファイル]}
+    unknown.json                    # {"tus": [{"tu", "exit", "reason"}], "files": [UNKNOWN のファイル],
+                                    #  "dropped": [外したフラグ。あれば]}
     built.txt                       # この構成で読んだファイル
     unbuilt.txt                     # どの翻訳単位にも現れないソース
     view.json                       # {"kind": "c" か "ts"}

@@ -8,6 +8,8 @@ pp-trace の代わりに、決まった出力と終了コードを返す偽物�
 from __future__ import annotations
 
 import codecs
+import contextlib
+import io
 import json
 import os
 import shlex
@@ -374,6 +376,180 @@ class ScopeTest(unittest.TestCase):
             atlas_view.presence(views, ["x", "y"])
         with self.assertRaises(atlas_view.ViewError):
             self.build("no/*")
+
+
+# 知らないフラグで止まり、-I のとおりの相対のパスでヘッダを出す、古い pp-trace の偽物
+OLD_PP = """
+import os, re, sys
+flags = sys.argv[sys.argv.index("--") + 1:]
+with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as f:
+    f.write(sys.argv[2] + chr(10))
+bad = []
+for a in flags:
+    if a in ("-fdiagnostics-new", "-fnew-thing", "--warning-suppression-mappings=x", "-mnew-isa"):
+        bad.append(f"error: unknown argument: '{a}'")
+    if a.startswith("-fsanitize=") and "alloc-token" in a:
+        bad.append("error: unsupported argument 'alloc-token' to option '-fsanitize='")
+    if a == "-Wbrand-new":
+        bad.append("error: unknown warning option '-Wbrand-new' [-Werror,-Wunknown-warning-option]")
+text = open(sys.argv[2], encoding="utf-8").read()
+m = re.search('atlas::scan[^"]+"(.+)"', text)
+src = m.group(1) if m else sys.argv[2]
+missing = "missing.h" in open(src, encoding="utf-8").read()
+if missing:
+    bad.append("x.h:1:1: fatal error: 'missing.h' file not found" if m else "lib.h:9:9: error: another message")
+for path in [src, "../src/h.h"]:
+    print("- Callback: FileChanged")
+    print(f'  Loc: "{path}:1:1"')
+    print("  Reason: EnterFile")
+print("- Callback: SourceRangeSkipped")
+print('  Range: ["../src/h.h:1:1", "../src/h.h:3:2"]')
+print(chr(10).join(bad), file=sys.stderr)
+sys.exit("fatal error" in str(bad))  # 知らない引数では 0 で終わる（pp-trace 18 の実物と同じ）
+"""
+
+
+class NewerCompilerTest(unittest.TestCase):
+    """ビルドの clang が pp-trace の clang より新しく、-I が相対で書かれている場合（Chromium の GN。#34 S1）。"""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / "out").mkdir()
+        self.src = self.root / "src"
+        self.src.mkdir()
+        (self.src / "h.h").write_text("#ifdef A\nint ha;\n#endif\nint hb;\n", encoding="utf-8")
+        (self.src / "a.cc").write_text('#include "h.h"\n', encoding="utf-8")
+        fake = self.root / "old_pp.py"
+        fake.write_text(OLD_PP, encoding="utf-8")
+        self.log = self.root / "log"
+        env = {
+            atlas_view.PP_TRACE_ENV: f"{shlex.quote(sys.executable)} {shlex.quote(str(fake))}",
+            "FAKE_LOG": str(self.log),
+        }
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def entry(self, *flags: str) -> dict:
+        return {
+            "directory": str(self.root / "out"),
+            "file": "../src/a.cc",
+            "arguments": ["clang++", *flags, "-I../src", "-c", "../src/a.cc", "-o", "a.o"],
+        }
+
+    def view(self, *flags: str) -> tuple[dict, str]:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            return atlas_view.build([self.entry(*flags)], self.src, jobs=1), err.getvalue()
+
+    def test_a_header_reported_with_a_relative_path_is_seen(self):
+        got, _ = self.view()
+        self.assertEqual(got["built"], ["a.cc", "h.h"])
+        self.assertEqual(got["skipped"], [{"path": "h.h", "start": 2, "end": 2}])
+
+    def test_unknown_soft_flags_are_dropped_and_reported(self):
+        new = ["-fdiagnostics-new", "--warning-suppression-mappings=x", "-fsanitize=array-bounds,alloc-token"]
+        got, err = self.view("-Werror", "-Wbrand-new", *new)
+        self.assertEqual(got["unknown"]["tus"], [])
+        dropped = ["--warning-suppression-mappings=x", "-fdiagnostics-new", "-fsanitize=alloc-token"]
+        self.assertEqual(got["unknown"]["dropped"], dropped)
+        for flag in dropped:
+            self.assertIn(flag, err)
+        self.assertEqual(atlas_view.split_flags(self.entry(*new))[0], ["-fsanitize=array-bounds", "-I../src"])
+        self.assertNotIn("-Wbrand-new", err)
+
+    def test_an_unknown_flag_that_can_change_macros_stays_unknown(self):
+        for flag in ("-mnew-isa", "-fnew-thing"):
+            with self.subTest(flag=flag):
+                got, _ = self.view(flag)
+                self.assertEqual([t["tu"] for t in got["unknown"]["tus"]], ["a.cc"])
+                self.assertIn(flag, got["unknown"]["tus"][0]["reason"])
+
+    def test_a_dropped_sanitizer_asked_by_a_condition_is_unknown(self):
+        (self.src / "h.h").write_text("#if __has_feature(\\\n  alloc_token)\nint ha;\n#endif\n", encoding="utf-8")
+        got, _ = self.view("-fsanitize=alloc-token")
+        self.assertIn("alloc-token", got["unknown"]["tus"][0]["reason"])
+        self.assertEqual(len(self.log.read_text("utf-8").splitlines()), 2)  # フラグの試しと、包んだ実行だけ
+        for text, asked in (
+            ("# if defined(__SANITIZE_ALLOC_TOKEN__)", True),
+            ("#define X __has_feature(alloc_token_sanitizer)", True),
+            ("#define LIB_SUPPORTS_ALLOC_TOKEN 0", False),
+            ("int alloc_token;", False),
+            ("#include <alloc_token_traits>", False),
+            ("#if defined(Z) || /* a\n*/ __has_feature(alloc_token)", True),
+            ('#include "a/*b"\n#if __has_feature(alloc_token) /* c */', True),
+        ):
+            with self.subTest(text=text):
+                (self.src / "x.h").write_text(text + "\n", encoding="utf-8")
+                atlas_view.directives_name.cache_clear()
+                self.assertEqual(atlas_view.directives_name(str(self.src / "x.h"), "alloc-token"), asked)
+
+    def test_flags_that_change_what_is_built_are_kept(self):
+        kept = ["-Wno-narrowing", "-pedantic-errors", "-target", "arm64-linux", "-Wp,-DX"]
+        self.assertEqual(atlas_view.entry_argv(self.entry("-Wall", *kept)), [*kept, "-I../src"])
+
+    def test_a_missing_header_is_named_and_not_run_twice(self):
+        (self.src / "a.cc").write_text('#include "missing.h"\n', encoding="utf-8")
+        got, _ = self.view()
+        self.assertIn("missing.h", got["unknown"]["tus"][0]["reason"])
+        self.assertEqual(len(self.log.read_text("utf-8").splitlines()), 1)
+
+    def test_a_module_name_alone_does_not_stop_the_wrapper(self):
+        for flags, wrapped in ((["-fmodule-name=//x"], True), (["-fmodules", "-fmodule-name=//x"], False)):
+            entry = {"directory": str(self.src), "file": "a.cc", "arguments": ["clang++", *flags, "a.cc"]}
+            with self.subTest(flags=flags):
+                got = atlas_view.scan_wrapper(entry, str(self.src / "a.cc"), self.root)
+                self.assertEqual(got is not None, wrapped)
+
+    def test_a_versioned_pp_trace_is_found(self):
+        folder = self.root / "bin"
+        folder.mkdir()
+        for name in ("pp-trace-9", "pp-trace-18", "pp-trace-18.sh"):
+            (folder / name).write_text("#!/bin/sh\n", encoding="utf-8")
+            (folder / name).chmod(0o755)
+        atlas_view.newest_pp_trace.cache_clear()
+        self.addCleanup(atlas_view.newest_pp_trace.cache_clear)
+        with mock.patch.dict(os.environ, {"PATH": str(folder)}):
+            os.environ.pop(atlas_view.PP_TRACE_ENV)
+            self.assertEqual(atlas_view.pp_trace(), [str(folder / "pp-trace-18")])
+
+
+UBSAN = ("-fsanitize=array-bounds", "-fsanitize-ignore-for-ubsan-feature=array-bounds")
+
+
+@unittest.skipUnless(shutil.which("pp-trace-18"), "pp-trace-18 が無い")
+class RealUnknownFlagTest(unittest.TestCase):
+    """本物の pp-trace は、知らない引数があっても 0 で終わる（#34 S1 の見直しで見つけた）。"""
+
+    def view(self, condition: str, *flags: str) -> dict:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {atlas_view.PP_TRACE_ENV: "pp-trace-18"}),
+        ):
+            src = Path(tmp).resolve()
+            (src / "a.cc").write_text(f"#if {condition}\nint a;\n#else\nint b;\n#endif\n", encoding="utf-8")
+            entry = {"directory": str(src), "file": "a.cc", "arguments": ["clang++", *flags, "-c", "a.cc"]}
+            with contextlib.redirect_stderr(io.StringIO()):
+                return atlas_view.build([entry], src, jobs=1)
+
+    def test_unknown_flags_never_give_a_wrong_branch(self):
+        target = ("-target", "aarch64-linux-gnu", "-march=armv8.5-a+memtag", "-fsanitize=memtag-stack")
+        for condition, flags, skipped in (
+            ("__cplusplus > 202302L", ("-std=c++99z",), None),
+            ("defined(__NEW_ISA__)", ("-mnew-isa",), None),
+            ("__has_feature(brand_new)", ("-fsanitize=brand-new",), None),
+            ("__has_feature(address_sanitizer)", ("-fsanitize=address,brand-new",), [4]),
+            ("__has_feature(memtag_stack)", target, [4]),
+            ("__has_feature(undefined_behavior_sanitizer)", UBSAN, None),
+            ("__OPTIMIZE__", ("-O2", "-fconserve-stack", "-mpreferred-stack-boundary=3"), [4]),
+            ("__has_extension(c_generic_selections)", ("-std=c++11", "-pedantic-errors"), [2]),
+        ):
+            with self.subTest(condition=condition):
+                got = self.view(condition, *flags)
+                self.assertEqual(bool(got["unknown"]["tus"]), skipped is None)
+                self.assertEqual([r["start"] for r in got["skipped"]], skipped or [])
 
 
 class PureTest(unittest.TestCase):

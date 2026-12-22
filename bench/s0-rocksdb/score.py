@@ -27,6 +27,11 @@ IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 CHAPTERS = "01 02 03 04 05 06 07 09".split()  # 08（コンパクションでの削除）と 10（性能の助言）は、選んだ範囲の外
 
 
+def chapter_docs(key: Path) -> dict[str, list[Path]]:
+    """隔離した文書を章ごとに。s1-mojo/score.py は、ここと HERE だけを差し替えて同じ採点をする。"""
+    return {ch: sorted((key / "docs/components/write_flow").glob(f"{ch}_*.md")) for ch in CHAPTERS}
+
+
 def rate(hit: set, total: set) -> dict:
     return {
         "total": len(total),
@@ -72,8 +77,10 @@ def main(argv: list[str]) -> int:
     code |= {n.rsplit("::", 1)[-1] for _, n, _, role in listing if role == "decl"}
     out["I_identifiers"] = {}
     everything: set[str] = set()
-    for ch in CHAPTERS:
-        doc = next((key / "docs/components/write_flow").glob(f"{ch}_*.md")).read_text("utf-8")
+    for ch, docs in chapter_docs(key).items():
+        if not docs:
+            raise SystemExit(f"隔離した文書がありません: {ch}（{key}）")
+        doc = "\n".join(d.read_text("utf-8") for d in docs)
         ids = {w for t in TICK.findall(doc) if "/" not in t for w in IDENT.findall(t) if coded(w)} & code
         everything |= ids
         r = rate(ids & said_words, ids)
