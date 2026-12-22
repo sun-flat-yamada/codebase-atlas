@@ -325,6 +325,21 @@ class PlanSurfaceTest(RunnerCase):
         self.assertIn("分母から surface:api/lib_win が減りました", err)
         self.assertNotIn("unit:", err)
 
+    def test_runs_started_in_the_same_second_keep_their_order(self):
+        """started_at は秒までなので、同じ秒の走行は本線に入った順で新旧を決める（名前の順では setup が最後になる）。"""
+        setup = next((self.repo / "runs").glob("setup-*"))
+        self.assertEqual(self.surface("--view", "linux")[0], 0)
+        rc, _, err = self.finish_plan()
+        self.assertEqual(rc, 0, err)
+        plan = next((self.repo / "runs").glob("plan-*"))
+        for run_dir in (setup, plan):
+            path = run_dir / "run.json"
+            data = json.loads(path.read_text("utf-8")) | {"started_at": "2026-01-01T00:00:00Z"}
+            path.write_text(json.dumps(data), encoding="utf-8")
+        rid, record = atlas_run.previous_denominator(self.repo, "run/legacy/explore-20990101-0000000")
+        self.assertEqual(rid, plan.name)
+        self.assertIn("api/lib_win", record["surface"])
+
     def test_drift_from_the_playbook_listing_stops_the_next_run(self):
         self.assertEqual(self.surface("--view", "linux")[0], 0)
         cfg = atlas_run.load_config(self.repo)

@@ -179,6 +179,13 @@ class CoverageTest(GateCase):
         self.assertEqual(rc, 1)
         self.assertIn("どの単位にも入らないファイルがあります（G-COVER）: src/main.c", out)
         self.assertNotIn("src/net.c（", out)
+        names = self.repo / "01-plan/units/surface__api.json"  # 名前の単位が読むのは抜粋だけ（#151）
+        ref = {"path": "src/main.c", "start": 1, "end": 1}
+        names.write_text(json.dumps({"unit": "api/x", "type": "surface", "sources": [ref]}), encoding="utf-8")
+        cfg = atlas_run.load_config(self.repo)
+        commit = json.loads(next((self.repo / "runs").glob("plan-*/run.json")).read_text("utf-8"))["source_commit"]
+        self.assertIn("src/main.c", "".join(atlas_run.coverage_problems(self.repo, cfg, commit)))
+        names.unlink()
         path = self.repo / atlas_run.DECISIONS_FILE
         adr = "\n## ADR-1: 入口は外す\n\n- **分母から外す**: file:src/main.c\n"
         self.commit(atlas_run.DECISIONS_FILE, path.read_text("utf-8") + adr)

@@ -202,8 +202,15 @@ public_headers() {
   cmake_files | while IFS= read -r cf; do
     d="$(dirname -- "$cf")"
     tr -d '\r' < "$cf" | sed 's/#.*//' | awk '
-      /install[ \t]*\([ \t]*FILES/ { on = 1 }
-      on { print; if ($0 ~ /\)/) on = 0 }' \
+      # ファイルの並びは DESTINATION などの引数の前まで（置き場の変数を、決められないヘッダと取り違えない）
+      /install[ \t]*\([ \t]*FILES/ { on = 1; cut = 0 }
+      on { s = $0
+        if (!cut) {
+          if (match(s, /(^|[ \t])(DESTINATION|TYPE|PERMISSIONS|CONFIGURATIONS|COMPONENT|RENAME|OPTIONAL|EXCLUDE_FROM_ALL)([ \t)]|$)/)) {
+            print substr(s, 1, RSTART - 1); cut = 1
+          } else print s
+        }
+        if (s ~ /\)/) on = 0 }' \
       | grep -oE '[A-Za-z0-9_./${}+-]+\.(h|hh|hpp|hxx)|\$\{[A-Za-z0-9_]+\}([ \t)]|$)' | while IFS= read -r h; do
           case "$h" in *'}'?) h="${h%?}" ;; esac
           for v in CMAKE_CURRENT_SOURCE_DIR CMAKE_CURRENT_LIST_DIR; do h="${h/#\$\{$v\}/.}"; done
@@ -333,6 +340,8 @@ options() {
   done
 }
 surface() {
+  public_headers > "$TMPD/ph"
+  public_headers() { cat "$TMPD/ph"; }  # 下で 3 回読む。決められないヘッダの知らせを繰り返さない
   { public_headers | decls | cut -f1-3; macros | awk '{ print $0 "\tdecl" }'; } > "$TMPD/api"
   awk -F'\t' '{ print "api\t" $2 "\t" $1 "\tdecl" }' "$TMPD/api"
   # 定義: 断面のソース（.c 等）にある、公開 API と同じ名前の関数

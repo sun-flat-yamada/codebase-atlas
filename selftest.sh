@@ -11400,6 +11400,8 @@ cc_eq "関数テンプレートと \${CMAKE_CURRENT_SOURCE_DIR} のヘッダを�
   "$(bash "$_ccg" list-ep "$CC/tpl" 2>"$WORK/c-cpp-warn" | cut -f2 | tr '\n' ' ')" 'clamp_it ret_fn shift_it plain_u '
 cc_has "展開できない変数の公開ヘッダを知らせる" "$(cat "$WORK/c-cpp-warn")" 'PROJECT_BINARY_DIR.*gen\.h'
 cc_has "ヘッダの一覧の変数だけのときも知らせる" "$(cat "$WORK/c-cpp-warn")" '\{HDRS\}'
+printf 'install(FILES inc/t.hpp DESTINATION ${INC_DIR})\ninstall(FILES inc/u.h\n  DESTINATION ${INC_DIR} COMPONENT ${COMP})\n' > "$CC/tpl/CMakeLists.txt"
+cc_eq "置き場の変数（DESTINATION より後ろ）を、決められないヘッダと知らせない" "$(bash "$_ccg" list-surface "$CC/tpl" 2>&1 >/dev/null)" ""
 rm -rf "$CC/tpl" "$WORK/c-cpp-warn"
 ln -s "$CC" "$WORK/c-cpp-link"
 cc_eq "シンボリックリンクで渡しても同じ数を返す" "$(bash "$_ccg" ep "$WORK/c-cpp-link" 2>>"$_cce")" 6
