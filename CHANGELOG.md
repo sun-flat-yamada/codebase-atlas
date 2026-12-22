@@ -247,9 +247,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   - `presence.json` has `unbuilt` (#200): files that only some configurations build, such as `posix.c` and `win.c`, and
     headers that only some of them read. `G-PRESENCE` refuses a fact about such a file with no presence, with `all`, or with
     a configuration that does not build it. A `presence.json` without the field is read as before; rebuild it to get the check.
-    A translation unit that fails before reading anything is UNKNOWN, not "not built".
+    Files are compared among configurations of the same kind (`kinds`: C/C++ or TypeScript), and headers that a configuration with a
+    failed translation unit did not read are UNKNOWN, not "not built".
   - Angular (#201): a configuration without `fileReplacements` now reads the files that other configurations replace, so a
-    multi-project workspace no longer gets an empty table. `targets` is read as well as `architect`.
+    multi-project workspace no longer gets an empty table. A configuration's own list replaces the one in `options`, as in the
+    Angular CLI. `targets` is read as well as `architect`.
   - A key followed by a spread (`{ A: 'false', ...overrides }`) is undecided (#202); its branches used to be called dead.
   - `ts-build` reads `src/build/` and the like (#203). `dist`, `build`, `out` and `coverage` are left out only at the root or next to
     `package.json`, `angular.json` or `tsconfig.json`; they are named on stderr, listed in `unbuilt.txt`, and `--read-dir` reads them.

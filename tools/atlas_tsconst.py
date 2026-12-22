@@ -517,6 +517,8 @@ class Table:
     def angular(self, angular_json: Path, project: str, configuration: str | None) -> None:
         data = json.loads(angular_json.read_text(encoding="utf-8"))
         spec = data.get("projects", {}).get(project, {})
+        if not isinstance(spec, dict):  # Nx の、プロジェクトのディレクトリだけを書く形
+            raise TsError(f"{angular_json}: projects.{project} がオブジェクトではありません（{spec}）")
         # architect は、新しいワークスペースでは targets と書ける
         build = (spec.get("targets") or spec.get("architect") or {}).get("build")
         if not isinstance(build, dict):
@@ -526,15 +528,22 @@ class Table:
         if configuration and configuration not in configurations:
             raise TsError(f"{angular_json}: 構成 {configuration} がありません")
         base = replacements(build.get("options", {}))
-        files = {**base, **replacements(configurations.get(configuration, {}))} if configuration else base
-        # ほかの構成の差し替え元は、差し替えの無いこの構成ではそのまま使う（#201）
-        originals = {r for c in configurations.values() for r in replacements(c)}
+        chosen = configurations.get(configuration, {}) if configuration else {}
+        # 構成の fileReplacements は options の一覧を丸ごと置き換える（Angular CLI は項目ごとに混ぜない）
+        files = replacements(chosen) if "fileReplacements" in chosen else base
+        # ほかの構成と options の差し替え元は、差し替えの無いこの構成ではそのまま使う（#201）
+        originals = {*base, *(r for c in configurations.values() for r in replacements(c))}
         source_root = str(spec.get("sourceRoot") or Path(spec.get("root") or "") / "src")
         originals |= {f"{d}/environments/environment.ts" for d in ("src", Path(source_root).as_posix())}
         originals = {r for r in originals if (root / r).is_file()}
         for replace in sorted(x for x in {*files, *originals} if Path(x).suffix.lower() in TS_EXTS):
             actual = root / files.get(replace, replace)
-            tokens, pairs = read_tokens(actual)
+            try:
+                tokens, pairs = read_tokens(actual)
+            except TsError:
+                if replace in files:
+                    raise
+                continue  # この構成では差し替えないファイル。読めなければ、定数の表には何も載せない
             for k in range(len(tokens) - 4):
                 if [(t[0], t[1]) for t in tokens[k : k + 2]] == [("id", "export"), ("id", "const")]:
                     name = tokens[k + 2][1]
@@ -543,7 +552,12 @@ class Table:
                         while j < len(tokens) and tokens[j][1] != "=":
                             j += 1
                     if j + 1 < len(tokens) and tokens[j][1] == "=" and tokens[j + 1][1] == "{":
-                        entries = object_entries(tokens, pairs, j + 1, code_values=False)
+                        try:
+                            entries = object_entries(tokens, pairs, j + 1, code_values=False)
+                        except TsError:
+                            if replace in files:
+                                raise
+                            entries = [("...", False, None, tokens[k][2])]  # メソッドなど。値はどれも決まらない
                         last = {key: (ok, v) for key, ok, v, _ in entries}  # 同じキーは後ろが勝つ
                         values = {key: to_json(v) for key, (ok, v) in last.items() if ok}
                         unknown = sorted(key for key, (ok, _) in last.items() if not ok)
@@ -1034,15 +1048,22 @@ def source_files(
     """(読むファイル, 出力の置き場と見なして読まないディレクトリ → その中のファイル)。どちらも断面からの相対。
 
     dist・build・out・coverage は、断面のルートか、パッケージの設定（package.json など）と並んでいるときだけ出力の
-    置き場と見なす。src/build/ のような普通のソースのディレクトリは読む（#203）。
+    置き場と見なす。src の下は、src/tsconfig.json があっても普通のソースなので読む（#203）。
     """
-    keep = {Path(d).as_posix() for d in read_dirs}
+    keep = set()
+    for d in read_dirs:
+        path = (root / d).resolve()
+        if not path.is_dir():
+            raise TsError(f"--read-dir のディレクトリがありません: {d}")
+        if not path.is_relative_to(root.resolve()):
+            raise TsError(f"--read-dir は断面の中のディレクトリにしてください: {d}")
+        keep.add(path.relative_to(root.resolve()).as_posix())
     found: list[str] = []
     excluded: dict[str, list[str]] = {}
 
     def is_output(here: Path, name: str) -> bool:
         rel = (here / name).relative_to(root).as_posix()
-        if name not in OUTPUT_DIRS or rel in keep:
+        if name not in OUTPUT_DIRS or rel in keep or "src" in here.relative_to(root).parts:
             return False
         return here == root or any((here / f).is_file() for f in PACKAGE_FILES)
 
@@ -1053,6 +1074,8 @@ def source_files(
         )
         rel = here.relative_to(root).as_posix()
         inside = next((d for d in excluded if rel.startswith(d + "/")), None)
+        if any(rel == d or rel.startswith(d + "/") for d in keep):  # 読まない置き場の中でも、足した所は読む
+            inside = None
         if inside is None and here != root and is_output(here.parent, here.name):
             inside = rel
             excluded[rel] = []
@@ -1062,9 +1085,6 @@ def source_files(
             for n in names
             if Path(n).suffix.lower() in TS_EXTS and (here / n).is_file()
         ]
-    missing = sorted(d for d in keep if not (root / d).is_dir())
-    if missing:
-        raise TsError(f"--read-dir のディレクトリがありません: {', '.join(missing)}")
     return sorted(found), {d: sorted(fs) for d, fs in sorted(excluded.items()) if fs}
 
 
@@ -1101,6 +1121,7 @@ def build(source: Path, defines: dict, exclude: Path | None = None, read_dirs: I
         "unbuilt": sorted(f for fs in excluded.values() for f in fs),
         "excluded": {d: len(fs) for d, fs in excluded.items()},
         "built": found,  # 構成ビューに写すファイル（通らない行の無いものも。#179）
+        "kind": "ts",
         "translation_units": len(files),
     }
 

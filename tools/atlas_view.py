@@ -523,6 +523,7 @@ def build(
         "unknown": {"tus": unknown, "files": sorted(seen_failed)},
         "unbuilt": [p for p in all_sources if p not in built and p not in seen_failed],
         "built": sorted(built),
+        "kind": "c",
         "translation_units": len(results),
     }
     if include:
@@ -564,6 +565,7 @@ def write(out: Path, result: dict, source: Path, materialize: bool) -> None:
     for name in ("built", "unbuilt"):
         text = "".join(p + "\n" for p in result.get(name, []))
         (out / f"{name}.txt").write_text(text, encoding="utf-8", newline="\n")
+    dump("view.json", {"kind": result.get("kind", "c")})
     if result.get("scope"):
         dump("scope.json", result["scope"])
     else:
@@ -625,6 +627,8 @@ def presence(out: Path, configs: list[str]) -> dict:
       ほかの構成の行の集合にも、その構成は入れない。
     - `unbuilt`: ファイル → [ビルドに入らない構成]（#200）。`posix.c`・`win.c` のようにファイルごと分かれる条件と、
       一部の構成でしか読まないヘッダ。`files` の行の集合にも、その構成は入れない。
+    - `kinds`: 重ねた構成 → 種類（"c" か "ts"）。`unbuilt` があるときだけ。C/C++ の構成が .ts を読まないことは
+      構成の違いではないので、分かれているかは同じ種類の中で見る（`partly_built`）。
     """
     scopes = {cfg: view_scope(out / cfg) for cfg in configs}
     if len({tuple(x) for x in scopes.values()}) > 1:
@@ -653,6 +657,7 @@ def presence(out: Path, configs: list[str]) -> dict:
     table: dict = {"files": files, "unknown": {rel: sorted(cs) for rel, cs in sorted(unknown.items())}}
     if unbuilt:
         table["unbuilt"] = unbuilt
+        table["kinds"] = {cfg: view_kind(out / cfg) for cfg in configs}
     if scope:
         table["scope"] = scope
     return table
@@ -663,6 +668,8 @@ def absent_files(out: Path, configs: list[str], unknown: dict[str, list[str]]) -
 
     ヘッダは、どれかの構成が読んだものだけを載せる（どこからも読まれないヘッダのことは unbuilt.txt も言わない）。
     built.txt の無い、前の版で作った結果からは、unbuilt.txt にあるソースだけを載せる。
+    失敗した翻訳単位は、#include をマクロで書いたヘッダや -include のヘッダを読む前に止まっていることがある。
+    その構成で読まれなかった同じ種類のヘッダは「入らない」と言わず、unknown に足す。
     """
 
     def listed(cfg: str, name: str) -> set[str]:
@@ -670,13 +677,28 @@ def absent_files(out: Path, configs: list[str], unknown: dict[str, list[str]]) -
         return {x for x in path.read_text(encoding="utf-8").split("\n") if x} if path.is_file() else set()
 
     built = {cfg: listed(cfg, "built.txt") for cfg in configs if (out / cfg / "built.txt").is_file()}
-    somewhere = set().union(*built.values())
+    named = {cfg: listed(cfg, "unbuilt.txt") for cfg in configs}
+    kinds = {cfg: view_kind(out / cfg) for cfg in configs}
+    mentioned = set().union(*built.values(), *named.values())
     absent: dict[str, list[str]] = {}
     for cfg in configs:
-        for rel in listed(cfg, "unbuilt.txt") | ((somewhere - built[cfg]) if cfg in built else set()):
+        missing = (mentioned - built[cfg]) if cfg in built else named[cfg]
+        if kinds[cfg] == "c" and cfg in built:
+            failed = json.loads((out / cfg / "unknown.json").read_text(encoding="utf-8")).get("tus", [])
+            same_kind = set().union(*(built[c] for c in built if kinds[c] == "c"))
+            for rel in (missing & same_kind) - named[cfg] if failed else ():
+                if cfg not in unknown.get(rel, []):
+                    unknown.setdefault(rel, []).append(cfg)
+        for rel in missing:
             if cfg not in unknown.get(rel, []):
                 absent.setdefault(rel, []).append(cfg)
     return dict(sorted(absent.items()))
+
+
+def view_kind(base: Path) -> str:
+    """構成ビューの種類。"c"（翻訳単位から作った）か "ts"（ビルド時定数から作った）。記録の無い古い結果は "c"。"""
+    path = base / "view.json"
+    return json.loads(path.read_text(encoding="utf-8"))["kind"] if path.is_file() else "c"
 
 
 def view_scope(base: Path) -> list[str]:
@@ -696,9 +718,15 @@ def overlapping(presence: dict, path: str, start: int, end: int) -> list[dict]:
 
 
 def partly_built(presence: dict, path: str, configs: Iterable[str]) -> bool:
-    """path が、一部の構成でだけビルドに入るか（どの構成にも入らないファイルは、構成の違いではないので偽）。"""
-    out_of = presence.get("unbuilt", {}).get(path, [])
-    return bool(out_of) and bool(set(configs) - set(out_of))
+    """path が、同じ種類の構成の一部でだけビルドに入るか（どの構成にも入らないファイルは、構成の違いではないので偽）。
+
+    比べるのは表を作った構成だけ（表に無い構成のことは分からない）。configs は、kinds の無い表のときに使う。
+    """
+    out_of = set(presence.get("unbuilt", {}).get(path, []))
+    kinds = presence.get("kinds") or dict.fromkeys(configs, "c")
+    unknown = set(presence.get("unknown", {}).get(path, []))
+    groups = [{c for c, k in kinds.items() if k == kind} - unknown for kind in set(kinds.values())]
+    return any(group & out_of and group - out_of for group in groups)
 
 
 def never_built(presence: dict) -> list[tuple[str, int, int]]:

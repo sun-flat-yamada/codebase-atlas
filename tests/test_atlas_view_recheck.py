@@ -46,16 +46,17 @@ class TmpCase(unittest.TestCase):
 class UnbuiltPresenceTest(TmpCase):
     """#200: 構成ごとのビルドに入らないファイル。"""
 
-    def results(self, cfg: str, built: list[str], unbuilt: list[str], skipped=(), failed=()) -> None:
+    def results(self, cfg: str, built: list[str], unbuilt: list[str], skipped=(), failed=(), **more) -> None:
         self.put(f"src/{cfg}", "")
         atlas_view.write(
             self.root / "views" / cfg,
             {
                 "skipped": [{"path": p, "start": a, "end": b} for p, a, b in skipped],
                 "variance": {},
-                "unknown": {"tus": [], "files": list(failed)},
+                "unknown": {"tus": more.get("tus", []), "files": list(failed)},
                 "built": built,
                 "unbuilt": unbuilt,
+                "kind": more.get("kind", "c"),
             },
             self.root / "src",
             False,
@@ -78,6 +79,29 @@ class UnbuiltPresenceTest(TmpCase):
         self.results("a", ["x.h"], [])
         self.results("b", [], [], failed=["x.h"])
         self.assertNotIn("unbuilt", self.presence())
+
+    def test_c_and_typescript_configurations_in_one_table(self):
+        self.results("linux", ["main.c"], ["old.c", "win.c"])
+        self.results("win", ["main.c", "win.c"], ["old.c"])
+        self.results("web", ["app.ts"], ["dist/x.js"], kind="ts")
+        table = atlas_view.presence(self.root / "views", ["linux", "win", "web"])
+        partly = [f for f in table["unbuilt"] if atlas_view.partly_built(table, f, [])]
+        self.assertEqual(partly, ["win.c"])  # main.c を web が読まないのは、構成の違いではない
+        self.assertEqual(table["unbuilt"]["main.c"], ["web"])
+        self.assertEqual(table["unbuilt"]["old.c"], ["linux", "win", "web"])  # web でも成り立たない
+        self.assertEqual(table["unbuilt"]["dist/x.js"], ["linux", "win", "web"])
+
+    def test_only_the_compared_configurations_count(self):
+        self.results("a", ["main.c"], ["old.c"])
+        self.results("b", ["main.c"], ["old.c"])
+        self.assertFalse(atlas_view.partly_built(self.presence(), "old.c", ["a", "b", "c"]))
+
+    def test_a_failed_unit_leaves_unread_headers_undecided(self):
+        self.results("a", ["x.c", "cfg.h"], [])
+        self.results("b", ["y.c"], ["x.c"], tus=[{"tu": "z.c", "exit": 1, "reason": "x"}])
+        table = self.presence()
+        self.assertEqual(table["unknown"], {"cfg.h": ["b"]})
+        self.assertEqual(table["unbuilt"], {"x.c": ["b"], "y.c": ["a"]})
 
     def test_results_of_an_older_version_can_be_read(self):
         self.results("a", ["x.h"], ["win.c"])
@@ -157,6 +181,35 @@ class AngularTest(TmpCase):
         table.angular(self.root / "angular.json", "x", "production")
         self.assertEqual(table.imports, [])
 
+    def one(self, build: dict, conf: str) -> dict:
+        self.put("angular.json", json.dumps({"projects": {"x": {"architect": {"build": build}}, "y": "projects/y"}}))
+        table = atlas_tsconst.Table(self.root)
+        table.angular(self.root / "angular.json", "x", conf)
+        return {i["name"]: (i["values"], i["unknown"]) for i in table.dump()["imports"]}
+
+    def test_a_configuration_replaces_the_whole_list(self):
+        self.put("src/a.ts", "export const flag = { on: true };\n")
+        self.put("src/a.x.ts", "export const flag = { on: false };\n")
+        self.put("src/b.ts", "export const b = { on: true };\n")
+        base = {"fileReplacements": [{"replace": "src/a.ts", "with": "src/a.x.ts"}]}
+        prod = {"fileReplacements": [{"replace": "src/b.ts", "with": "src/b.ts"}]}
+        build = {"options": base, "configurations": {"prod": prod, "dev": {}}}
+        self.assertEqual(self.one(build, "prod")["flag"], ({"on": True}, []))
+        self.assertEqual(self.one(build, "dev")["flag"], ({"on": False}, []))
+
+    def test_an_unreadable_original_is_undecided(self):
+        self.put("src/log.ts", "export const log = { on: true, info(m: string) { return m; } };\n")
+        self.put("src/log.prod.ts", "export const log = { on: false };\n")
+        swap = {"fileReplacements": [{"replace": "src/log.ts", "with": "src/log.prod.ts"}]}
+        build = {"configurations": {"prod": swap, "dev": {}}}
+        self.assertEqual(self.one(build, "dev")["log"], ({}, ["..."]))
+        self.assertEqual(self.one(build, "prod")["log"], ({"on": False}, []))
+
+    def test_a_project_given_as_a_path(self):
+        self.one({}, None)
+        with self.assertRaises(atlas_tsconst.TsError):
+            atlas_tsconst.Table(self.root).angular(self.root / "angular.json", "y", None)
+
 
 class SpreadTest(TmpCase):
     """#202"""
@@ -191,6 +244,7 @@ class OutputDirTest(TmpCase):
         super().setUp()
         for rel in (
             "package.json",
+            "src/tsconfig.json",
             "src/build/x.ts",
             "src/build/types.d.ts",
             "dist/x.js",
@@ -199,17 +253,23 @@ class OutputDirTest(TmpCase):
             "packages/p/lib/out/z.ts",
             "src/node_modules/n.js",
             "build/webpack.js",
+            "build/scripts/s.ts",
         ):
             self.put(rel, "export const a = 1;\n")
 
     def test_only_output_directories_are_left_out_and_reported(self):
         out = atlas_tsconst.build(self.root, {})
         self.assertEqual(out["built"], ["packages/p/lib/out/z.ts", "src/build/types.d.ts", "src/build/x.ts"])
-        self.assertEqual(out["excluded"], {"build": 1, "dist": 1, "packages/p/out": 1})
-        self.assertEqual(out["unbuilt"], ["build/webpack.js", "dist/x.js", "packages/p/out/y.js"])
+        self.assertEqual(out["excluded"], {"build": 2, "dist": 1, "packages/p/out": 1})
+        self.assertEqual(out["unbuilt"], ["build/scripts/s.ts", "build/webpack.js", "dist/x.js", "packages/p/out/y.js"])
         self.assertIn("build/webpack.js", atlas_tsconst.build(self.root, {}, None, ["build/"])["built"])
-        with self.assertRaises(atlas_tsconst.TsError):
-            atlas_tsconst.build(self.root, {}, None, ["nothing"])
+        for inner in ("build/scripts", str(self.root / "build/scripts")):  # 置き場の中だけを足す
+            out = atlas_tsconst.build(self.root, {}, None, [inner])
+            self.assertIn("build/scripts/s.ts", out["built"])
+            self.assertIn("build/webpack.js", out["unbuilt"])
+        for wrong in ("nothing", ".."):
+            with self.assertRaises(atlas_tsconst.TsError):
+                atlas_tsconst.build(self.root, {}, None, [wrong])
 
     def test_the_command_names_them(self):
         defines = self.put("defines.json", "{}")
