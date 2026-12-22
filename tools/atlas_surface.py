@@ -136,14 +136,56 @@ COMMENT_RE = re.compile(r"^\s*(//|/\*|\*|#(?!\s*(define|if|el|end|undef|include|
 
 
 TYPE_HEAD_RE = re.compile(
-    r"^\s*(?:template\s*<.*>\s*)?(?:typedef\s+)?(?:class|struct|union|enum|namespace|extern)\b[^()]*\{$"
+    r"^\s*(?:(?:template\s*<.*>|@?[A-Za-z_][\w.]*(?:<[^()]*>)?)\s+)*?"
+    r"(?:class|struct|union|enum|namespace|extern|interface|record)\b(?P<rest>.*)\{$"
 )
 STRING_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])'")
+ATTRIBUTE_RE = re.compile(
+    r"\b(?:alignas|decltype|__attribute__|__declspec|[A-Z][A-Z0-9_]+)\s*\((?:[^()]|\([^()]*\))*\)|@\w+\s*\([^()]*\)"
+)
 
 
 def code_of(line: str) -> str:
     """注釈と文字列の中身を除いた行（括弧を数えるため）。"""
     return re.sub(r"//.*|/\*.*?\*/", "", STRING_RE.sub('""', line)).rstrip()
+
+
+def opens_type(head: str) -> bool:
+    """型や名前空間の宣言か（中のメンバーは別の名前なので、本体を渡さない）。関数なら引数の括弧が残る。"""
+    m = TYPE_HEAD_RE.match(ATTRIBUTE_RE.sub(" ", head))
+    if not m:
+        return False
+    before = m["rest"].split("(", 1)[0]
+    named = r"\b(?:record|class)\s+\w+\s*(?:<[^()]*>)?\s*\("  # 名前のすぐ後に引数を取る型（record P(int x)）
+    return before == m["rest"] or bool(re.search(r"(?<!:):(?!:)", before)) or bool(re.search(named, head))
+
+
+def body_end(lines: list[str], n: int, end: int, limit: int) -> int:
+    """n 行目から始まり end 行目の { で開いた本体の、終わりの行（見つからなければ limit）。"""
+    braces, comment, branches = 0, False, []
+    for i in range(n, limit + 1):
+        line = lines[i - 1]
+        if comment:  # 前の行から続く注釈
+            if "*/" not in line:
+                continue
+            line, comment = line.split("*/", 1)[1], False
+        code = code_of(line)
+        if "/*" in code:
+            code, comment = code.split("/*", 1)[0], True
+        directive = re.match(r"\s*#\s*(if|el|endif)", code)
+        if directive:  # 枝ごとに { があるときは、どの枝も同じ深さから数える
+            kind = directive.group(1)
+            if kind == "if":
+                branches.append(braces)
+            elif kind == "el" and branches:
+                braces = branches[-1]
+            elif kind == "endif" and branches:
+                branches.pop()
+            continue
+        braces += code.count("{") - code.count("}")
+        if i >= end and braces <= 0 and not branches:
+            return i
+    return limit
 
 
 def decl_range(lines: list[str], n: int) -> tuple[int, int]:
@@ -158,23 +200,23 @@ def decl_range(lines: list[str], n: int) -> tuple[int, int]:
     end = n
     macro = lines[n - 1].lstrip().startswith("#")  # マクロの定義は、行末の \ が続くあいだ
     depth = 0  # 引数の途中の , では切らない
+    head = ""
     while end < len(lines) and end - n < DECL_LINES - 1:
         code = re.sub(r"//.*|/\*.*?\*/", "", lines[end - 1]).rstrip()
         depth += code.count("(") - code.count(")")
-        if not code.endswith("\\") if macro else re.search(r"[;{]$" if depth > 0 else r"[;{},]$", code):
+        head = f"{head} {code_of(lines[end - 1]).strip()}"
+        # コンストラクタの初期化の並び（) : a_(a),）の , では切らない
+        members = re.search(r"\)\s*(?:noexcept\s*)?:(?!:)", head)
+        stop = r"[;{]$" if depth > 0 else r"[;{}]$" if members else r"[;{},]$"
+        if not code.endswith("\\") if macro else re.search(stop, code):
             break
         end += 1
-    code = code_of(lines[end - 1])
-    head = " ".join(code_of(x) for x in lines[n - 1 : end])
-    if macro or not code.endswith("{") or "(" not in head or TYPE_HEAD_RE.match(head):
+    if macro or not code_of(lines[end - 1]).endswith("{"):
         return start, end
-    braces = head.count("{") - head.count("}")
-    limit = min(len(lines), n + DEF_LINES - 1)
-    while braces > 0 and end < limit:
-        end += 1
-        code = code_of(lines[end - 1])
-        braces += code.count("{") - code.count("}")
-    return start, end
+    head = " ".join(code_of(x).strip() for x in lines[n - 1 : end])
+    if "(" not in head or opens_type(head):
+        return start, end
+    return start, body_end(lines, n, end, min(len(lines), n + DEF_LINES - 1))
 
 
 def def_range(lines: list[str], n: int) -> tuple[int, int]:

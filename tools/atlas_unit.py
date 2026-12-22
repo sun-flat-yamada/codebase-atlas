@@ -743,9 +743,27 @@ def unread_claims(verdict: dict, ids: list[str]) -> list[str]:
     return [i for i in ids if i not in checked]
 
 
+FACT_RE = re.compile(r"\s*(?:\[\[)?(F-[A-Za-z0-9][A-Za-z0-9-]*)(?:\]\])?\s*")
+
+
+def rejected_ids(verdict: dict) -> list[str] | None:
+    """検証役が合わないとした主張の ID（要約への指摘は除く）。どの主張のことか決められない指摘があれば None。"""
+    out = []
+    for x in verdict.get("problems") or []:
+        m = FACT_RE.fullmatch(x["fact"])
+        if m:
+            out.append(m.group(1))
+        elif x["fact"].strip().lower() != "summary":
+            return None
+    return out
+
+
 def accepted_claims(output: dict, verdict: dict, fact_id_of, generated: int) -> list[dict]:
     """差し戻しでも、検証役が読んで合っているとした主張。合わない主張が多い出力では、残りも信用しない。"""
-    named = set(re.findall(r"F-[A-Za-z0-9][A-Za-z0-9-]*", " ".join(x["fact"] for x in verdict["problems"])))
+    rejected = rejected_ids(verdict)
+    if rejected is None:
+        return []
+    named = set(rejected)
     ids = [fact_id_of(c) for c in output["claims"]]
     unread = set(unread_claims(verdict, ids))
     if not named <= set(ids) or (generated - len(named)) * KEEP_RATIO[1] < generated * KEEP_RATIO[0]:
@@ -770,7 +788,7 @@ def drop_claims(output: dict, verdict: dict, fact_id_of, generated: int) -> tupl
     """
     reasons: dict[str, str] = {}
     for x in verdict["problems"]:
-        m = re.fullmatch(r"\s*(?:\[\[)?(F-[A-Za-z0-9][A-Za-z0-9-]*)(?:\]\])?\s*", x["fact"])
+        m = FACT_RE.fullmatch(x["fact"])
         if not m:  # 要約への指摘や、1 つの欄にいくつも書いたもの。どれを外すかを機械で決めない
             return None, [], f"1 つの主張の ID ではない所への指摘です: {x['fact'][:40]}"
         reasons[m.group(1)] = " ".join(x["reason"].split())
