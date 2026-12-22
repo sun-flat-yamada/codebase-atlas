@@ -6107,7 +6107,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps.set_defaults(func=cmd_plan_sample)
     pt = with_repo(pls.add_parser("terms", help="用語の候補をコードグラフから決定的に出す（参考。#28）"))
     pt.add_argument("--graph", required=True)
-    pt.add_argument("--top", type=int, default=100)
+    pt.add_argument("--top", type=int, default=200, help="候補の数（既定の 200 は #28 の測定から）")
     pt.set_defaults(func=cmd_plan_terms)
     pr = with_repo(pls.add_parser("render", help="正本から work-plan・roadmap・計画レビューの資料を作る"))
     pr.add_argument("--graph")

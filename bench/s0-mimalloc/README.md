@@ -72,3 +72,28 @@ S0 の後に、`make_units.py` の役は本体の `atlas_run.py plan units --vie
 
 語の一致で数えるので、概念の再現率は上振れしやすい（語が出ても正しく説明しているとは限らない）。中身の正しさは
 検証役（`verify`）と、報告書の抜き取りの確認で見る。
+
+## 用語・A/A・モデルの測定（#28・#30・#29）
+
+結果は [docs/evaluations/2026-12-22-determinism-measurements.md](../../docs/evaluations/2026-12-22-determinism-measurements.md)。
+
+```bash
+B=bench/s0-mimalloc
+# 用語の候補: 決定的（det）・LLM だけ（llm）・決定的な候補に LLM が名付け（name）
+python3 $B/terms/llm_terms.py det <graph.json> det200.json --top 200
+python3 $B/terms/llm_terms.py llm "$WORK/target" llm-1.json
+python3 $B/terms/llm_terms.py name det200.json name-1.json
+python3 -I $B/terms/score_terms.py $B/terms/terms_key.json "$WORK/answer-key" det=det200.json llm=llm-1.json name=name-1.json
+# A/A: 同じ設定を 2 つの名前で書く
+cat > arms.json <<'JSON'
+{"arms": {
+  "knowledge-1": {"cmd": ["python3", "-I", "bench/s0-mimalloc/ab/arm_claude.py"], "env": {"AB_KNOWLEDGE": "on"}},
+  "knowledge-2": {"cmd": ["python3", "-I", "bench/s0-mimalloc/ab/arm_claude.py"], "env": {"AB_KNOWLEDGE": "on"}},
+  "code-only": {"cmd": ["python3", "-I", "bench/s0-mimalloc/ab/arm_claude.py"], "env": {"AB_KNOWLEDGE": "off"}}
+}}
+JSON
+AB_TARGET="$WORK/target" AB_WORK="$WORK/ab" python3 tools/atlas_ab.py run --problems $B/ab/problems.json --arms arms.json --repeats 2 --out results.jsonl
+python3 tools/atlas_ab.py report --results results.jsonl --base knowledge-1
+# モデル: 合格済みの単位を、写しごとに作り直して確かめる
+#   ask --unit-file <定義> --unit <単位> --redo --model <モデル> → verify --unit-file <定義> --model sonnet
+```

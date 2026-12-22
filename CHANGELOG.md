@@ -14,6 +14,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   `01-plan/plan/entries.tsv`. `plan surface` joins the listings of the Playbooks that have `list-surface`, names the ones
   that do not, and stops when one that has it fails. With a single Playbook the settings and records are unchanged.
   A Playbook given by an outside path is kept by `upgrade-tool` (it used to be lost).
+- Measurements that #28, #29 and #30 were waiting for, on mimalloc
+  (`docs/evaluations/2026-12-22-determinism-measurements.md`): term candidates from the code graph plus LLM naming reach the
+  coverage of an LLM reading every header at about 1/9 of the cost; two identical arms of `atlas_ab.py` differ by 18% in
+  cost (the six questions were too easy to measure correctness); `haiku` has about six times as many claims rejected as `sonnet`, so units stay on `sonnet`.
+  `plan terms --top` now defaults to 200 (was 100).
 - `ATLAS_VERIFY_REJECT=drop` (default for new installs, #34): when the verifier rejects some claims of a unit, only
   those claims are dropped and the rest are kept as verified, instead of redoing the whole unit. The dropped claims and
   reasons are recorded in `units.jsonl`. The unit is still redone when the verifier did not list every kept claim as
