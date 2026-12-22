@@ -11450,6 +11450,58 @@ int after_quote(void);
 EOF
 cc_eq "#if の両側の関数の頭・生文字列・桁区切りの後の宣言も数える（#204）" \
   "$(bash "$_ccg" list-ep "$CC/tpl" 2>&1 | cut -f2 | tr '\n' ' ')" 'both both after_if in_scope after_raw after_digit after_quote '
+# 関数の中の { と } が、別々の #if に分かれている形。何も開閉しない側を採ると、深さが戻らない・浅くなりすぎる（#204）
+cat > "$CC/tpl/inc/u.h" <<'EOF'
+int split1(int x) {
+#ifdef A
+  if (x) {
+#endif
+    foo();
+#ifdef A
+  }
+#else
+  bar();
+#endif
+  return 0;
+}
+int split2(int x) {
+#if A
+  if (x) {
+#elif B
+  // always
+#else
+  // always
+#endif
+    foo(x);
+#if A
+  }
+#endif
+  Helper h(x);
+}
+int after_split(void);
+EOF
+cc_eq "関数の中の { と } が別々の #if に分かれていても、深さが元に戻る（#204）" \
+  "$(bash "$_ccg" list-ep "$CC/tpl" 2>&1 | cut -f2 | tr '\n' ' ')" 'split1 split2 after_split '
+cat > "$CC/tpl/inc/u.h" <<'EOF'
+class Db {
+ public:
+  int in(int x) {
+#ifdef A
+    if (x) {
+#endif
+      foo();
+#ifdef A
+    }
+#else
+    bar();
+#endif
+    return 0;
+  }
+  int Get(int x);
+};
+EOF
+cc_eq "公開メンバの列挙も、別々の #if に分かれた { と } で止まらない（#204）" \
+  "$(API_CLASSES='Db' bash "$_ccg" list-surface "$CC/tpl" 2>/dev/null | cut -f2 | tr '\n' ' ')" 'Db::in Db::Get '
 rm -rf "$CC/tpl" "$WORK/c-cpp-warn"
 ln -s "$CC" "$WORK/c-cpp-link"
 cc_eq "シンボリックリンクで渡しても同じ数を返す" "$(bash "$_ccg" ep "$WORK/c-cpp-link" 2>>"$_cce")" 6
