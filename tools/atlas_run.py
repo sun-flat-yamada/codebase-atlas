@@ -19,6 +19,7 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
   upgrade-tool  codebase-atlas の checkout から、解析対象のツールの写しを入れ替える
   sync          解析対象の新しいコードを、元のブランチから調査の本線へ取り込む
   start         本線から解析用ブランチを切って走行を始める（setup・plan・explore・update・audit）
+  survey        初期化 1 段目: ビルドの仕組みと構成の候補を調べ（scan）、人の回答で確定する（confirm。#12）
   approve-plan  初期化 2 段目: 人が調査計画（01-plan/plan.md）を承認した記録を書く
   milestone     ゲートに合格した分を、解析用ブランチから本線へマージコミットで取り込む（走行は続く）
   finish        走行を終えて本線へ取り込む
@@ -87,6 +88,7 @@ import atlas_plan  # noqa: E402
 import atlas_review  # noqa: E402
 import atlas_skills  # noqa: E402
 import atlas_surface  # noqa: E402
+import atlas_survey  # noqa: E402
 import atlas_unit  # noqa: E402
 import atlas_units  # noqa: E402
 import atlas_view  # noqa: E402
@@ -102,6 +104,10 @@ FRAMEWORK_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_FILE = "atlas.config.env"
 KINDS = ("setup", "plan", "explore", "update", "audit")
 LOCK_FILE = "00-setup/configurations.lock.json"
+CONFIGS_FILE = "00-setup/configurations.md"  # 確定した構成の一覧（人が読む正本。#12）
+CANDIDATES_FILE = "00-setup/configurations.candidates.md"  # セットアップ時の調査の結果（確定後も残す）
+CANDIDATES_JSON = "00-setup/configurations.candidates.json"
+ANSWERS_FILE = "00-setup/configurations.answers.json"  # 人の回答（採る・外す・足す）
 PLAN_FILE = atlas_plan.PLAN_MODEL  # 計画の正本（#41）。承認はこのファイルのハッシュに付く
 APPROVAL_FILE = "01-plan/plan-approval.json"
 LESSONS_FILE = "review/lessons.md"  # この解析対象に固有の教訓（LL-N。#48）
@@ -555,7 +561,7 @@ def check_prerequisites(repo: Path, kind: str) -> None:
         )
 
 
-def check_completion(repo: Path, kind: str) -> None:
+def check_completion(repo: Path, kind: str, commit: str = "") -> None:
     """走行を終える前に、その種類の成果がそろっているか。"""
     if kind == "setup":
         lock = repo / LOCK_FILE
@@ -565,6 +571,9 @@ def check_completion(repo: Path, kind: str) -> None:
             json.loads(lock.read_text(encoding="utf-8"))
         except json.JSONDecodeError as e:
             raise InputError(f"{LOCK_FILE} が JSON として読めません: {e}") from e
+        problems = survey_problems(repo, commit)
+        if problems:
+            raise InputError("構成の確定に抜けがあります:\n" + "\n".join(f"  - {p}" for p in problems))
     if kind == "plan" and not plan_approved(repo):
         raise InputError(
             f"調査計画の承認（{APPROVAL_FILE}）がまだありません。人が approve-plan してからコミットしてください"
@@ -711,7 +720,7 @@ README = """# codebase-atlas（このリポジトリのコードベース調査�
 
 | 置き場 | 中身 |
 |--------|------|
-| `00-setup/` | 構成の候補と確定（`configurations.lock.json`）、分母を縮める判断（`decisions.md`） |
+| `00-setup/` | 候補（`configurations.candidates.md`）と確定（`configurations.lock.json`）、判断（`decisions.md`） |
 | `01-plan/` | 調査計画（正本は `plan/model.json`）と承認の記録 |
 | `facts/` | 事実の台帳（2 系統の正本） |
 | `ai-knowledge/` | AI 用のナレッジ（入口は `AGENTS.md`、一覧は `index.json`） |
@@ -1034,6 +1043,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     print(f"installed {repo} (mainline atlas/{name}, source branch {source_branch})")
     # 初期化 1 段目（構成の確定）の記録も解析用ブランチに置く（#40）。
     begin_run(repo, load_config(repo), "setup", args.model or "")
+    print("次: survey scan でビルドの仕組みと構成の候補を調べる")
     return 0
 
 
@@ -1122,6 +1132,181 @@ def cmd_approve_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---- セットアップ時の調査と確定（#12。designs/configuration-views.md） ---------------------------------
+
+
+def setup_run(repo: Path) -> str:
+    branch, run = active_run(repo, load_state(repo))
+    if run["kind"] != "setup":
+        raise InputError(f"構成の調査と確定は setup の走行で行います（いまは {run['kind']}）")
+    return branch
+
+
+def read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise InputError(f"{path.name} が JSON として読めません: {e}") from e
+
+
+def commit_paths(repo: Path, paths: list[str], message: str) -> None:
+    """paths だけをコミットする（人が並べて書いている、ほかの変更は巻き込まない）。"""
+    git(repo, "add", "--", *paths)
+    if git(repo, "status", "--porcelain", "--", *paths):
+        git(repo, "commit", "-q", "-m", message, "--", *paths)
+
+
+def cmd_survey_scan(args: argparse.Namespace) -> int:
+    """断面を読んで、ビルドの仕組みと構成の候補を書き、人への確認の依頼と回答のひな形を置く（ビルドは走らせない）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    branch = setup_run(repo)
+    exclude = atlas_graph.compile_exclude(cfg.get("SOURCE_EXCLUDE", ""))
+    commit = run_snapshot(repo, branch) or source_snapshot(repo.parent)
+    result = atlas_survey.survey(
+        source_export(repo, commit), commit, lambda path: atlas_graph.is_excluded(path, exclude)
+    )
+    write_json(repo / CANDIDATES_JSON, result)
+    text = atlas_survey.render(result, ANSWERS_FILE)
+    (repo / CANDIDATES_FILE).write_text(text, encoding="utf-8", newline="\n")
+    paths = [CANDIDATES_JSON, CANDIDATES_FILE]
+    if (repo / ANSWERS_FILE).is_file():
+        print(
+            f"note: {ANSWERS_FILE} はそのまま残しました（候補が変わっていれば confirm が知らせます）", file=sys.stderr
+        )
+    else:
+        write_json(repo / ANSWERS_FILE, atlas_survey.answers_template(result))
+        paths.append(ANSWERS_FILE)
+    commit_paths(repo, paths, "atlas: survey build configurations")
+    recommended = sum(1 for c in result["candidates"] if c["recommended"])
+    print(f"wrote {CANDIDATES_FILE}（候補 {len(result['candidates'])} 件、うちおすすめ {recommended} 件）")
+    print(f"次: 人が {CANDIDATES_FILE} を読み、{ANSWERS_FILE} に回答を書いて、survey confirm --by <名前>")
+    return 0
+
+
+def adr_sections(text: str) -> dict[str, str]:
+    """ADR の番号（ADR-N）→ その節。コメントの中の記載例は数えない。"""
+    shown = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    parts = re.split(r"^(?=## )", shown, flags=re.M)
+    return {f"ADR-{m.group(1)}": part for part in parts if (m := ADR_HEAD_RE.match(part))}
+
+
+def add_adr(repo: Path, title: str, body: str, supersedes: str = "") -> str:
+    """body の ADR を足して番号を返す。同じ中身の ADR がもうあれば（確定のやり直し）、それを使う。"""
+    path = repo / DECISIONS_FILE
+    text = path.read_text(encoding="utf-8") if path.is_file() else DECISIONS_TEMPLATE
+    sections = adr_sections(text)
+    same = [supersedes] if supersedes else list(sections)
+    kept = next((n for n in same if body in sections.get(n, "")), "")
+    if kept:
+        return kept
+    adr = f"ADR-{max((int(n[4:]) for n in sections), default=0) + 1}"
+    head = f"## {adr}: {title}\n\n- **判断日**: {now_iso()[:10]}\n"
+    head += f"- **Supersedes**: {supersedes}\n" if supersedes in sections else ""
+    path.write_text(text.rstrip("\n") + f"\n\n{head}{body}", encoding="utf-8", newline="\n")
+    return adr
+
+
+def survey_record(lock: object) -> dict:
+    record = lock.get("survey") if isinstance(lock, dict) else None
+    return record if isinstance(record, dict) else {}
+
+
+def cmd_survey_confirm(args: argparse.Namespace) -> int:
+    """人の回答から、確定した構成の一覧と lock を書き、外した候補の ADR を足す。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    branch = setup_run(repo)
+    by = " ".join(args.by.split())
+    if not by:
+        raise InputError("--by（確定した人）が空です")
+    for rel, how in ((CANDIDATES_JSON, "survey scan を先に走らせてください"), (ANSWERS_FILE, "人の回答がありません")):
+        if not (repo / rel).is_file():
+            raise InputError(f"{rel} がありません。{how}")
+    result = read_json(repo / CANDIDATES_JSON)
+    commit = run_snapshot(repo, branch) or source_snapshot(repo.parent)
+    if result.get("source_commit") != commit:
+        raise InputError(
+            f"候補の断面（{str(result.get('source_commit'))[:7]}）が走行の断面（{commit[:7]}）と違います。"
+            "survey scan をやり直してください"
+        )
+    ref = f"{mainline(cfg)}:{ATLAS_DIR}/{LOCK_FILE}"  # 本線に取り込んだ確定。同じ走行の中の書き直しは減らしたと数えない
+    before: list[str] = []
+    if git_ok(repo, "cat-file", "-e", ref):
+        try:
+            before = atlas_human.config_names(json.loads(git(repo, "show", ref)))
+        except json.JSONDecodeError as e:
+            raise InputError(f"本線の {LOCK_FILE} が JSON として読めません: {e}") from e
+    try:
+        decision = atlas_survey.decide(result, read_json(repo / ANSWERS_FILE), before)
+    except atlas_survey.SurveyError as e:
+        raise InputError(f"{ANSWERS_FILE}: {e}") from e
+    paths = [LOCK_FILE, CONFIGS_FILE, CANDIDATES_JSON, CANDIDATES_FILE, ANSWERS_FILE]
+    old = str(survey_record(read_json(repo / LOCK_FILE)).get("adr") or "") if (repo / LOCK_FILE).is_file() else ""
+    if decision["dropped"]:
+        add_adr(repo, "確定した構成を対象から外す", atlas_survey.dropped_adr(decision, by))
+    if decision["excluded"]:
+        adr = add_adr(repo, "構成の候補を対象から外す", atlas_survey.excluded_adr(decision, by), old)
+    elif old:  # 前に外した候補を、すべて対象にした
+        adr = add_adr(repo, "外していた候補を見直す", "- **決定**: 外したままの候補は無い\n", old)
+    else:
+        adr = ""
+    if (repo / DECISIONS_FILE).is_file():
+        paths.append(DECISIONS_FILE)
+    lock = {
+        "source_commit": commit,
+        "configurations": decision["configurations"],
+        "tools": tool_versions(),
+        "confirmed_by": by,
+        "confirmed_at": now_iso(),
+        "survey": {
+            "candidates_sha256": sha256_file(repo / CANDIDATES_JSON),
+            "build_system": decision["build_system"],
+            "excluded": sorted(decision["excluded"]),
+            "adr": adr,
+        },
+    }
+    write_json(repo / LOCK_FILE, lock)
+    text = atlas_survey.render_confirmed(lock, CANDIDATES_FILE, DECISIONS_FILE)
+    (repo / CONFIGS_FILE).write_text(text, encoding="utf-8", newline="\n")
+    commit_paths(repo, paths, f"atlas: confirm configurations ({by})")
+    print(f"confirmed {len(lock['configurations'])} 件: {', '.join(lock['configurations'])}（{LOCK_FILE}）")
+    print("次: finish で本線に取り込み、start plan で計画の走行を始める（構成ビューと索引を作り、")
+    print("    plan init・plan sample・plan render で資料を作って、人が approve-plan で承認する）")
+    return 0
+
+
+def survey_problems(repo: Path, commit: str) -> list[str]:
+    """調査の候補が、採ったか外した理由（ADR）つきかのどちらかになっているか。調べていない（手で確定した）ときは見ない。"""
+    if not (repo / CANDIDATES_JSON).is_file():
+        return []
+    result, lock = read_json(repo / CANDIDATES_JSON), read_json(repo / LOCK_FILE)
+    record = survey_record(lock)
+    if not record:
+        return [
+            f"候補を調べた後に確定していません（{LOCK_FILE} に survey の記録が無い）。survey confirm を走らせてください"
+        ]
+    if record.get("candidates_sha256") != sha256_file(repo / CANDIDATES_JSON):
+        return [f"{CANDIDATES_JSON} が、確定したときのものと違います。survey confirm をやり直してください"]
+    if commit and {result.get("source_commit"), lock.get("source_commit")} != {commit}:
+        return [
+            f"候補か確定が、走行の断面（{commit[:7]}）のものではありません。survey scan と confirm をやり直してください"
+        ]
+    configs = lock.get("configurations")
+    entries = configs.values() if isinstance(configs, dict) else []
+    adopted = [c.get("candidate") for c in entries if isinstance(c, dict)]
+    excluded = record.get("excluded")
+    excluded = excluded if isinstance(excluded, list) else []
+    problems = [
+        f"採否の記録が無い候補: {c['id']}" for c in result["candidates"] if c["id"] not in [*adopted, *excluded]
+    ]
+    path = repo / DECISIONS_FILE
+    sections = adr_sections(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if excluded and record.get("adr") not in list(sections):
+        problems.append(f"外した候補の理由（{record.get('adr') or 'ADR'}）が {DECISIONS_FILE} にありません")
+    return capped(problems, "構成の候補")
+
+
 def merge_into_mainline(repo: Path, cfg: dict[str, str], branch: str, what: str) -> None:
     main = mainline(cfg)
     git(repo, "switch", "-q", main)
@@ -1164,7 +1349,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
     branch, run = active_run(repo, state)
     require_clean(repo)
     require_mainline_intact(repo, cfg)
-    check_completion(repo, run["kind"])
+    check_completion(repo, run["kind"], run_snapshot(repo, branch))
     before = git(repo, "rev-parse", "HEAD")
     record_denominator(repo, cfg, branch)
     try:
@@ -6286,6 +6471,14 @@ def build_parser() -> argparse.ArgumentParser:
     gt = with_repo(sub.add_parser("gate", help="調査用のゲート（2 層）"))
     gt.add_argument("layer", choices=["milestone", "finish", "resume"])
     gt.set_defaults(func=cmd_gate)
+
+    sv = sub.add_parser("survey", help="セットアップ時に、ビルドの仕組みと構成の候補を調べて確定する（#12）")
+    svs = sv.add_subparsers(dest="survey_command", required=True)
+    ss = with_repo(svs.add_parser("scan", help="断面を読んで候補と根拠を書く（ビルドは走らせない）"))
+    ss.set_defaults(func=cmd_survey_scan)
+    sc = with_repo(svs.add_parser("confirm", help="人の回答から、構成の一覧・lock・外した候補の ADR を書く"))
+    sc.add_argument("--by", required=True, help="確定した人の名前")
+    sc.set_defaults(func=cmd_survey_confirm)
 
     en = with_repo(sub.add_parser("encodings", help="断面のファイルを文字コード別に数える（書かない）"))
     en.add_argument("--root", help="数えるディレクトリ（既定は断面の写し）")

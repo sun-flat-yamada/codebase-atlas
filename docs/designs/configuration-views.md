@@ -229,8 +229,8 @@ sequenceDiagram
 | CMake | `CMakeLists.txt`・`CMakePresets.json` | プリセットの `configurePresets`、`option()` と `CMAKE_BUILD_TYPE` の値 |
 | Kconfig | `Kconfig`・`*_defconfig`・`.config` | `configs/` などにある defconfig の一覧 |
 | Make 系 | `Makefile`・`*.mk`・`configure.ac` | `ifeq`/`ifdef` で切り替わる変数、`configure` の `--enable-*` |
-| その他のビルド | `meson.build`・`BUILD`/`BUILD.bazel`・`SConstruct`・独自のスクリプト | 見分けられたものだけ記録し、独自のものは人に聞く |
-| TypeScript | `tsconfig*.json`・`package.json` の `scripts` | 複数の `tsconfig` や環境変数での切り替え |
+| その他のビルド | `meson.build`・`.gn`・`.bazelrc`・`SConstruct`・`*.vcxproj`・`Cargo.toml`・独自のスクリプト | 見分けられたものだけ記録し、独自のものは人に聞く |
+| TypeScript | `tsconfig*.json`・`angular.json`・`package.json` の `scripts`・バンドラの設定 | 複数の `tsconfig`、Angular の構成、ビルドの `scripts` と `define` |
 | CI | `.github/workflows/*`・`.gitlab-ci.yml`・`Jenkinsfile` | ビルドの行列（`matrix`）に並ぶ構成 |
 | 条件の多さ | `#if`/`#ifdef` に出てくるマクロ | よく出るマクロの上位と、どの候補で値が決まるか |
 
@@ -249,6 +249,7 @@ sequenceDiagram
 | ファイル | 中身 |
 |---------|------|
 | `00-setup/configurations.candidates.md` | 調査の結果（候補と根拠）。確定後も残し、何を見て決めたかを追えるようにする |
+| `00-setup/configurations.candidates.json`・`configurations.answers.json` | 候補の機械が読む形と、人の回答 |
 | `00-setup/configurations.md` | 確定した構成の一覧（名前・ビルドのオプション・意味）。人が読む正本 |
 | `00-setup/configurations.lock.json` | 機械が読む形。構成名 → ビルドのオプション・断面コミット・道具の版 |
 | ADR | 対象から外した候補と、その理由（後から足すときの手がかり） |
@@ -258,11 +259,38 @@ sequenceDiagram
 
 ### セットアップ手順への組み込み
 
-- 調査は段階 2 の構成ビュー生成器と同じ道具（`tools/`、Python 標準ライブラリ）に `survey` として置く予定。
-- 調査ワークフローの入口（[investigation-workflow.md](investigation-workflow.md)）が、初期化の 1 段目として調査と確認を行う。
-  既存の `init.sh` と Phase 0 の手順書は変えない（2026-12-19 決定）。
-- 道具ができるまでは、解析用コンテナの手順（[analysis-devcontainer.md](../analysis-devcontainer.md) の
-  「ビルドの仕組みと構成を確定する」）にある手作業で同じ流れを踏む。
+調査ワークフローの入口（[investigation-workflow.md](investigation-workflow.md)）の初期化の 1 段目（`setup` の走行）で行う。
+既存の `init.sh` と Phase 0 の手順書は変えない（2026-12-19 決定）。道具は `tools/atlas_survey.py`（Python 標準ライブラリだけ。#12）。
+
+1. `atlas_run.py survey scan`: 断面を読んで `configurations.candidates.md`（人が読む確認の依頼）・`configurations.candidates.json`
+   （機械が読む同じ中身）・`configurations.answers.json`（回答のひな形）を書き、解析用ブランチにコミットする。
+2. 人が候補を読み、`configurations.answers.json` に回答を書く。
+3. `atlas_run.py survey confirm --by <名前>`: 回答から `configurations.md`・`configurations.lock.json`・外した候補の ADR を書く。
+4. `finish` で本線に取り込み、`start plan` で計画の走行（初期化の 2 段目）に進む。lock が本線に無い間、`plan` 以降は始まらない。
+
+回答の形（どの欄も人が決める。ひな形の空の欄を埋めないと確定できない）:
+
+```json
+{
+  "build_system": "CMake",
+  "adopt": [{"candidate": "cmake-preset:product", "name": "product", "meaning": "出荷する製品"}],
+  "exclude": [{"match": "ci:*", "reason": "OS の違いだけで、製品の構成は変わらない"}],
+  "add": [{"name": "field", "meaning": "現地調整用", "build": "cmake", "options": ["-DFIELD=ON"]}],
+  "drop": [{"name": "old", "reason": "前に確定した構成を減らすときの理由"}]
+}
+```
+
+- **どの候補も、採るか、理由つきで外すかのどちらかになるまで確定しない。** `exclude` の `match` は候補の ID か glob で、
+  `adopt` に書いた候補には効かない。1 つの候補から、オプションの違う 2 つの構成を作ってもよい（`options` を書くと候補の値を置き換える）。
+- CI の行列の値からはビルドのオプションが決まらないので、採るときは `build` と `options` も書く。
+- 前に本線に取り込んだ構成が減るときは、`drop` に理由が無いと止まる（HOLD-1）。理由は ADR の「分母から外す」に書かれ、
+  完了のゲート（#44）が前の走行の分母と比べる。
+- `finish` は、候補を調べたのに確定していない・確定の後で候補が変わった・採否の記録や外した理由（ADR）が無い・
+  候補と確定が走行の断面のものでないときに止まる。断面が変わった後の `setup` では、`scan` からやり直す（回答のファイルは残る）。
+  `survey scan` を使わずに lock を手で書いた場合は、候補との突き合わせはしない。
+- 正規表現と字下げで読むので、マクロや変数で組み立てた構成、別のリポジトリにある設定、CMake のプリセットの `include` に変数が入るものは
+  見つからない。CI の行列が式や別名のとき、JSON が壊れているときなど、見つけたのに読めなかったものは「注意」に書く。`third_party`・`vendor`・`node_modules` などの下は調べず、除いた置き場を一覧に出す。
+- 「ファイル数」は翻訳単位の数の上限のめやす。構成ごとの正しい数は `compile_commands.json` を作るまで分からない。
 
 ## 既存の仕組みから借りるもの
 
