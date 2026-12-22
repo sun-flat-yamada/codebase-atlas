@@ -139,6 +139,16 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(atlas_surface.decl_range(lines, 3), (1, 4))
         self.assertEqual(atlas_surface.def_range(["int f(void) { return 1; }", "int z;"], 1), (1, 1))
 
+    def test_class_members_are_found_by_their_last_name(self):
+        """クラス::名前 の名前は、クラスの中の宣言には最後の名前だけがある。長い注釈は宣言に付けて渡す（#34）。"""
+        lines = ["struct Opt {", *["  // 注釈"] * 12, "  bool sync = false;", "", "  int other;", "};"]
+        rows = atlas_surface.parse("option\tOpt::sync\t./a.h:14\tdecl\noption\tOpt::gone\t./a.h:14\tdecl\n")["option"]
+        [unit], hidden = atlas_surface.build_units(
+            "option", rows, lambda rel: lines, lambda rel, n: False, lambda rel: "core", "linux", []
+        )
+        self.assertEqual((unit["must_name"], hidden), (["Opt::sync"], ["Opt::gone"]))
+        self.assertEqual(unit["sources"], [{"path": "a.h", "start": 2, "end": 14}])
+
 
 class StageOneTest(unittest.TestCase):
     MUST = ["lib_alloc", "lib_alloc_at", "lib_free"]
@@ -166,6 +176,18 @@ class StageOneTest(unittest.TestCase):
     def test_a_name_must_be_cited(self):
         [problem] = self.check(claim("lib_alloc・lib_alloc_at・lib_free がある。", ("include/lib.h", 3, 5)))
         self.assertIn("根拠にしていません: lib_free", problem)
+
+    def test_a_member_must_be_written_with_its_class(self):
+        files = {"a.h": ["struct Opt {", "  bool sync = false;", "};"]}
+        given = [{"path": "a.h", "start": 1, "end": 3}]
+
+        def check(text: str, line: int) -> list[str]:
+            output = {"claims": [claim(text, ("a.h", line, line))]}
+            return atlas_surface.missing_names(output, ["Opt::sync"], given, files.__getitem__)
+
+        self.assertEqual(check("Opt::sync は同期する", 2), [])
+        self.assertIn("Opt::sync", check("sync は同期する", 2)[0])  # どのクラスの sync か分からない
+        self.assertIn("根拠にしていません", check("Opt::sync は同期する", 3)[0])
 
     def test_a_list_of_names_is_not_a_claim(self):
         must = [f"f{i}" for i in range(7)]
@@ -477,6 +499,106 @@ class ListSurfaceTest(unittest.TestCase):
                 "option\tlib_option_c\t./include/lib.h:8\tdecl",
             ],
         )
+
+    MEMBERS = """#include <memory>
+namespace lib {
+class Fwd;
+class LIB_API Db final : public Base<int>, private Other {
+ public:
+  Db() : a_{1}, b_(2) {}
+  explicit Db(const Opt& o);
+  virtual ~Db() {}
+  Db& operator=(const Db&) = delete;
+  virtual Status Put(const std::string& key,  // key; {
+                     const Slice& v = {}) = 0;
+  Status Put(int a) { if (a) { return x; } return y; }
+  static Status Open(const Opt& o);
+  void Each(void* arg, bool (*fn)(void* a, int n));
+  void Gone() = delete;
+  template <typename T, int N = (1 > 0)>
+  T Get() const;
+  struct Iter {
+    void Next();
+    int pos = 0;
+  };
+  enum class Mode : char { kA = 1, kB };
+  using X = int;
+#if 1
+  int tail;
+#endif
+
+ protected:
+  void Hidden();
+
+ private:
+  int a_;
+  struct Secret { int no; };
+};
+struct Opt : public Base {
+  // first; comment {
+  bool sync = false;
+  uint64_t big = 1'000;
+  std::vector<std::pair<int, int>> pairs{{1, 2}, {3, 4}};
+  std::shared_ptr<Db> db = nullptr;
+  std::function<void(int)> cb = [](int) { return; };
+  void (*hook)(int) = nullptr;
+  int lo, hi;
+  int bits : 3;
+  char buf[8];
+  static constexpr int kMax = 3;
+  Opt() {}
+  Opt* Tune(int n);
+};
+inline void free_fn(Opt* o) { o->sync = true; }
+}  // namespace lib
+"""
+
+    def members(self, sub: str, **env: str) -> tuple[list[str], str]:
+        script = Path(__file__).resolve().parents[1] / "playbooks" / "c-cpp" / "gate-snippets.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "include" / "db.h").write_text(self.MEMBERS, encoding="utf-8")
+            (root / "db.cc").write_text(
+                "namespace lib {\nStatus Db::Open(const Opt& o) {\n  return x;\n}\n"
+                "Opt* lib::Opt::Tune(int n) { return this; }\nvoid Other::Put(int a) {}\n}\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["bash", str(script), sub, str(root)],
+                capture_output=True,
+                text=True,
+                check=True,
+                env={"PATH": "/usr/local/bin:/usr/bin:/bin", **env},
+            )
+        return proc.stdout.splitlines(), proc.stderr
+
+    def test_public_members_of_classes_and_structs(self):
+        """クラスの公開メンバ関数と、構造体のデータメンバ（#34 S0 の 2 つ目。C++ の API は関数の一覧に出ない）。"""
+        rows, _ = self.members("list-members")
+        got = [tuple(r.split("\t")[1:]) for r in rows]
+        self.assertEqual(
+            [n for n, k in got if k == "func"],
+            ["Db::Put", "Db::Put", "Db::Open", "Db::Each", "Db::Get", "Db::Iter::Next", "Opt::Tune"],
+        )
+        self.assertEqual(
+            [n for n, k in got if k == "field"],
+            ["Db::Iter::pos", "Db::tail"] + [f"Opt::{n}" for n in "sync big pairs db cb hook lo hi bits buf".split()],
+        )
+        self.assertIn("./include/db.h:10\tDb::Put\tfunc", rows)
+
+    def test_surface_counts_only_the_chosen_classes_and_says_what_is_left(self):
+        rows, err = self.members("list-surface")
+        self.assertEqual([r.split("\t")[1] for r in rows], ["free_fn"])
+        self.assertIn("公開メンバ関数 7 個（クラス 3 個）", err)
+        rows, err = self.members("list-surface", API_CLASSES="Db Opt Nope", OPTION_STRUCTS="Opt")
+        self.assertIn("API_CLASSES の Nope の公開メンバが、公開ヘッダに見つかりません", err)
+        self.assertIn("api\tDb::Open\t./db.cc:2\tdef", rows)
+        self.assertIn("api\tOpt::Tune\t./db.cc:5\tdef", rows)
+        self.assertNotIn("Db::Iter::Next", "\n".join(rows))
+        self.assertFalse([r for r in rows if r.endswith("def") and "::Put" in r])  # ほかのクラスの Put の定義
+        self.assertEqual(sum(r.startswith("option\tOpt::") for r in rows), 10)
+        self.assertIn("Db::Iter::Next", "\n".join(self.members("list-surface", API_CLASSES="*")[0]))
 
 
 if __name__ == "__main__":
