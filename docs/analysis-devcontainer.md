@@ -222,6 +222,8 @@ python3 tools/atlas_clangd.py query /workspaces/work/index/<構成名>/index.dex
 
 - **clangd-indexer は `.clangd` の `CompileFlags` を読みません。** 構成のフラグは `compile_commands.json` の側で完結させます
   （`.clangd` で足したフラグは索引に入らない）。
+- `index` は、解析に失敗した翻訳単位があると、件数と例を標準エラーに出して終了コード 1 で終わります（索引は書きますが、
+  その翻訳単位の記号は欠けています）。索引を作れなかったときは終了コード 2 で、前の索引を残します（#215）。
 - `query` は clangd を `--index-file`・`--background-index=false`・`--enable-config=false` で起動します。解析対象の `.clangd`
   （`Index.External.Server` で外の索引サーバーへつなぐ設定もありうる）は読みません。`--index-file` は clangd 18 では
   実験的な扱いの引数なので、LLVM の版を上げるときは `atlas-verify-tools`（索引を読んで定義を引く確認）を通します。

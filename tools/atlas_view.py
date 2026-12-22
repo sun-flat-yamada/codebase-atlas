@@ -3,7 +3,7 @@
 
 構成ごとの compile_commands.json の翻訳単位ごとに pp-trace を動かし、コンパイラ自身が判定した
 「通らなかった範囲」を元のファイルの行で集める。正本は小さな JSON（skipped.json・include-variance.json・
-unknown.json・unbuilt.txt）で、ファイルの写し（構成ビュー本体）は --materialize を付けたときだけ作る。
+unknown.json・built.txt・unbuilt.txt）で、ファイルの写し（構成ビュー本体）は --materialize を付けたときだけ作る。
 
     python3 tools/atlas_view.py build --compile-commands <dir|json> --source <断面の写し> --config <構成名> --out <dir>
         [--include <glob>]...    # 調査する範囲だけの正本を作る（読まない翻訳単位は動かさない）
@@ -436,6 +436,7 @@ def build(
         and ".git" not in p.relative_to(root).parts
         and not (outside is not None and p.resolve().is_relative_to(outside))  # 出力先を断面の中に置いたとき
     )
+    known = set(files)
     all_sources = [f for f in files if Path(f).suffix.lower() in SOURCE_EXTS]
     mains = {rel_to(root, os.path.normpath(os.path.join(e["directory"], e["file"]))) for e in entries}
     want = {
@@ -474,7 +475,7 @@ def build(
         if r["exit"] != 0:
             tu = rel_to(root, r["tu"]) or r["tu"]
             unknown.append({"tu": tu, "exit": r["exit"], "reason": r["reason"]})
-            seen_failed |= rels
+            seen_failed |= rels | ({tu} if tu in known else set())  # 何も読めずに失敗しても「入らない」とは言わない
             continue
         for rel in rels:
             seen_ok[rel] = seen_ok.get(rel, 0) + 1
@@ -560,7 +561,9 @@ def write(out: Path, result: dict, source: Path, materialize: bool) -> None:
     dump("skipped.json", result["skipped"])
     dump("include-variance.json", result["variance"])
     dump("unknown.json", result["unknown"])
-    (out / "unbuilt.txt").write_text("".join(p + "\n" for p in result["unbuilt"]), encoding="utf-8")
+    for name in ("built", "unbuilt"):
+        text = "".join(p + "\n" for p in result.get(name, []))
+        (out / f"{name}.txt").write_text(text, encoding="utf-8", newline="\n")
     if result.get("scope"):
         dump("scope.json", result["scope"])
     else:
@@ -620,6 +623,8 @@ def presence(out: Path, configs: list[str]) -> dict:
     - `scope`: 範囲を絞って作ったときの glob。その外のソースのことは、何も言っていない。
     - `unknown`: ファイル → [確定できなかった構成]。その構成では、通るとも通らないとも言わない（`GP-5`）。
       ほかの構成の行の集合にも、その構成は入れない。
+    - `unbuilt`: ファイル → [ビルドに入らない構成]（#200）。`posix.c`・`win.c` のようにファイルごと分かれる条件と、
+      一部の構成でしか読まないヘッダ。`files` の行の集合にも、その構成は入れない。
     """
     scopes = {cfg: view_scope(out / cfg) for cfg in configs}
     if len({tuple(x) for x in scopes.values()}) > 1:
@@ -634,19 +639,44 @@ def presence(out: Path, configs: list[str]) -> dict:
             skipped.setdefault(r["path"], {}).setdefault(cfg, set()).update(range(r["start"], r["end"] + 1))
         for rel in json.loads((base / "unknown.json").read_text(encoding="utf-8")).get("files", []):
             unknown.setdefault(rel, []).append(cfg)
+    unbuilt = absent_files(out, configs, unknown)
     files: dict[str, list[dict]] = {}
     for rel in sorted(skipped):
         lines = set().union(*skipped[rel].values())
+        out_of = {*unknown.get(rel, []), *unbuilt.get(rel, [])}
         groups: dict[tuple[str, ...], set[int]] = {}
         for n in lines:
-            alive = tuple(c for c in configs if n not in skipped[rel].get(c, set()) and c not in unknown.get(rel, []))
+            alive = tuple(c for c in configs if n not in skipped[rel].get(c, set()) and c not in out_of)
             groups.setdefault(alive, set()).add(n)
         rows = [{"lines": [a, b], "configs": list(alive)} for alive, ns in groups.items() for a, b in to_ranges(ns)]
         files[rel] = sorted(rows, key=lambda x: x["lines"])
     table: dict = {"files": files, "unknown": {rel: sorted(cs) for rel, cs in sorted(unknown.items())}}
+    if unbuilt:
+        table["unbuilt"] = unbuilt
     if scope:
         table["scope"] = scope
     return table
+
+
+def absent_files(out: Path, configs: list[str], unknown: dict[str, list[str]]) -> dict[str, list[str]]:
+    """ファイル → [ビルドに入らない構成]。確定できなかった構成は入れない（GP-5）。
+
+    ヘッダは、どれかの構成が読んだものだけを載せる（どこからも読まれないヘッダのことは unbuilt.txt も言わない）。
+    built.txt の無い、前の版で作った結果からは、unbuilt.txt にあるソースだけを載せる。
+    """
+
+    def listed(cfg: str, name: str) -> set[str]:
+        path = out / cfg / name
+        return {x for x in path.read_text(encoding="utf-8").split("\n") if x} if path.is_file() else set()
+
+    built = {cfg: listed(cfg, "built.txt") for cfg in configs if (out / cfg / "built.txt").is_file()}
+    somewhere = set().union(*built.values())
+    absent: dict[str, list[str]] = {}
+    for cfg in configs:
+        for rel in listed(cfg, "unbuilt.txt") | ((somewhere - built[cfg]) if cfg in built else set()):
+            if cfg not in unknown.get(rel, []):
+                absent.setdefault(rel, []).append(cfg)
+    return dict(sorted(absent.items()))
 
 
 def view_scope(base: Path) -> list[str]:
@@ -663,6 +693,12 @@ def beyond_scope(scope: list[str], path: str) -> bool:
 def overlapping(presence: dict, path: str, start: int, end: int) -> list[dict]:
     """presence.json の行のうち、path の start〜end 行と重なるもの（構成で変わる範囲・どの構成でも通らない範囲）。"""
     return [r for r in presence.get("files", {}).get(path, []) if r["lines"][0] <= end and start <= r["lines"][1]]
+
+
+def partly_built(presence: dict, path: str, configs: Iterable[str]) -> bool:
+    """path が、一部の構成でだけビルドに入るか（どの構成にも入らないファイルは、構成の違いではないので偽）。"""
+    out_of = presence.get("unbuilt", {}).get(path, [])
+    return bool(out_of) and bool(set(configs) - set(out_of))
 
 
 def never_built(presence: dict) -> list[tuple[str, int, int]]:
@@ -706,6 +742,12 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--config", required=True)
     t.add_argument("--out", required=True)
     t.add_argument("--materialize", action="store_true", help="構成ビュー本体（通らない行を空白にした写し）も作る")
+    t.add_argument(
+        "--read-dir",
+        action="append",
+        default=[],
+        help="出力の置き場と見なしたディレクトリのうち、ソースとして読むもの（断面からの相対。繰り返せる）",
+    )
     p = sub.add_parser("presence", help="構成ごとの結果を重ねて presence.json を出す")
     p.add_argument("--out", required=True)
     p.add_argument("--configs", nargs="+", required=True)
@@ -726,13 +768,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "ts-build":
             source = Path(args.source)
             defines = json.loads(Path(args.defines).read_text(encoding="utf-8"))
-            result = atlas_tsconst.build(source, defines, Path(args.out))
+            result = atlas_tsconst.build(source, defines, Path(args.out), args.read_dir)
             write(Path(args.out) / args.config, result, source, args.materialize)
             n_unknown = len(result["unknown"]["tus"])
             print(
                 f"{args.config}: ファイル {result['translation_units']}・通らない範囲 {len(result['skipped'])}・"
                 f"決められないファイル {n_unknown}"
             )
+            if result["excluded"]:  # 読まなかった置き場を黙って落とさない（#203）
+                shown = "・".join(f"{d}（{n}）" for d, n in result["excluded"].items())
+                print(
+                    f"出力の置き場として読まなかったディレクトリ: {shown}。ソースなら --read-dir に足す",
+                    file=sys.stderr,
+                )
             return 1 if n_unknown else 0
         json.dump(presence(Path(args.out), args.configs), sys.stdout, ensure_ascii=False, indent=1, sort_keys=True)
         print()

@@ -111,9 +111,11 @@ flowchart TB
 5. **構成ビューを作る（必要なときだけ）。** 正本は `skipped.json`（と `presence.json`）で、通らない行を空白に置き換えた
    写しは `--materialize` を付けたときだけ `views/<構成>/view/` に作る（構成の数だけ原典を複製しない）。`#if` 行は残し、
    行数・行の位置は原典と同じにする。翻訳単位に一度も現れないファイル（ビルドに入らないファイル）は
-   `unbuilt.txt` に列挙する。
+   `unbuilt.txt` に、読んだファイルは `built.txt` に列挙する。
 6. **条件の表を作る。** 全構成の結果を重ね、行の範囲ごとに「成り立つ構成の集合」を持つ `presence.json` を作る
    （`atlas_view.py presence`）。どれかの構成で UNKNOWN のファイルは `unknown` に構成の名前を残す。
+   `posix.c`・`win.c` のようにファイルごと分かれる条件と、一部の構成でしか読まないヘッダは、`unbuilt` に
+   「ビルドに入らない構成」を残す（#200。`files` の行の `configs` にも、その構成は入れない）。
    ナレッジの項目はこの表から presence condition を引く。
 7. **索引と分析に使う。** graphify は構成ビューに対して動かす（構成ごとの分母）。clangd は構成ごとの
    `compile_commands.json` を指す。AI が読むのも構成ビューで、根拠は原典の `path:line` で書く。
@@ -128,10 +130,11 @@ flowchart TB
     skipped.json                    # [{"path": "<相対パス>", "start": 開始行, "end": 終了行}, ...]（正本）
     include-variance.json           # { "<相対パス>": [[開始行, 終了行], ...] } 翻訳単位で食い違う行
     unknown.json                    # {"tus": [{"tu", "exit", "reason"}], "files": [UNKNOWN のファイル]}
+    built.txt                       # この構成で読んだファイル
     unbuilt.txt                     # どの翻訳単位にも現れないソース
     scope.json                      # --include で絞ったときだけ: 範囲の glob と、動かした翻訳単位の数
     view/...                        # 構成ビュー（--materialize のときだけ。原典と同じ相対パス・同じ行数）
-  presence.json                     # {"files": { "<相対パス>": [{"lines": [a, b], "configs": [...]}] }, "unknown": { "<相対パス>": [構成] }, "scope": [glob]（絞ったときだけ）}
+  presence.json                     # {"files": { "<相対パス>": [{"lines": [a, b], "configs": [...]}] }, "unknown": { "<相対パス>": [構成] }, "unbuilt": { "<相対パス>": [ビルドに入らない構成] }（あるときだけ）, "scope": [glob]（絞ったときだけ）}
 ```
 
 `presence.json` と `configurations.lock.json` は小さいので調査の置き場（`00-setup/`）に入れる。構成ビュー本体は作り直せる
@@ -192,13 +195,14 @@ python3 tools/atlas_view.py presence --out views --configs pro lite > 00-setup/p
 | Vite | `define: { ... }` のオブジェクトのリテラル | `values`（文字列の値はコードとして読む。`'"pro"'` は文字列 pro） |
 | webpack | `new DefinePlugin({ ... })` | `values` |
 | Bun | `package.json` の `scripts` のコマンドの `--define K=V` | `values` |
-| Angular | `angular.json` の `fileReplacements` と、差し替え先の `export const X = { ... }` | `imports`（`import { X } from` と `import { X as Y } from` で結び付いたファイルだけに効く。`import * as N` の `N.X` は決めない＝UNKNOWN） |
+| Angular | `angular.json` の `fileReplacements` と、差し替え先の `export const X = { ... }`。差し替えの無い構成では、ほかの構成の差し替え元と `<sourceRoot>/environments/environment.ts` をそのまま読む（#201）。`architect` と `targets` のどちらの書き方も読む | `imports`（`import { X } from` と `import { X as Y } from` で結び付いたファイルだけに効く。`import * as N` の `N.X` は決めない＝UNKNOWN） |
 | 手で渡す | `--define K=V` | `values` |
 
 決め方の決まり:
 
 - 決めるのは**リテラルの比較と真偽だけ**（`||`・`??`・`&&`・`!`・`typeof`・`===`・`!==`・`==`・`!=`・大小比較）。
   値が式で書かれた定数は表の `unknown` に入れ、その定数に左右される条件は決めない。
+  `{ A: 'false', ...overrides }` の `A` のように、後ろのスプレッドが上書きできるキーも `unknown` に入れる（#202）。
 - 定数に左右されるのに決められない条件（`unknown` の定数・同じ名前のローカルの宣言や引数・扱わない書き方・型の変換を伴う比較・
   次の行へ続く波括弧の無い枝）があるファイルは、その構成では `unknown.json` の `files` に入る（`GP-5`。fail-closed）。
   理由は `unknown.json` の `conditions` に行つきで残る。
@@ -207,7 +211,11 @@ python3 tools/atlas_view.py presence --out views --configs pro lite > 00-setup/p
   三項演算子・JSX の `&&` による出し分けは空白にしない（言わないだけで、誤った主張はしない）。
   `if (偽) f();` のように 1 行に収まる枝も、空白にする行が無いので言わない。
 - `.tsx`・`.jsx`・`.js`・`.mjs`・`.cjs` は JSX として字句にする（地の文のアポストロフィや閉じタグを文字列・正規表現と読まない。#179）。
-- 定数の名前が出てこないファイルは字句にしない。`node_modules`・`dist` などの生成物の置き場と `*.d.ts` は見ない。
+- 定数の名前が出てこないファイルは字句にしない。`*.d.ts` は見ない。
+- `node_modules`・`.git`・`.angular` は読まない。`dist`・`build`・`out`・`coverage` は、断面のルートか、`package.json`・
+  `angular.json`・`tsconfig.json` と並んでいるときだけ出力の置き場と見なして読まない（`src/build/` は読む。#203）。
+  読まなかった置き場は標準エラーに名前とファイル数を出し、中のファイルは `unbuilt.txt` に載せる。
+  ビルドのスクリプトなど、ソースとして読みたいものは `ts-build --read-dir <ディレクトリ>` で足す。
 
 
 ## セットアップ時の調査と確定
@@ -317,7 +325,7 @@ sequenceDiagram
 | `GP-108` graphify | 構成ビューに対して動かし、構成ごとの分母を作る。調査用のゲートでは「どれかの構成で通るファイル」を分母にする（既存の `G-GRAPHIFY` は変えない） |
 | `GP-2` コードグラフ | ノードに「成り立つ構成」の列を足す（全構成なら `all`） |
 | `GP-4` 根拠 `path:line` | 原典の行のまま（構成ビューは行が同じなのでそのまま書ける） |
-| ゲート（調査用。#140） | `G-PRESENCE`（節目）: 構成で変わる範囲（`00-setup/presence.json` の行）を根拠に持つ事実に `presence` があるか（空と `all` は不可）。書いた構成の名前が実在し、その構成で根拠の行が 1 行でも通るか（#178）。`G-NEVER-BUILT`（完了）: どの構成でも通らない範囲が、その範囲を根拠に持つ事実か、ADR の「分母から外す」の `never-built:<パスか glob>` で扱われているか。UNKNOWN の構成があるファイルは言い切らない。`presence.json` が無ければどちらも調べない |
+| ゲート（調査用。#140） | `G-PRESENCE`（節目）: 構成で変わる範囲（`00-setup/presence.json` の行と、一部の構成でだけビルドに入るファイル。#200）を根拠に持つ事実に `presence` があるか（空と `all` は不可）。書いた構成の名前が実在し、その構成で根拠の行が 1 行でも通るか（#178）。`G-NEVER-BUILT`（完了）: どの構成でも通らない範囲が、その範囲を根拠に持つ事実か、ADR の「分母から外す」の `never-built:<パスか glob>` で扱われているか。UNKNOWN の構成があるファイルは言い切らない。`presence.json` が無ければどちらも調べないが、構成が 2 つ以上あって事実があれば完了のゲートがそのこと自体を止める（#178） |
 
 ## 決めておきたいこと
 
