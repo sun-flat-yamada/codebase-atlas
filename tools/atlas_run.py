@@ -1326,12 +1326,12 @@ def scope_lines(repo: Path) -> list[str]:
     """調べた範囲（計画の --include で絞ったとき）。書かないと、項目が無いことを「機能が無い」と読まれる（#34）。"""
     path = repo / atlas_units.REPORT
     report = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    beyond = report.get("outside_include", 0)
+    beyond = report.get("outside_include", 0) + report.get("outside_exclude", 0)
     if not beyond:
         return []
     return [
-        f"- 調べた範囲: ソースのファイル {report.get('files', 0)} 件だけ（{atlas_units.REPORT} の include）。"
-        f"ほかの {beyond} 件は調べていない。項目が無いことは、機能が無いことを示さない。"
+        f"- 調べた範囲は、計画で絞ってある（{atlas_units.REPORT} の include・exclude）。"
+        f"ソースのファイルのうち {beyond} 件は調べていない。項目が無いことは、機能が無いことを示さない。"
     ]
 
 
@@ -3834,13 +3834,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
     prompt = f"{instructions}\n\n{context}\n# 確かめる項目\n\n{text}"
     model = args.model or cfg.get("ATLAS_VERIFIER_MODEL", "") or cfg.get("ATLAS_MODEL", "")
 
-    def check(text: str) -> tuple[str, str, int | None, dict, dict]:
+    def check(prompt: str, second: bool = False, again: bool = False) -> tuple[str, str, int | None, dict, dict]:
         """検証役を 1 回呼び、判定と、その呼び出しの記録と、返した判定そのものを返す。"""
-        text, red = atlas_unit.redact(text, scan_text(cfg, text))
+        sent, red = atlas_unit.redact(prompt, scan_text(cfg, prompt))
         proc = subprocess.run(
             [*claude_argv(cfg, add_dirs, model), "--json-schema", atlas_unit.canonical(schema)],
             cwd=session_dir(repo),
-            input=text,
+            input=sent,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -3849,8 +3849,17 @@ def cmd_verify(args: argparse.Namespace) -> int:
         result, retries = parse_stream(proc.stdout)
         status, error, resets_at = classify(result, retries, proc.returncode)
         if status == "done":
-            status, error = read_verdict((result or {}).get("structured_output"))
-        return (
+            verdict = (result or {}).get("structured_output")
+            status, error = read_verdict(verdict)
+            if status == "verified" and dropping:
+                # 主張ごとの採否では、確かめた主張の一覧が合格の根拠になる。欠けていれば 1 回だけ確かめ直し、
+                # それでも欠けていれば検証役の不調として止める
+                lines = [x for x in text.split("\n") if not second or "〔高影響" in x]
+                unread = atlas_unit.unread_claims(verdict, re.findall(r"\[\[(F-[^\]]+)\]\]", "\n".join(lines)))
+                if unread:
+                    status = "paused" if again else "incomplete"
+                    error = f"verifier-output: 合格なのに確かめていない主張が {len(unread)} 件あります: {unread[0]}"
+        found = (
             status,
             error,
             resets_at,
@@ -3873,16 +3882,25 @@ def cmd_verify(args: argparse.Namespace) -> int:
             },
             (result or {}).get("structured_output") or {},
         )
+        if status == "incomplete":
+            append_unit(repo, branch, found[3])
+            note = f"前の確認では、次の主張が checked にありませんでした。全部を読んで確かめます: {', '.join(unread)}"
+            return check(f"{prompt}\n\n{note}\n", second, again=True)
+        return found
 
-    generated = 0  # 生成した主張の数（外せる件数の上限を決める。2 回の確認を通して数える）
+    # 生成した後にこれまで外した主張の数。止まって続けたときや --redo でも、外せる件数の上限をすり減らさない
+    already = 0
+    for r in records:
+        already = 0 if r.get("phase", "generate") == "generate" and r["status"] == "done" else already
+        already += len(r.get("dropped") or [])
+    trimmed: list[dict] = []  # この検証で外した主張（1 回目と 2 回目）
 
     def trim(verdict: dict, record: dict) -> bool:
         """合わない主張だけを外せるなら、外した出力を置いて記録に残す。外せないときは理由を記録する。"""
-        nonlocal generated
         output = find_output(repo, branch, unit)
         if output is None:
             return False
-        generated = generated or len(output["claims"])
+        generated = len(output["claims"]) + already + len(trimmed)
 
         def fact_id_of(claim: dict) -> str:
             return atlas_unit.build_facts({"claims": [claim]}, spec, view_root, "", make_id)[0]["id"]
@@ -3899,6 +3917,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         made = [r for r in records if r.get("phase", "generate") == "generate" and r["status"] == "done"]
         write_unit_outputs(repo, branch, spec, kept, view_root, made[-1].get("model", "") if made else "")
         record.update(status="verified", dropped=dropped)
+        trimmed.extend(dropped)
         return True
 
     status, error, resets_at, record, verdict = check(prompt)
@@ -3913,7 +3932,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if record.get("dropped"):  # 2 回目が利用枠で止まっても、外した後の出力が残るように
             commit_unit(repo, branch, f"atlas: verify {unit} checked")
         recheck = atlas_unit.IMPACT_RECHECK + (atlas_unit.IMPACT_RECHECK_CLAIMS if dropping else "")
-        status, error, resets_at, record, verdict = check(f"{prompt}\n\n{recheck}")
+        status, error, resets_at, record, verdict = check(f"{prompt}\n\n{recheck}", second=True)
         if status == "rejected" and dropping:
             # 2 回目が見るのは高影響の主張だけ。ほかの主張は 1 回目で確かめてある
             kept_ids = re.findall(r"\[\[(F-[^\]]+)\]\]", "\n".join(x for x in text.split("\n") if "〔高影響" not in x))
@@ -3946,8 +3965,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         # すぐコミットする。残しておくと、次の ask が失敗して書きかけを捨てるときに一緒に消える（#34 S0）
         commit_unit(repo, branch, f"atlas: verify {unit} {status}")
         shown = {"unit": unit, "verdict": status, "problems": error}
-        if record.get("dropped"):
-            shown["dropped"] = [d["fact"] for d in record["dropped"]]
+        if trimmed:
+            shown["dropped"] = [d["fact"] for d in trimmed]
         print(json.dumps(shown, ensure_ascii=False))
         return 0 if status == "verified" else EXIT_INVALID
     git(repo, "add", str(path.relative_to(repo)))
@@ -4171,10 +4190,10 @@ def cmd_plan_units(args: argparse.Namespace) -> int:
     present = [
         f
         for f in sorted(p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file())
-        if not atlas_units.matches(f, args.exclude) and not atlas_graph.is_excluded(f, exclude)
+        if not atlas_graph.is_excluded(f, exclude)
     ]
-    files = [f for f in present if atlas_units.matches(f, globs)]
-    beyond = sum(atlas_units.matches(f, list(atlas_units.DEFAULT_GLOBS)) for f in set(present) - set(files))
+    shut_out = {f for f in present if atlas_units.matches(f, args.exclude)}  # --exclude で外したもの
+    files = [f for f in present if atlas_units.matches(f, globs) and f not in shut_out]
     if not files:
         raise InputError(f"単位にするファイルがありません（--include: {' '.join(globs)}）")
     bad = [f for f in files if not UNIT_RE.match(f"mod/{f}")]
@@ -4233,6 +4252,10 @@ def cmd_plan_units(args: argparse.Namespace) -> int:
     for path, spec in wanted.items():
         write_json(path, spec)
     report["kept_by_hand"] = sorted(kept)
+    by_people = [spec for path, spec in old.items() if path not in ours and spec["type"] != atlas_surface.UNIT_TYPE]
+    read = {atlas_unit.norm_path(s["path"]) for spec in by_people for s in spec["sources"]} | set(files)
+    beyond = sum(atlas_units.is_source(f, globs) for f in set(present) - shut_out - read)
+    report["outside_exclude"] = sum(atlas_units.is_source(f, globs) for f in shut_out - read)
     report["outside_include"] = beyond  # 絞った外のソースのファイル。AI 用の入口に「調べていない」と書く（#34）
     report.update(include=globs, exclude=args.exclude)  # 完了のゲート（G-COVER）が同じ範囲を数える（#155）
     write_json(repo / atlas_units.REPORT, report)
@@ -4823,7 +4846,7 @@ def coverage_problems(repo: Path, cfg: dict[str, str], commit: str) -> list[str]
     # --include で絞ると数える範囲ごと小さくなる。絞ったこと自体を、決めた記録（ADR）なしに通さない
     # （#34 の RocksDB の S0 で、約 1,300 ファイルのうち 39 だけの計画が、記録なしで通る形だった）
     beyond = [f for f in missing if not atlas_units.matches(f, globs)]
-    beyond = [f for f in beyond if atlas_units.matches(f, list(atlas_units.DEFAULT_GLOBS))]
+    beyond = [f for f in beyond if atlas_units.is_source(f, globs)]
     narrowed = (
         [
             f"plan units の --include の外に、調べていないソースのファイルが {len(beyond)} 件あります"

@@ -731,6 +731,12 @@ problems に挙げた主張だけを外し、残りはこのまま採用しま�
 KEEP_RATIO = (2, 3)  # 外してよいのは、残りが生成した主張のこの割合以上のとき。下回る出力は全体が疑わしいので作り直す
 
 
+def unread_claims(verdict: dict, ids: list[str]) -> list[str]:
+    """検証役が checked に挙げなかった主張。"""
+    checked = set(re.findall(r"F-[A-Za-z0-9][A-Za-z0-9-]*", " ".join(map(str, verdict.get("checked") or []))))
+    return [i for i in ids if i not in checked]
+
+
 def drop_claims(output: dict, verdict: dict, fact_id_of, generated: int) -> tuple[dict | None, list[dict], str]:
     """検証役が合わないとした主張だけを外した出力を作る（#34 の RocksDB の S0）。
 
@@ -739,16 +745,15 @@ def drop_claims(output: dict, verdict: dict, fact_id_of, generated: int) -> tupl
     """
     reasons: dict[str, str] = {}
     for x in verdict["problems"]:
-        m = re.search(r"F-[A-Za-z0-9][A-Za-z0-9-]*", x["fact"])
-        if not m:
-            return None, [], f"主張でない所への指摘です: {x['fact'][:40]}"
-        reasons[m.group(0)] = " ".join(x["reason"].split())
+        m = re.fullmatch(r"\s*(?:\[\[)?(F-[A-Za-z0-9][A-Za-z0-9-]*)(?:\]\])?\s*", x["fact"])
+        if not m:  # 要約への指摘や、1 つの欄にいくつも書いたもの。どれを外すかを機械で決めない
+            return None, [], f"1 つの主張の ID ではない所への指摘です: {x['fact'][:40]}"
+        reasons[m.group(1)] = " ".join(x["reason"].split())
     ids = [fact_id_of(c) for c in output["claims"]]
     unknown = sorted(set(reasons) - set(ids))
     if unknown:
         return None, [], f"項目に無い主張への指摘です: {unknown[0]}"
-    checked = set(re.findall(r"F-[A-Za-z0-9][A-Za-z0-9-]*", " ".join(map(str, verdict.get("checked") or []))))
-    unread = [i for i in ids if i not in reasons and i not in checked]
+    unread = unread_claims(verdict, [i for i in ids if i not in reasons])
     if unread:
         return None, [], f"確かめていない主張が {len(unread)} 件あります: {unread[0]}"
     keep = [c for c, i in zip(output["claims"], ids, strict=True) if i not in reasons]

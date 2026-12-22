@@ -3,7 +3,7 @@
 
 使い方: python3 -I score.py <解析対象のリポジトリ> <answer-key> <断面の写し> [--surface 一覧] [--json 出力]
 
-  P. 要点: propositions.json（隔離した write_flow の 9 つの章から人が選んだ 50 の要点）の
+  P. 要点: propositions.json（隔離した write_flow の 8 つの章から人が選んだ 50 の要点）の
      手がかりの語が、事実の文に出てくるか。語が出ても正しく述べているとは限らないので、候補の事実を並べて出し、人が採点する（--candidates）
   I. 識別子: 隔離した write_flow の文書が `…` で挙げた識別子のうち、単位にしたファイルか
      分母の宣言にあるものが、事実の文に出てくるか

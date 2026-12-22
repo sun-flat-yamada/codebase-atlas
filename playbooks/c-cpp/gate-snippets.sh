@@ -205,57 +205,124 @@ members() {
   while IFS= read -r f; do
     awk -v path="$f" '
 function strip_angles(s) { gsub(/->|<<|<=|>=/, " ", s); while (match(s, /<[^<>]*>/)) s = substr(s, 1, RSTART - 1) " " substr(s, RSTART + RLENGTH); return s }
-function strip_attrs(s) {
+# s の k 文字目の ( に対応する ) の位置（無ければ 0）
+function close_paren(s, k,   d, c0) { d = 0; for (; k <= length(s); k++) { c0 = substr(s, k, 1); if (c0 == "(") d++; else if (c0 == ")" && --d == 0) return k }; return 0 }
+function strip_attrs(s,   e) {
   while (match(s, /(alignas|__attribute__|__declspec) *\(/)) {
-    d = 0; for (k = RSTART + RLENGTH - 1; k <= length(s); k++) { c0 = substr(s, k, 1); if (c0 == "(") d++; else if (c0 == ")" && --d == 0) break }
-    s = substr(s, 1, RSTART - 1) " " substr(s, k + 1)
+    e = close_paren(s, RSTART + RLENGTH - 1); if (!e) break
+    s = substr(s, 1, RSTART - 1) " " substr(s, e + 1)
   }
   gsub(/\[\[[^]]*\]\]/, " ", s); return s
 }
-function clean(s) { gsub(/[ \t]+/, " ", s); s = strip_attrs(strip_angles(s)); sub(/^ *(template +)+/, "", s); sub(/^ +/, "", s); return s }
-# クラスの頭なら名前（無名は "?"）、違えば ""
-function class_name(s) {
-  s = clean(s)
-  if (s !~ /^(class|struct|union)([^A-Za-z0-9_]|$)/ || s ~ /[(=]/) return ""
-  sub(/^(class|struct|union) */, "", s); gsub(/::/, "\001", s); sub(/:.*/, "", s); gsub(/\001/, "::", s)
-  sub(/ final *$/, "", s); sub(/ +$/, "", s); sub(/^.* /, "", s)
-  return s == "" ? "?" : s
-}
-function qual(   i, q) { q = ""; for (i = 1; i <= top; i++) if (kind[i] == "c") q = q cname[i] "::"; return q }
-function visible(   i) { for (i = 1; i <= top; i++) if (kind[i] == "o" || (kind[i] == "c" && (access[i] != "public" || cname[i] == "?"))) return 0; return 1 }
-function flush(   s, i, name, own) {
-  s = clean(stmt); stmt = ""
-  if (!visible() || s == "" || s ~ /^(typedef|using|static_assert|friend|class|struct [A-Za-z_0-9:]+ *$|enum|union)([^A-Za-z0-9_]|$)/ || s ~ /= *delete *$/ || s ~ /(^|[^A-Za-z0-9_])operator([^A-Za-z0-9_]|$)/) return
-  own = cname[top]
-  if (match(s, /\( *\* *[A-Za-z_][A-Za-z0-9_]* *\) *\(/) && RSTART == index(s, "(")) {  # 関数ポインタのメンバ（引数の関数ポインタは別）
-    name = substr(s, RSTART, RLENGTH); gsub(/[^A-Za-z0-9_]/, "", name); print path ":" sline "\t" qual() name "\tfield"; return
+# 前置きの template <…>。( ) の中の > は比較なので数えない
+function strip_template(s,   i, c0, d, d2) {
+  while (s ~ /^ *template *</) {
+    d = 0; d2 = 0
+    for (i = index(s, "<"); i <= length(s); i++) {
+      c0 = substr(s, i, 1)
+      if (c0 == "(") d2++; else if (c0 == ")") d2--
+      else if (d2 == 0 && c0 == "<") d++
+      else if (d2 == 0 && c0 == ">" && --d == 0) break
+    }
+    s = substr(s, i + 1)
   }
-  i = index(s, "("); k = index(s, "=")
-  if (i && (!k || i < k)) {
-    name = substr(s, 1, i - 1); sub(/ +$/, "", name)
+  return s
+}
+# 文の前に付くマクロの呼び出し（DEPRECATED("…") void f()・; の無い Q_PROPERTY(…) int x）を外す。クラス自身の名前はコンストラクタ
+function strip_lead(s, own,   w, e, t) {
+  while (match(s, /^ *[A-Za-z_][A-Za-z0-9_]* *\(/)) {
+    w = substr(s, RSTART, RLENGTH); gsub(/[^A-Za-z0-9_]/, "", w)
+    e = close_paren(s, RSTART + RLENGTH - 1); if (w == own || !e) break
+    t = substr(s, e + 1); sub(/^ +/, "", t)
+    if (t !~ /^[A-Za-z_~]/ || t ~ /^(const|noexcept|override|final|try|requires)([^A-Za-z0-9_]|$)/) break
+    s = t
+  }
+  return s
+}
+function clean(s, own) {
+  gsub(/[ \t]+/, " ", s); s = strip_attrs(strip_template(strip_lead(strip_template(strip_attrs(s)), own)))
+  s = strip_angles(s); sub(/^ +/, "", s); return s
+}
+# クラスの頭なら名前（無名は "?"、typedef struct は名前が } の後ろにあるので "\002"）、違えば ""
+function class_name(s,   td, n, w, k) {
+  s = clean(s, "")
+  td = sub(/^typedef +/, "", s)
+  if (s !~ /^(class|struct|union)([^A-Za-z0-9_]|$)/) return ""
+  while (match(s, /[A-Za-z_][A-Za-z0-9_]* *\([^()]*\)/)) s = substr(s, 1, RSTART - 1) " " substr(s, RSTART + RLENGTH)  # class API(1) A
+  if (s ~ /[(=]/) return ""
+  if (td) return "\002"
+  sub(/^(class|struct|union) */, "", s); gsub(/::/, "\001", s); sub(/:.*/, "", s); gsub(/\001/, "::", s)
+  n = split(s, w, / +/); while (n > 0 && w[n] == "") n--
+  # 名前の後ろの final と、大文字だけのマクロ（API_FINAL）。前に名前らしい語（大文字だけでない語）があるときだけ外す
+  while (n > 1 && (w[n] == "final" || (w[n] ~ /^[A-Z][A-Z0-9]*_[A-Z0-9_]*$/ && !(w[n - 1] ~ /^[A-Z0-9_]+$/ && length(w[n - 1]) > 3)))) n--
+  return n == 0 ? "?" : w[n]
+}
+function qual(   i, q) { q = ""; for (i = 1; i <= top; i++) if (kind[i] == "c" && cname[i] != "?") q = q cname[i] "::"; return q }
+function visible(   i) { for (i = 1; i <= top; i++) if (kind[i] == "o" || (kind[i] == "c" && access[i] != "public")) return 0; return 1 }
+# 名前の決まっていないクラス（無名の struct・union、typedef struct）の中のメンバは、} の後ろの宣言子を読むまで溜める
+function held(   i) { for (i = 1; i <= top; i++) if (kind[i] == "c" && (cname[i] == "?" || cname[i] == "\002")) return 1; return 0 }
+function emit(name, k) { buf[++bn] = path ":" sline "\t" qual() name "\t" k; release() }
+function release(   i) { if (held() || closing) return; for (i = 1; i <= bn; i++) if (buf[i] != "") print buf[i]; bn = 0 }
+function own_name(   i) { for (i = top; i > 0; i--) if (kind[i] == "c" && cname[i] != "?") return cname[i]; return "" }
+# 名前の決まっていないクラスを閉じた後の宣言（} と ; の間）を片づける。続けて flush が宣言子を読む
+function settle(s,   i, n) {
+  if (!closing) return
+  n = s; gsub(/[ \t]+/, " ", n); sub(/^ *struct x/, "", n); gsub(/^ +| +$/, "", n)
+  if (closing == "\002") {
+    sub(/,.*/, "", n); n = strip_attrs(n); sub(/ +$/, "", n)
+    if (n !~ /^[A-Za-z_][A-Za-z0-9_]*$/) n = ""
+    for (i = bstart; i <= bn; i++) if (n == "") buf[i] = ""; else gsub(/\002/, n, buf[i])
+  } else if (n != "") for (i = bstart; i <= bn; i++) buf[i] = ""  # struct { … } s; の中身はメンバの型の側
+  closing = ""; release()
+}
+function flush(   s, i, k, e, n, name, own, pre, part, was) {
+  was = closing; settle(stmt)
+  own = own_name(); s = clean(stmt, own); stmt = ""
+  if (was == "\002") return
+  if (!visible() || s == "" || s ~ /^(typedef|using|static_assert|friend)([^A-Za-z0-9_]|$)/ || s ~ /= *delete *$/ || s ~ /(^|[^A-Za-z0-9_])operator([^A-Za-z0-9_]|$)/) return
+  if (s ~ /^(class|struct|union|enum( class| struct)?)( [A-Za-z0-9_:]+)? *(:[A-Za-z0-9_: ]+)?$/ && s !~ /^(class|struct|union) [^ ]+ *:[^:]/) return  # 前方宣言
+  if (match(s, /\( *\* *[A-Za-z_][A-Za-z0-9_]* *\) *\(/) && RSTART == index(s, "(")) {  # 関数ポインタのメンバ（引数の関数ポインタは別）
+    name = substr(s, RSTART, RLENGTH); gsub(/[^A-Za-z0-9_]/, "", name); emit(name, "field"); return
+  }
+  while (1) {
+    i = index(s, "("); k = index(s, "="); e = index(s, "{"); if (e && (!k || e < k)) k = e
+    if (!i || (k && k < i)) break          # データメンバ
+    pre = substr(s, 1, i - 1); sub(/ +$/, "", pre); name = pre
     if (name !~ /[ *&]/) return            # 型が前に無い（コンストラクタ・マクロの呼び出し）
-    sub(/^.*[^A-Za-z0-9_~]/, "", name)
+    sub(/^.*[^A-Za-z0-9_~]/, "", name); pre = substr(pre, 1, length(pre) - length(name)); sub(/ +$/, "", pre)
+    # int size_ GUARDED_BY(mu_): 大文字だけの名前の前に「型 名前」がそろっていれば、後ろに付いたマクロ
+    if (name ~ /^[A-Z][A-Z0-9]*_[A-Z0-9_]*$/ && pre ~ /[ *&][A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?$/ \
+        && pre !~ /(^|[ *&])(const|int|char|bool|void|auto|short|long|unsigned|signed|float|double|volatile)$/ \
+        && pre !~ /^((virtual|static|inline|constexpr|explicit|extern|const|unsigned|struct|class|enum) +)+[A-Za-z0-9_:]+$/) {
+      e = close_paren(s, i); if (!e) return
+      s = pre " " substr(s, e + 1); continue
+    }
     if (name == "" || name ~ /^~/ || name == own || name ~ /^[0-9]/) return
-    print path ":" sline "\t" qual() name "\tfunc"; return
+    emit(name, "func"); return
   }
   if (s ~ /^(static|extern)[^A-Za-z0-9_]/ || s ~ /^(inline +)?(static|constexpr)[^A-Za-z0-9_]/) return
-  sub(/[={].*/, "", s); gsub(/::/, "\001", s); sub(/:.*/, "", s); gsub(/\001/, "::", s); gsub(/\[[^]]*\]/, "", s); sub(/ +$/, "", s)
-  n = split(s, part, /,/)                  # int a, b; は 2 つ
+  while (match(s, /\([^()]*\)/)) s = substr(s, 1, RSTART - 1) " " substr(s, RSTART + RLENGTH)  # 初期値の中の , を分けない
+  gsub(/[{][^{}]*[}]/, "", s); gsub(/::/, "\001", s)
+  n = split(s, part, /,/)                  # int a = 1, b{2}, c : 3; は 3 つ
   for (i = 1; i <= n; i++) {
-    name = part[i]; sub(/ +$/, "", name)
+    name = part[i]; sub(/[=:].*/, "", name); gsub(/\[[^]]*\]/, "", name); gsub(/\001/, "::", name); sub(/ +$/, "", name)
     if (i == 1 && name !~ /[ *&]/) return
     sub(/^.*[^A-Za-z0-9_]/, "", name)
-    if (name ~ /^[A-Za-z_]/) print path ":" sline "\t" qual() name "\tfield"
+    if (name ~ /^[A-Za-z_]/) emit(name, "field")
   }
 }
-BEGIN { top = 0; stmt = ""; incom = 0; cont = 0; paren = 0 }
+BEGIN { top = 0; stmt = ""; incom = 0; cont = 0; paren = 0; bn = 0; closing = ""; raw = ""; nif = 0 }
 {
   sub(/\r$/, ""); line = $0; out = ""; i = 1
   while (i <= length(line)) {
+    if (raw != "") { k = index(substr(line, i), raw); if (!k) break; i += k - 1 + length(raw); raw = ""; continue }
     c = substr(line, i, 1); c2 = substr(line, i, 2)
     if (incom) { if (c2 == "*/") { incom = 0; i += 2 } else i++; continue }
     if (c2 == "/*") { incom = 1; i += 2; continue }
     if (c2 == "//") break
+    if (c == "\"" && substr(line, i - 1, 1) == "R" && match(substr(line, i), /^"[^ ()\\]*\(/)) {  # R"区切り( … )区切り" は何行でも続く
+      raw = ")" substr(line, i + 1, RLENGTH - 2) "\""; out = out "\"\""; i += RLENGTH; continue
+    }
     if (c == "\"" || (c == "\047" && substr(line, i - 1, 1) !~ /[0-9]/)) {  # 1\0471000 の区切りは文字ではない
       q = c; i++
       while (i <= length(line) && substr(line, i, 1) != q) { if (substr(line, i, 1) == "\\") i++; i++ }
@@ -264,31 +331,47 @@ BEGIN { top = 0; stmt = ""; incom = 0; cont = 0; paren = 0 }
     out = out c; i++
   }
   if (cont) { cont = (out ~ /\\$/); next }
-  if (out ~ /^[ \t]*#/) { cont = (out ~ /\\$/); next }
+  if (out ~ /^[ \t]*#/) {
+    # #if の両側を読むが、括弧の深さは片側だけで数える（両側に class の頭があると、閉じる } が 1 つ足りなくなる）
+    if (out ~ /^[ \t]*#[ \t]*if/) { nif++; itop[nif] = top; idepth[nif] = top ? depth[top] : 0; istmt[nif] = stmt; iparen[nif] = paren }
+    else if (out ~ /^[ \t]*#[ \t]*(else|elif)/ && nif > 0) {
+      if (top != itop[nif] || (top && depth[top] != idepth[nif])) { top = itop[nif]; if (top) depth[top] = idepth[nif]; stmt = istmt[nif]; paren = iparen[nif] }
+    } else if (out ~ /^[ \t]*#[ \t]*endif/ && nif > 0) nif--
+    cont = (out ~ /\\$/); next
+  }
   for (j = 1; j <= length(out); j++) {
     c = substr(out, j, 1); kd = top ? kind[top] : "n"
     if (kd == "o" || kd == "b") {          # 本体・列挙・初期化子の中は読まない（対応する } まで）
       if (c == "{") depth[top]++
-      else if (c == "}" && --depth[top] == 0) { top--; if (kd == "b") stmt = stmt "{0}" }
+      else if (c == "}" && --depth[top] == 0) { stmt = (kd == "b") ? stmt "{0}" : after[top]; top-- }
       continue
     }
     if (stmt !~ /[^ \t]/ && c ~ /[^ \t]/) sline = FNR
     if (c == "(") paren++; else if (c == ")") paren--
     if (paren > 0) { if (c == "{") { top++; kind[top] = "b"; depth[top] = 1 } else stmt = stmt c; continue }
-    if (c == ";") { if (kd == "c") flush(); else stmt = ""; continue }
-    if (c == ":" && kd == "c" && stmt ~ /^[ \t]*(public|protected|private)[ \t]*$/) {
-      gsub(/[ \t]/, "", stmt); access[top] = stmt; stmt = ""; continue
+    if (c == ";") { if (kd == "c") flush(); else { settle(stmt); stmt = "" }; continue }
+    if (c == ":" && kd == "c" && match(stmt, /(^|[ \t)])(public|protected|private)([ \t]+(slots|Q_SLOTS))?[ \t]*$/)) {
+      t = substr(stmt, RSTART); gsub(/[ \t)]|slots|Q_SLOTS/, "", t); access[top] = t; stmt = ""; continue
     }
     if (c == "{") {
       nm = class_name(stmt)
-      if (nm != "") { t = clean(stmt); top++; kind[top] = "c"; cname[top] = nm; access[top] = (t ~ /^class/) ? "private" : "public"; stmt = ""; continue }
-      t = clean(stmt); gsub(/[{]0[}]/, "", t); sub(/ +$/, "", t)
-      if (t ~ /^(inline +)?namespace([^A-Za-z0-9_]|$)/ || t ~ /^extern *"" *$/) { top++; kind[top] = "n"; stmt = ""; continue }
-      if (t !~ /^enum/ && (t !~ /\)/ || t ~ /\)[^:]*:[^:].*[A-Za-z0-9_] *$/)) { top++; kind[top] = "b"; depth[top] = 1; continue }  # 初期化子 x{…}・コンストラクタの a_{…}
-      if (kd == "c" && t !~ /^enum/) flush(); else stmt = ""
-      top++; kind[top] = "o"; depth[top] = 1; continue
+      if (nm != "") {
+        t = clean(stmt, ""); sub(/^typedef +/, "", t)
+        top++; kind[top] = "c"; cname[top] = nm; access[top] = (t ~ /^class/) ? "private" : "public"; cstart[top] = bn + 1; stmt = ""; continue
+      }
+      t = clean(stmt, own_name()); sub(/ +$/, "", t); done = (t ~ /[{]0[}]$/); gsub(/[{]0[}]/, "", t); sub(/ +$/, "", t)
+      if (t ~ /(^|[^A-Za-z0-9_])namespace( [A-Za-z0-9_: ]*)?$/ || t ~ /^extern *"" *$/) { top++; kind[top] = "n"; stmt = ""; continue }
+      isenum = (t ~ /^(typedef +)?enum([^A-Za-z0-9_]|$)/)
+      # 初期化子 x{…}・コンストラクタの a_{…}。直前が } なら（A(int x) : a_{x} {}）本体の始まり
+      if (!isenum && !done && (t !~ /\)/ || t ~ /\)[^:]*:[^:].*[A-Za-z0-9_] *$/)) { top++; kind[top] = "b"; depth[top] = 1; continue }
+      if (kd == "c" && !isenum) flush(); else stmt = ""
+      top++; kind[top] = "o"; depth[top] = 1; after[top] = isenum ? ((t ~ /^typedef/) ? "typedef x" : "enum x") : ""; continue
     }
-    if (c == "}") { if (top > 0) top--; stmt = (kd == "c") ? "struct x" : ""; continue }  # } の後の ; までは宣言ではない
+    if (c == "}") {
+      closing = ""
+      if (top > 0) { if (kd == "c" && (cname[top] == "?" || cname[top] == "\002")) { closing = cname[top]; bstart = cstart[top] }; top-- }
+      stmt = (kd == "c") ? "struct x" : ""; continue   # } の後の ; までは宣言ではない
+    }
     stmt = stmt c
   }
   if (stmt ~ /[^ \t]/) stmt = stmt " "
@@ -301,7 +384,7 @@ members_of() {
   awk -F'\t' -v K="$1" -v L="$2" -v N="$3" '
     BEGIN { n = split(L, a, /[ \t]+/); for (i = 1; i <= n; i++) if (a[i] != "") want[a[i]] = 1 }
     $3 == K { q = $2; sub(/::[^:]*$/, "", q); if ("*" in want) print; else if (q in want) { print; hit[q] = 1 } }
-    END { for (w in want) if (w != "*" && !(w in hit)) print N " の " w " の公開メンバが、公開ヘッダに見つかりません" > "/dev/stderr" }' "$TMPD/members"
+    END { for (w in want) if (w != "*" && !(w in hit)) print N " の " w " の公開メンバが、公開ヘッダに見つかりません（名前空間は付けない。入れ子は Outer::Inner）" > "/dev/stderr" }' "$TMPD/members"
 }
 
 # 公開ヘッダ: PUBLIC_HEADERS（ERE）→ CMake の install(FILES …) に書かれたヘッダ → ./include/ の順に決める。
@@ -468,12 +551,14 @@ surface() {
       END { if (n) print "公開ヘッダのクラスの公開メンバ関数 " n " 個（クラス " m " 個）は api に数えていません（API_CLASSES にクラスを書く。一覧は list-members）" > "/dev/stderr" }'
   fi
   awk -F'\t' '{ print "api\t" $2 "\t" $1 "\tdecl" }' "$TMPD/api"
-  # 定義: 断面のソース（.c 等）にある、公開 API と同じ名前の関数。メンバ関数は クラス::名前 で突き合わせる（前に付く名前空間は外す）
-  list_files sources | decls | awk -F'\t' -v A="$TMPD/api" '
-    BEGIN { while ((getline l < A) > 0) { split(l, p, "\t"); api[p[2]] = 1 } }
+  # 定義: 断面のソース（.c 等）にある、公開 API と同じ名前の関数。メンバ関数は クラス::名前 で突き合わせる（前に付く名前空間は外す）。
+  # 自由関数の定義は 名前空間::名前 で書かれる。公開ヘッダのクラスのメンバ（Foo::init）だけは、自由関数 init の定義と数えない
+  public_headers | members | cut -f2 | sed 's/::[^:]*$//' | sort -u > "$TMPD/classes"
+  list_files sources | decls | awk -F'\t' -v A="$TMPD/api" -v C="$TMPD/classes" '
+    BEGIN { while ((getline l < A) > 0) { split(l, p, "\t"); api[p[2]] = 1 } while ((getline l < C) > 0) { sub(/^.*::/, "", l); cls[l] = 1 } }
     $3 == "def" {
-      q = $5; while (index(q, "::") && !(q in api)) sub(/^[^:]*::/, "", q)
-      if (q in api && (index(q, "::") || !index($5, "::"))) print "api\t" q "\t" $1 "\tdef"
+      q = $5; owner = ""; while (index(q, "::") && !(q in api)) { owner = q; sub(/::.*/, "", owner); sub(/^[^:]*::/, "", q) }
+      if (q in api && (index(q, "::") || !(owner in cls))) print "api\t" q "\t" $1 "\tdef"
     }'
   if [ -n "$OPTION_STRUCTS" ]; then members_of field "$OPTION_STRUCTS" OPTION_STRUCTS | awk -F'\t' '{ print "option\t" $2 "\t" $1 "\tdecl" }'; fi
   options | awk -F'\t' '{ print "option\t" $2 "\t" $1 "\tdecl" }'

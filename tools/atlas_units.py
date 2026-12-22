@@ -65,6 +65,14 @@ def matches(path: str, globs: Iterable[str]) -> bool:
     return any(fnmatch.fnmatchcase(path if "/" in g else name, g) for g in globs)
 
 
+def is_source(path: str, globs: Iterable[str]) -> bool:
+    """範囲を絞ったときに「調べていないソース」と数えるファイルか。既定の拡張子か、--include と同じ拡張子。"""
+    if matches(path, DEFAULT_GLOBS):
+        return True
+    exts = {posixpath.splitext(g)[1] for g in globs}
+    return posixpath.splitext(path)[1] in {e for e in exts if len(e) > 1 and not set(e) & set("*?[")}
+
+
 def resolve_includes(path: str, lines: list[str], files: set[str], by_name: dict[str, list[str]]) -> tuple[set, set]:
     """``#include`` の先のうち、files の中にあるもの。返すのは（決まった先, 候補が複数で決められない名前）。
 

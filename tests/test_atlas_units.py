@@ -117,7 +117,9 @@ class PlanUnitsTest(RunnerCase):
         problems = atlas_run.coverage_problems(self.repo, cfg, commit)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("--include の外に、調べていないソースのファイルが 4 件", problems[0])
-        self.assertIn("ほかの 4 件は調べていない", (self.repo / "ai-knowledge" / "AGENTS.md").read_text("utf-8"))
+        self.assertIn(
+            "ソースのファイルのうち 4 件は調べていない", (self.repo / "ai-knowledge" / "AGENTS.md").read_text("utf-8")
+        )
         path = self.repo / atlas_run.DECISIONS_FILE
         path.write_text(path.read_text("utf-8") + "\n## ADR-1: 絞る\n\n- **分母から外す**: scope:include\n", "utf-8")
         self.assertEqual(atlas_run.coverage_problems(self.repo, cfg, commit), [])
@@ -342,7 +344,8 @@ class VerifierConfigTest(GateCase):
         cases = {
             "確かめていない主張": lambda ids: ([ids[1]], ids[:2]),
             "多すぎます": lambda ids: (ids[:2], ids),
-            "主張でない所": lambda ids: ([ids[1], "summary"], ids),
+            "1 つの主張の ID ではない": lambda ids: ([ids[1], "summary"], ids),
+            "ではない所": lambda ids: ([f"{ids[0]}, {ids[1]} / summary"], ids),
             "項目に無い主張": lambda ids: (["F-net-x"], ids),
         }
         cfg = self.repo / atlas_run.CONFIG_FILE  # 4 回続けて差し戻すので、保留にさせない
@@ -355,6 +358,24 @@ class VerifierConfigTest(GateCase):
                 self.assertEqual(self.verify(self.spec(), "--redo")[0], atlas_run.EXIT_INVALID)
                 self.assertIn(why, self.verify_records()[-1]["not_dropped"])
                 self.assertEqual((self.repo / "facts" / "ledger.jsonl").read_text("utf-8"), before)
+
+    def test_a_pass_that_lists_unread_claims_is_asked_again_then_stops(self):
+        ids = self.three_claims()
+        os.environ["FAKE_VERDICT"] = json.dumps({"verdict": "pass", "problems": [], "checked": ids[:2]})
+        n = len(self.calls())
+        self.assertEqual(self.verify(self.spec())[0], atlas_run.EXIT_PAUSED)
+        self.assertEqual(len(self.calls()), n + 2)
+        self.assertIn(ids[2], self.calls()[-1]["stdin"].split("前の確認では")[1])
+        self.assertEqual([r["status"] for r in self.verify_records()], ["incomplete", "paused"])
+        self.assertIn("gp16: false", next((self.repo / "ai-knowledge" / "items").rglob("*.md")).read_text("utf-8"))
+
+    def test_the_floor_counts_what_was_dropped_before(self):
+        ids = self.three_claims()
+        self.fail([ids[0]], ids)
+        self.assertEqual(self.verify(self.spec())[0], 0)
+        self.fail([ids[1]], ids[1:])
+        self.assertEqual(self.verify(self.spec(), "--redo")[0], atlas_run.EXIT_INVALID)
+        self.assertIn("残り 1/3", self.verify_records()[-1]["not_dropped"])
 
     def test_the_second_check_can_drop_a_high_impact_claim(self):
         ids = self.three_claims(last="この関数はどこからも呼ばれない")

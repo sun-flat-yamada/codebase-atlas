@@ -553,15 +553,61 @@ inline void free_fn(Opt* o) { o->sync = true; }
 }  // namespace lib
 """
 
+    header = MEMBERS
+    SHAPES = r"""namespace mylib { int init(int); }
+NAMESPACE_BEGIN(foo)
+class A {
+ public:
+  A(int x) : a_{x} {}
+  int f1;
+  int a = 1, b = 2;
+  int c{1}, d{2};
+  unsigned x : 1, y : 1;
+  enum K { P, Q } kind;
+  enum K k2;
+  enum class Z : int { U };
+  class Foo* fp();
+  union { int u1; float u2; };
+  struct { int hid; } named;
+  DEPRECATED("x") void old();
+  Q_PROPERTY(int z READ z)
+  int next;
+  int size_ GUARDED_BY(mu_);
+  void FOO_BAR(int);
+  static const char* NAME_OF(int);
+  const char* text = R"x(
+  { "
+  )x";
+  int m = f(1, 2), n;
+  class Fwd;
+ private:
+  union { int priv; };
+};
+class B API_FINAL { public: void b(); };
+class API_X(1) C2 { public: void c(); };
+template <typename T, bool Y = (sizeof(T) > 1)> struct T2 { int t; };
+#ifdef W
+class D : W {
+#else
+class D {
+#endif
+ public:
+  void dd();
+};
+typedef struct opts_s { int o1; union { int o2; }; enum { X1 } o3; } opts_t;
+struct Last final : public B { int l; };
+"""
+
     def members(self, sub: str, **env: str) -> tuple[list[str], str]:
         script = Path(__file__).resolve().parents[1] / "playbooks" / "c-cpp" / "gate-snippets.sh"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "include").mkdir()
-            (root / "include" / "db.h").write_text(self.MEMBERS, encoding="utf-8")
+            (root / "include" / "db.h").write_text(self.header, encoding="utf-8")
             (root / "db.cc").write_text(
                 "namespace lib {\nStatus Db::Open(const Opt& o) {\n  return x;\n}\n"
-                "Opt* lib::Opt::Tune(int n) { return this; }\nvoid Other::Put(int a) {}\n}\n",
+                "Opt* lib::Opt::Tune(int n) { return this; }\nvoid Other::Put(int a) {}\n}\n"
+                "int mylib::init(int a) { return a; }\nint A::init(int a) { return a; }\n",
                 encoding="utf-8",
             )
             proc = subprocess.run(
@@ -586,6 +632,21 @@ inline void free_fn(Opt* o) { o->sync = true; }
             ["Db::Iter::pos", "Db::tail"] + [f"Opt::{n}" for n in "sync big pairs db cb hook lo hi bits buf".split()],
         )
         self.assertIn("./include/db.h:10\tDb::Put\tfunc", rows)
+
+    def test_shapes_that_used_to_lose_or_invent_members(self):
+        self.header = self.SHAPES
+        got: dict[str, list[str]] = {}
+        for row in self.members("list-members")[0]:
+            cls, name = row.split("\t")[1].rsplit("::", 1)
+            got.setdefault(cls, []).append(name + ("()" if row.endswith("func") else ""))
+        self.assertEqual(
+            " ".join(got.pop("A")),
+            "f1 a b c d x y kind k2 fp() u1 u2 named old() next size_ FOO_BAR() NAME_OF() text m n",
+        )
+        want = {"B": ["b()"], "C2": ["c()"], "T2": ["t"], "D": ["dd()"], "opts_t": ["o1", "o2", "o3"], "Last": ["l"]}
+        self.assertEqual(got, want)
+        defs = [r for r in self.members("list-surface")[0] if r.endswith("def")]
+        self.assertEqual(defs, ["api\tinit\t./db.cc:8\tdef"])  # 名前空間つきの定義は数え、同じ名前のメンバは数えない
 
     def test_surface_counts_only_the_chosen_classes_and_says_what_is_left(self):
         rows, err = self.members("list-surface")
