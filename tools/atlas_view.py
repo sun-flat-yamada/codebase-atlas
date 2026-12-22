@@ -126,7 +126,7 @@ def scan_wrapper(entry: dict, src: str, work: Path) -> Path | None:
     if any(WRAP_FLAGS_RE.match(a) or WRAP_MACROS_RE.search(os.fsencode(a)) for a in flags):
         return None
     fd, name = tempfile.mkstemp(suffix=Path(src).suffix, dir=work)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
         f.write(f'[[atlas::scan(\n#include "{path}"\n)]];\n')
     return Path(name)
 
@@ -137,7 +137,13 @@ def trace(entry: dict, src: str, main_file: str, extra: list[str], timeout: int 
     argv = [*pp, "--callbacks=FileChanged,SourceRangeSkipped", main_file, "--", *entry_argv(entry), *extra]
     try:
         proc = subprocess.run(
-            argv, cwd=entry["directory"], capture_output=True, text=True, errors="replace", timeout=timeout
+            argv,
+            cwd=entry["directory"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         return {"tu": src, "exit": 124, "reason": f"{timeout} 秒で終わらない", "skipped": [], "entered": {}}
@@ -557,7 +563,9 @@ def write(out: Path, result: dict, source: Path, materialize: bool) -> None:
         shutil.rmtree(out / "view", ignore_errors=True)  # 違う範囲で作った写しを、いまの結果と取り違えない
 
     def dump(name: str, obj: object) -> None:
-        (out / name).write_text(json.dumps(obj, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        (out / name).write_text(
+            json.dumps(obj, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+        )
 
     dump("skipped.json", result["skipped"])
     dump("include-variance.json", result["variance"])
@@ -819,4 +827,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    atlas_unit.utf8_stdio()
     sys.exit(main())

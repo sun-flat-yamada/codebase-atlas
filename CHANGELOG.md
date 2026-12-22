@@ -243,6 +243,18 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Text input and output no longer depend on the operating system (#205): child process output and files are read as UTF-8,
+  files are written with LF, and every tool prints UTF-8, so `atlas_view.py presence > presence.json` works on a console
+  that uses another encoding. `tests/test_text_io.py` checks this for `tools/`, `scripts/` and `bench/`.
+- `atlas_ab.py` (#208): an arm whose `cmd` or `env` changed is run again instead of reusing the old answers, and `report`
+  leaves out records of the old definition (records without `arm_sha256`, from before this change, are never reused).
+  Differences compare only the questions both arms answered, with the number of pairs. Output that is not
+  UTF-8 is replaced instead of stopping the run. The measurement report now says how weak the 20% guide is.
+- Values in Markdown tables (#209): `\|` in a value no longer splits the row, and `<T>` in `std::vector<T>` no longer disappears.
+- Analysis container (#216): the egress proxy no longer matches a destination given as an IP address by its reverse DNS name
+  (`dstdomain -n`), and `atlas-check-egress` checks that such a destination is refused.
+- The configuration chapter of the human bundle (#219) no longer counts `!cfg-a` as a fact that applies in `cfg-a`; it counts it in the
+  others. Design documents name the current files (`units.jsonl`, `review/audit/`) and generator version.
 - c-cpp Playbook: `ep`, `list-ep` and `list-surface` no longer lose the declarations that follow a function whose head is
   written on both sides of an `#if` (everything after it in the file was dropped), a raw string literal, or a digit
   separator such as `1'000` (#204). On the recorded snapshots, mimalloc is unchanged and RocksDB gains one definition in `list-surface`.

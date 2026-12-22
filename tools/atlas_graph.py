@@ -345,6 +345,15 @@ def _top_dir(path: str, depth: int) -> str:
     return "/".join(parts[: min(depth, len(parts) - 1)])
 
 
+def code_cell(value: object) -> str:
+    """表の 1 マスの `…`。直し方は atlas_unit.code_cell と同じ（#209）。
+
+    このスクリプトは仕様リポジトリに 1 つだけ写すので、import せずにここに持つ。
+    """
+    text = re.sub(r"\s+", " ", str(value)).strip().replace("`", "'")
+    return "`" + re.sub(r"(\\*)\|", lambda m: m.group(1) * 2 + "\\|", text) + "`"
+
+
 def render_inventory(graph: Graph, depth: int, exclude: re.Pattern | None, build_info: dict | None) -> str:
     files = sorted(f for f in graph.files if not is_excluded(f, exclude))
     by_dir_files: dict[str, set[str]] = defaultdict(set)
@@ -394,7 +403,7 @@ def render_inventory(graph: Graph, depth: int, exclude: re.Pattern | None, build
     out.append("|-------------|-----------:|-----------:|----------------------------:|")
     for d in sorted(by_dir_files):
         outbound = sum(n for (da, _), n in dir_edges.items() if da == d)
-        out.append(f"| `{d}` | {len(by_dir_files[d])} | {by_dir_symbols[d]} | {outbound} |")
+        out.append(f"| {code_cell(d)} | {len(by_dir_files[d])} | {by_dir_symbols[d]} | {outbound} |")
     out.append("")
     out.append("## ディレクトリ間の依存（エッジレジストリの候補）")
     out.append("")
@@ -402,7 +411,7 @@ def render_inventory(graph: Graph, depth: int, exclude: re.Pattern | None, build
         out.append("| From | To | シンボル間の依存（件） |")
         out.append("|------|----|---------------------:|")
         for (da, db), n in dir_edges.most_common(100):
-            out.append(f"| `{da}` | `{db}` | {n} |")
+            out.append(f"| {code_cell(da)} | {code_cell(db)} | {n} |")
     else:
         out.append("（ディレクトリをまたぐ依存は検出されませんでした）")
     out.append("")
@@ -419,8 +428,8 @@ def render_inventory(graph: Graph, depth: int, exclude: re.Pattern | None, build
         n = graph.nodes[nid]
         loc = n.get("source_location", "")
         line = loc[1:] if loc.startswith("L") else loc
-        label = str(n.get("label", nid)).replace("|", "\\|")
-        out.append(f"| `{label}` | `{n['source_file']}:{line}` | {d} |")
+        where = f"{n['source_file']}:{line}"
+        out.append(f"| {code_cell(n.get('label', nid))} | {code_cell(where)} | {d} |")
     out.append("")
     not_in_graph = (build_info or {}).get("not_in_graph_by_ext")
     if not_in_graph:
@@ -433,7 +442,7 @@ def render_inventory(graph: Graph, depth: int, exclude: re.Pattern | None, build
         out.append("| 拡張子 | ファイル数 | 例 |")
         out.append("|--------|-----------:|----|")
         for ext, info in sorted(not_in_graph.items(), key=lambda kv: (-kv[1]["count"], kv[0])):
-            out.append(f"| `{ext}` | {info['count']} | `{info['example']}` |")
+            out.append(f"| {code_cell(ext)} | {info['count']} | {code_cell(info['example'])} |")
         out.append("")
     out.append("## ソースファイル一覧")
     out.append("")
@@ -495,7 +504,14 @@ def cmd_inventory(args: argparse.Namespace) -> int:
 
 def _git(source: Path, *argv: str) -> str | None:
     try:
-        r = subprocess.run(["git", "-C", str(source), *argv], capture_output=True, text=True, check=True)
+        r = subprocess.run(
+            ["git", "-C", str(source), *argv],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
     except (OSError, subprocess.CalledProcessError):
         return None
     return r.stdout.strip()
@@ -583,7 +599,9 @@ def native_path(value: str) -> str:
         # /tmp/... のようなドライブ文字の無い MSYS のパスは、Git Bash の cygpath に変換させる
         cygpath = shutil.which("cygpath")
         if cygpath:
-            r = subprocess.run([cygpath, "-m", value], capture_output=True, text=True)
+            r = subprocess.run(
+                [cygpath, "-m", value], capture_output=True, text=True, encoding="utf-8", errors="replace"
+            )
             if r.returncode == 0 and r.stdout.strip():
                 return r.stdout.strip()
         m = _MSYS_DRIVE.match(value)
@@ -651,7 +669,9 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     version = ""
     try:
-        version = subprocess.run([*graphify, "--version"], capture_output=True, text=True).stdout.strip()
+        version = subprocess.run(
+            [*graphify, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace"
+        ).stdout.strip()
     except OSError:
         pass
     info = {
@@ -768,6 +788,6 @@ def main(argv: Iterable[str] | None = None) -> int:
 
 if __name__ == "__main__":
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.stderr.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+        sys.stderr.reconfigure(encoding="utf-8", newline="\n")
     sys.exit(main())

@@ -126,6 +126,60 @@ class HarnessTest(unittest.TestCase):
         run("run", "--problems", str(self.problems), "--arms", arms, "--out", str(self.out))
         self.assertEqual(len(self.records()), 12)  # 失敗した回だけ走らせ直す
 
+    def test_changed_arm_is_run_again_and_not_mixed(self):
+        """同じ名前のまま cmd や env を変えた方式に、前の結果を使い回さない（#208）。"""
+        argv = ("run", "--problems", str(self.problems), "--out", str(self.out), "--arms")
+        run(*argv, self.arms(A="good", B="bad"))
+        run(*argv, self.arms(A="good", B="good"))
+        self.assertEqual(len(self.records()), 12)  # B だけ走らせ直す
+        _, out, err = run("report", "--results", str(self.out), "--format", "json")
+        report = json.loads(out)
+        self.assertEqual((report["arms"]["B"]["runs"], report["arms"]["B"]["files_recall_at_k"]), (4, 1.0))
+        self.assertIn("B の、いまと違う定義で走らせた記録 4 件", err)
+        a = {"cmd": ["x"], "env": {"MODEL": "1"}}
+        self.assertNotEqual(atlas_ab.arm_sha(a), atlas_ab.arm_sha({**a, "env": {"MODEL": "2"}}))
+        # 定義の分からない前の版の記録は、済みとは見なさない
+        old = [{k: v for k, v in r.items() if k != "arm_sha256"} for r in self.records() if r["arm"] == "A"]
+        self.out.write_text("".join(json.dumps(r) + "\n" for r in old), encoding="utf-8")
+        run(*argv, self.arms(A="good", B="bad"))
+        self.assertEqual(len(self.records()), len(old) + 8)
+
+    def test_difference_uses_the_pairs_both_answered(self):
+        """片方だけが失敗した問題で、失敗した方式が良く見えない（#208）。"""
+
+        def record(arm: str, q: str, cost: float | None) -> dict:
+            usage = {"cost_usd": cost} if cost is not None else {}
+            status = "failed" if cost is None else "done"
+            return {
+                "arm": arm,
+                "question": q,
+                "repeat": 1,
+                "position": 1,
+                "status": status,
+                "scores": {},
+                "usage": usage,
+                "elapsed_s": 1.0,
+                "problems_sha256": "x" * 64,
+            }
+
+        rows = [record("A", "easy", 1), record("A", "hard", 9), record("B", "easy", 2), record("B", "hard", None)]
+        self.out.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        report = json.loads(run("report", "--results", str(self.out), "--format", "json")[1])
+        self.assertEqual(report["diff_from_base"]["B"]["cost_usd"], 1.0)  # 平均どうしの差なら 2 − 5 = −3
+        self.assertEqual((report["pairs"]["B"]["answered"], report["pairs"]["B"]["cost_usd"]), (1, 1))
+        self.assertIn("| B | 1 |", run("report", "--results", str(self.out))[1])
+
+    def test_garbled_output_does_not_stop_the_run(self):
+        bad = self.tmp / "bytes.py"
+        bad.write_text("import sys\nsys.stdin.read()\nsys.stdout.buffer.write(b'\\xff\\xfe')\n", encoding="utf-8")
+        arms = self.tmp / "arms.json"
+        cmds = {"A": {"cmd": [*self.arm, "good"]}, "B": {"cmd": [sys.executable, str(bad)]}}
+        arms.write_text(json.dumps({"arms": cmds}), encoding="utf-8")
+        rc, _, _ = run("run", "--problems", str(self.problems), "--arms", str(arms), "--out", str(self.out))
+        self.assertEqual(rc, 1)
+        self.assertEqual([r["status"] for r in self.records() if r["arm"] == "B"], ["failed"] * 4)
+        self.assertEqual([r["status"] for r in self.records() if r["arm"] == "A"], ["done"] * 4)
+
     def test_bad_inputs_exit_2(self):
         one = self.tmp / "one.json"
         one.write_text(json.dumps({"arms": {"A": {"cmd": self.arm}}}), encoding="utf-8")

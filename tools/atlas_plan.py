@@ -27,6 +27,8 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import atlas_unit
+
 PLAN_MODEL = "01-plan/plan/model.json"
 WORK_PLAN = "01-plan/work-plan.md"
 ROADMAP = "01-plan/roadmap.md"
@@ -510,8 +512,8 @@ def render_roadmap(model: dict) -> str:
         "|---|---|---|---|",
     ]
     for p in sorted(model["partitions"], key=lambda x: (x.get("order", 0), x["id"])):
-        paths = "<br>".join(p.get("paths") or ["（その他）"])
-        lines.append(f"| {p.get('order', '')} | {p['id']} | {paths} | {p.get('summary', '')} |")
+        paths = "<br>".join(atlas_unit.table_cell(x) for x in p.get("paths") or ["（その他）"])
+        lines.append(f"| {p.get('order', '')} | {p['id']} | {paths} | {atlas_unit.table_cell(p.get('summary', ''))} |")
     return "\n".join(lines) + "\n"
 
 

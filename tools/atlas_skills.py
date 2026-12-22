@@ -18,6 +18,7 @@ import json
 import re
 
 import atlas_review
+import atlas_unit
 
 SKILLS_DIR = "ai-knowledge/skills"
 NAME_MAX = 64  # Agent Skills の name の上限
@@ -92,7 +93,7 @@ def render(project: str, items: list[dict], states: dict[str, str], prefix: str 
             state = atlas_review.LABEL.get(states.get(it["id"], "unreviewed"), "未確認")
             presence = one_line(it.get("presence", "")) or "—"
             cells = [it["id"], title, state, presence, f"../../items/{part}/{it['id']}.md"]
-            lines.append("| " + " | ".join(c.replace("|", "\\|") for c in cells) + " |")
+            lines.append("| " + " | ".join(atlas_unit.table_cell(c) for c in cells) + " |")
         out[f"{SKILLS_DIR}/{name}/SKILL.md"] = "\n".join(lines) + "\n"
     return out
 

@@ -251,6 +251,7 @@ python3 tools/atlas_clangd.py query /workspaces/work/index/<構成名>/index.dex
   Dev Containers で開くときの VS Code のサーバーと拡張機能の取得先です
   （[VS Code の network](https://code.visualstudio.com/docs/setup/network)）。GitHub Copilot CLI を使うときは、
   一覧の Copilot の行の `#` を外します（[Copilot allowlist reference](https://docs.github.com/en/copilot/reference/copilot-allowlist-reference)）。
+  IP アドレスの直指定は、逆引きの名前が一覧に合っていても断ります（逆引きの名前は IP の持ち主が自由に決められるため。#216）。
   宛先を足すのは、そこへ解析対象のコードが出てよいと確かめてからにします。一覧を直したら中継を再起動します。
 
   ```bash

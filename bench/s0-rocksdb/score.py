@@ -50,7 +50,7 @@ def coded(token: str) -> bool:
 def main(argv: list[str]) -> int:
     target, key, snap = (Path(a).resolve() for a in argv[:3])
     atlas = target / "codebase-atlas"
-    facts = [json.loads(x) for x in (atlas / "facts/ledger.jsonl").read_text("utf-8").splitlines() if x.strip()]
+    facts = [json.loads(x) for x in (atlas / "facts/ledger.jsonl").read_text("utf-8").split("\n") if x.strip()]
     said = "\n".join(f["claim"] for f in facts if f.get("refs"))
     said_words = words(said)
     specs = [json.loads(p.read_text("utf-8")) for p in sorted((atlas / "01-plan/units").glob("*.json"))]
@@ -129,13 +129,14 @@ def main(argv: list[str]) -> int:
             lines += [
                 f"- {f['id']} {f['claim']} ({f['refs'][0]['path']}:{f['refs'][0]['start']})" for f in hits[pid][:12]
             ]
-        Path(argv[argv.index("--candidates") + 1]).write_text("\n".join(lines) + "\n", "utf-8")
+        Path(argv[argv.index("--candidates") + 1]).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     text = json.dumps(out, ensure_ascii=False, indent=1)
     if "--json" in argv:
-        Path(argv[argv.index("--json") + 1]).write_text(text + "\n", "utf-8")
+        Path(argv[argv.index("--json") + 1]).write_text(text + "\n", encoding="utf-8", newline="\n")
     print(text)
     return 0
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     sys.exit(main(sys.argv[1:]))

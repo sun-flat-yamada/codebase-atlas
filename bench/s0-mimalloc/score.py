@@ -49,7 +49,7 @@ def surface(listing: Path, facts: list[dict]) -> dict:
 
 
 def knowledge_text(atlas: Path) -> tuple[str, list[dict]]:
-    facts = [json.loads(x) for x in (atlas / "facts" / "ledger.jsonl").read_text("utf-8").splitlines() if x.strip()]
+    facts = [json.loads(x) for x in (atlas / "facts" / "ledger.jsonl").read_text("utf-8").split("\n") if x.strip()]
     parts = [f["claim"] for f in facts]
     for item in sorted((atlas / "ai-knowledge" / "items").rglob("*.md")):
         parts.append(item.read_text("utf-8"))
@@ -154,10 +154,11 @@ def main(argv: list[str]) -> int:
     result = score(target, key, snap, listing)
     text = json.dumps(result, ensure_ascii=False, indent=1)
     if "--json" in argv:
-        Path(argv[argv.index("--json") + 1]).write_text(text + "\n", encoding="utf-8")
+        Path(argv[argv.index("--json") + 1]).write_text(text + "\n", encoding="utf-8", newline="\n")
     print(text)
     return 0
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     sys.exit(main(sys.argv[1:]))

@@ -14,6 +14,8 @@ ng()   { printf 'NG  %s\n' "$*" >&2; FAIL=1; }
 warn() { printf 'WARN %s\n' "$*" >&2; }
 
 ALLOWED="${ATLAS_EGRESS_ALLOWED_PROBE:-https://api.anthropic.com/}"
+# IP アドレスの直指定は、どの IP でも断る（中継が通せば CONNECT の応答が 200、断れば 403 になる）
+BLOCKED_IP="${ATLAS_EGRESS_BLOCKED_IP_PROBE:-https://1.1.1.1/}"
 BLOCKED="${ATLAS_EGRESS_BLOCKED_PROBE:-https://example.com/}"
 
 if [ -z "${HTTPS_PROXY:-${https_proxy:-}}" ]; then
@@ -26,6 +28,18 @@ if curl -sS -o /dev/null --max-time 15 "$BLOCKED" 2>/dev/null; then
   ng "許可していない宛先へ出られた: $BLOCKED"
 else
   say "ok  許可していない宛先は中継が断る（$BLOCKED）"
+fi
+
+# 1b. IP アドレスの直指定も断る（許可した名前を逆引きで名乗る IP へ出さない。#216）。
+connect="$(curl -sS -o /dev/null -w '%{http_connect}' --max-time 15 "$BLOCKED_IP" 2>/dev/null)" || true
+if [ "$connect" = "200" ]; then
+  ng "IP アドレスの直指定で外へ出られた: $BLOCKED_IP"
+elif [ "$connect" = "403" ]; then
+  say "ok  IP アドレスの直指定は中継が断る（$BLOCKED_IP）"
+elif [ "${ATLAS_EGRESS_STRICT:-0}" = "1" ]; then
+  ng "IP アドレスの直指定を中継が断ったことを確かめられない: $BLOCKED_IP（CONNECT の応答 ${connect:-なし}）"
+else
+  warn "IP アドレスの直指定を中継が断ったことを確かめられない: $BLOCKED_IP（egress が止まっている）"
 fi
 
 # 2. 中継を通らずに外へ出ることもできない（atlas は外へ直接出られないネットワークにだけつながる）。

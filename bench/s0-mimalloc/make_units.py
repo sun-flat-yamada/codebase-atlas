@@ -56,8 +56,8 @@ def cycles_of(deps: dict[str, set[str]]) -> list[list[str]]:
 
 def main(argv: list[str]) -> int:
     snap, repo, view = Path(argv[0]), Path(argv[1]), argv[2]
-    unbuilt = set((repo.parent / ".git" / "atlas-work" / "views" / view / "unbuilt.txt").read_text().split())
-    model = json.loads((repo / "01-plan" / "plan" / "model.json").read_text())
+    unbuilt = set((repo.parent / ".git" / "atlas-work" / "views" / view / "unbuilt.txt").read_text(encoding="utf-8").split())
+    model = json.loads((repo / "01-plan" / "plan" / "model.json").read_text(encoding="utf-8"))
     parts = [(p["id"], p["paths"]) for p in model["partitions"]]
     all_files = sorted(str(p.relative_to(snap)) for p in snap.rglob("*") if p.suffix in (".c", ".h") and p.is_file())
     files = [f for f in all_files if f.split("/", 1)[0] in ("src", "include") and f not in unbuilt]
@@ -65,7 +65,7 @@ def main(argv: list[str]) -> int:
     deps: dict[str, set[str]] = {}
     for f in files:
         found = set()
-        for line in (snap / f).read_text(errors="replace").splitlines():
+        for line in (snap / f).read_text(encoding="utf-8", errors="replace").splitlines():
             m = INCLUDE.match(line)
             if m and (r := resolve(fileset, f, m.group(1))) and r != f:
                 found.add(r)
@@ -87,7 +87,7 @@ def main(argv: list[str]) -> int:
             "key": "module:" + f,
             "prefix": ["01-plan/rules/conventions.md"],
             "prompt": "01-plan/prompts/module.md",
-            "sources": [{"path": f, "start": 1, "end": len((snap / f).read_text(errors="replace").splitlines())}],
+            "sources": [{"path": f, "start": 1, "end": len((snap / f).read_text(encoding="utf-8", errors="replace").splitlines())}],
             "view": view,
             "presence": "rel || dbg-secure",
             "configs": ["rel", "dbg-secure"],
@@ -95,9 +95,10 @@ def main(argv: list[str]) -> int:
             "budget_tokens": 24000,
         }
         slug = re.sub(r"[^A-Za-z0-9._-]+", "__", name)
-        (out / f"{slug}.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1) + "\n")
+        (out / f"{slug}.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1) + "\n", encoding="utf-8", newline="\n")
     return 0
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     sys.exit(main(sys.argv[1:]))
