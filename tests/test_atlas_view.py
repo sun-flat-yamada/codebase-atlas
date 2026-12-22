@@ -203,6 +203,7 @@ class EntryArgsTest(unittest.TestCase):
     def test_plugins_and_debug_settings_are_left_out(self):
         plugin = ("-Xclang", "-load", "-Xclang", "p.so", "-Xclang", "-add-plugin", "-Xclang", "find-bad")
         more = ("-Xclang", "-mllvm", "-Xclang", "-x=1", "-Xclang", "-debug-info-kind=limited")
+        more += ("-Xclang", "-falloc-token-mode=typefunchashpointersplit")  # clang 24 で、マクロが変わらない
         arg = ("-Xclang", "-plugin-arg-find-bad", "-Xclang", "check")
         self.assertEqual(self.argv(*plugin, *arg, *more, "-DY"), ["-DY"])
 

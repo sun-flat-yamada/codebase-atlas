@@ -68,7 +68,7 @@ SOFT_FLAG_RE = re.compile(
 XCLANG_SOFT_RE = re.compile(
     r"-(?:load|plugin|add-plugin|plugin-arg-.+|mllvm)$"
     r"|-(?:disable-|emit-|debug-info-kind=|debugger-tuning=|dwarf-|fdebug-|gcodeview|mrelocation-model$|coverage-(?:notes|data)-file$|no-opaque-)"
-    r"|-f(?:no-)?(?:use-ctor-homing|crash-diagnostics|coverage-|profile-)"
+    r"|-f(?:no-)?(?:use-ctor-homing|crash-diagnostics|coverage-|profile-|alloc-token-)"
 )
 XCLANG_SOFT_VALUE_RE = re.compile(
     r"-(?:load|plugin|add-plugin|plugin-arg-.+|mllvm|mrelocation-model|fdebug-compilation-dir|coverage-(?:notes|data)-file)$"
