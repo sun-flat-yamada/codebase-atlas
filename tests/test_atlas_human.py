@@ -253,6 +253,30 @@ class PlaybookTest(RunnerCase):
         self.assertEqual(len(listed), 1)
         self.assertTrue(listed[0].endswith(".java") and not listed[0].startswith("./") and ":" not in listed[0])
         self.assertEqual(atlas_run.playbook_count(cfg, "ep"), "/generated/")
+        self.assertEqual(atlas_run.playbook_record(cfg)["settings"], {"PLAYBOOK_SCAN_EXCLUDE": "/generated/"})
+        self.assertEqual(
+            atlas_run.denominator(self.repo, cfg)["playbook_settings"], {"PLAYBOOK_SCAN_EXCLUDE": "/generated/"}
+        )
+
+    def test_listed_paths_stay_inside_the_target(self):
+        """途中の .. やリンクで解析対象の外を指すパスは使わず、同じ行の次の列を見る（#161）。"""
+        pb = self.tmp / "pb"
+        pb.mkdir()
+        inside = next(p for p in self.source.rglob("*.java")).relative_to(self.source).as_posix()
+        top = inside.split("/")[0]
+        up = f"{top}/../../outside.java"
+        (pb / "gate-snippets.sh").write_text(
+            f'printf "a\\t{up}:1\\t{inside}:2\\n"\nprintf "link.java\\n"\nprintf "b\\t..name\\n"\n', encoding="utf-8"
+        )
+        self.assertEqual(run("init", str(self.source), "legacy")[0], 0)
+        cfg = {**atlas_run.load_config(self.repo), "ATLAS_PLAYBOOK": str(pb)}
+        source = atlas_run.source_dir(cfg)
+        (source.parent / "outside.java").write_text("x", encoding="utf-8")
+        (source / "link.java").symlink_to(source.parent / "outside.java")
+        self.assertTrue((source / up).is_file() and (source / "link.java").is_file())
+        self.assertEqual(atlas_run.playbook_list(cfg, "list-ep"), [inside])
+        (pb / "gate-snippets.sh").write_text(f'printf "{top}/../{inside}:3\\n{inside}\\n"\n', encoding="utf-8")
+        self.assertEqual(atlas_run.playbook_list(cfg, "list-ep"), [inside])  # .. を通っても中なら使う
 
     def test_unknown_playbook_is_refused(self):
         rc, _, err = run("init", str(self.source), "legacy", "--playbook", "no-such-playbook")

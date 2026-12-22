@@ -1,6 +1,6 @@
 # Proposal: ナレッジを自動で束に入れ、人の確認状態を単位ごとに持ち、定期監査で古さを直す
 
-**状態**: 段階 A〜E を実装済み（`tools/atlas_review.py`・`atlas_campaign.py`・`atlas_ci.py`。`atlas_run.py review`。下の「実装」）。根拠のハッシュにマクロ・型の定義を入れる所は残り（#125）
+**状態**: 段階 A〜E を実装済み（`tools/atlas_review.py`・`atlas_campaign.py`・`atlas_ci.py`。`atlas_run.py review`。下の「実装」）。根拠のハッシュにマクロ・型の定義を入れる所も実装済み（#125）
 **関連する規約**: GP-4（根拠 path:line）・GP-6（監査）・GP-9（機械可読）・GP-14（図）・GP-16（敵対的検証）・GP-106（Tier と HOLD）・SB-5（非破壊）
 **ワークフロー**: 既存の仕様生成パイプライン（`init.sh`・Phase 0〜4・`gates.sh`）とは独立したコードベース調査ワークフローとして動かす（2026-12-19 決定。[investigation-workflow.md](investigation-workflow.md)）。ここに出てくる GP・SB は考え方を借りる元で、既存のゲートや規約をこのために書き換えない。
 **関連する文書**: [knowledge-atlas-method.md](knowledge-atlas-method.md)（2 系統のナレッジ）・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)（自律走行）・[configuration-views.md](configuration-views.md)（構成）
@@ -245,12 +245,12 @@ flowchart TB
 
 | コマンド | すること |
 |---|---|
-| `plan --name <名前> --reviewer <人>... [--kind <種類>...] [--state <状態>...] [--start --end] [--goal-important --goal-other]` | 対象の単位を種類といまの状態で選び（ID の順）、参加者に順番に振る。重要な単位（`important`）は続く 2 人に振る。計画時の `evidence_hash` を残して版を止め、`review/campaigns/<名前>.json` に書く。同じ名前の計画は作り直さない |
+| `plan --name <名前> --reviewer <人>... [--kind <種類>...] [--state <状態>...] [--start --end] [--goal-important --goal-other]` | 対象の単位を種類といまの状態で選び（ID の順）、参加者に順番に振る。重要な単位（`important`）は続く 2 人に振る。計画時の `evidence_hash` と本文の版を残して版を止め、`review/campaigns/<名前>.json` に書く。同じ名前の計画は作り直さない |
 | `assignments --name <名前> [--reviewer <人>]` | 担当ごとの、まだ書いていない単位と、一括の記録に使う表の見出し |
-| `record --name <名前> --reviewer <人> --file <CSV>` | 表（`unit,status,notes,action,justification`）の行を `review record` と同じ検証にかけ、1 行でも合わなければ何も書かない。記録には `campaign` と `via: campaign` を付ける |
+| `record --name <名前> --reviewer <人> --file <CSV>` | 表（`unit,status,notes,action,justification`）の行を `review record` と同じ検証にかけ、1 行でも合わなければ何も書かない。計画の後に根拠のコードか項目の本文が変わった単位があれば止まる（いまの版で確かめ直したら `--rechecked` を付ける。#171）。記録には `campaign` と `via: campaign` を付ける |
 | `progress --name <名前>` | 進み具合（`review/campaigns/<名前>.md`）を台帳と計画から作る。対象数・結果ごとの数・重要とほかの判断済みの割合と目標、食い違い |
 
-- 2 人で見る単位は、2 人とも書くまで「途中」。2 人の状態が違えば「食い違い」として一覧に出し、担当でない人が
+- 2 人で見る単位は、2 人とも同じ版（コードと本文）を見て書くまで「途中」。版が変わる前の記録は数えず、担当の一覧に戻す。2 人の状態が違えば「食い違い」として一覧に出し、担当でない人が
   `review record --campaign <名前>` で書いた記録を結論にする（Decision Queue には積まない。キャンペーンは本線で行うため）。
 - 進み具合は確認を記録するたびにも作り直し、ゲートが台帳との一致を見る。
 - 割り当てに CODEOWNERS は使わない（解析対象の持ち主の表を読まない）。追跡用の Issue と毎日の報告は人が `progress` の出力を貼る。

@@ -643,6 +643,25 @@ class UsageTest(AskCase):
         self.assertEqual(report["per_generated_unit"]["units"], 1)
         self.assertEqual(report["per_generated_unit"]["output_tokens"], 20)
 
+    def test_averages_count_only_the_units_they_divide_by(self):
+        """ほかの単位の検証や、終わらなかった単位の失敗を、1 単位あたりの平均に混ぜない（#157）。"""
+        self.assertEqual(self.ask("--unit", "mod/net")[0], 0)
+        [rec] = self.units()
+        branch = atlas_run.current_branch(self.repo)
+        for extra in (
+            {"phase": "generate", "status": "failed"},  # 同じ単位のやり直しは数える
+            {"phase": "verify", "status": "verified"},
+            {"unit": "other", "phase": "verify", "status": "verified"},
+            {"unit": "gave-up", "phase": "generate", "status": "failed"},
+        ):
+            atlas_run.append_unit(self.repo, branch, {**rec, "cost_usd": 0.5, **extra})
+        rc, out, err = run("units", "report", "--repo", str(self.repo))
+        self.assertEqual(rc, 0, err)
+        avg, first = json.loads(out)["per_generated_unit"], float(rec.get("cost_usd") or 0)
+        self.assertEqual((avg["units"], avg["calls"], avg["output_tokens"]), (1, 3, 60))
+        self.assertAlmostEqual(avg["cost_usd_estimate"], first + 1.0, places=5)
+        self.assertEqual(avg["cache_hit_ratio"], 0.6)
+
     def test_usage_missing_is_counted_not_guessed(self):
         with mock.patch.dict(os.environ, {"FAKE_MODE": "usage_limit"}):
             self.ask("--unit", "mod/net")

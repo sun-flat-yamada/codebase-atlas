@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import atlas_campaign  # noqa: E402
 import atlas_run  # noqa: E402
 from test_atlas_review import ReviewCase  # noqa: E402
-from test_atlas_run import run  # noqa: E402
+from test_atlas_run import run, sh  # noqa: E402
 
 UNITS = [
     {"id": "UNIT-a", "kind": "term"},
@@ -86,6 +86,45 @@ class CampaignTest(ReviewCase):
         [st] = atlas_run.review_statements(self.repo)
         self.assertEqual((st["campaign"], st["via"]), ("q1", {"kind": "campaign", "ref": "q1"}))
         self.assertIn("| UNIT-a |  | github:alice | 確認済み |", self.progress())
+
+    def test_code_changed_after_the_plan_needs_a_second_look(self):
+        """計画の後にコードが変わった単位は、確かめ直したと言わない限り記録しない（#171）。"""
+        path = self.repo / atlas_run.UNITS_FILE
+        path.write_text("".join(json.dumps(dict(u, kind="term")) + "\n" for u in UNITS), encoding="utf-8")
+        self.plan()
+        net = self.source / "src" / "net.c"
+        net.write_text(net.read_text("utf-8").replace("return", "return 1 +"), encoding="utf-8")
+        sh(self.source, "git", "commit", "-qam", "change")
+        head = sh(self.source, "git", "rev-parse", "HEAD")
+        file = self.csv("UNIT-net-review,confirmed,,,", "UNIT-a,confirmed,,,")
+        argv = ["record", "--name", "q1", "--reviewer", "github:alice", "--file", file]
+        rc, _, err = self.rc(*argv, "--basis", head)
+        self.assertEqual(rc, 2)
+        self.assertIn("変わった単位があります: UNIT-net-review（", err)
+        self.assertEqual(atlas_run.review_statements(self.repo), [])
+        rc, _, err = self.rc(*argv, "--basis", head, "--rechecked")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(atlas_run.review_statements(self.repo)), 2)
+
+    def test_text_changed_after_the_plan_and_votes_on_older_versions(self):
+        path = self.repo / atlas_run.UNITS_FILE
+        units = [dict(u, kind="term", important=True) for u in UNITS if u["id"] == "UNIT-net-review"]
+        path.write_text("".join(json.dumps(u) + "\n" for u in units), encoding="utf-8")
+        self.plan()
+        file = self.csv("UNIT-net-review,confirmed,,,")
+        self.assertEqual(self.rc("record", "--name", "q1", "--reviewer", "github:alice", "--file", file)[0], 0)
+        [item] = (self.repo / "ai-knowledge" / "items").glob("*/*.md")
+        item.write_text(item.read_text("utf-8") + "\n作り直した本文。\n", encoding="utf-8")
+        argv = ["record", "--name", "q1", "--reviewer", "github:bob", "--file", file]
+        self.assertEqual(self.rc(*argv)[0], 2)
+        self.assertEqual(self.rc(*argv, "--rechecked")[0], 0)
+        self.assertIn("途中（2 人目待ち）", self.progress())  # alice は前の本文を見た
+        out = self.rc("assignments", "--name", "q1")[1]
+        self.assertIn("## github:alice（1 件）", out)
+        self.assertIn("## github:bob（0 件）", out)
+        argv[4] = "github:alice"
+        self.assertEqual(self.rc(*argv, "--rechecked")[0], 0)
+        self.assertIn("| 確認済み |", self.progress())
 
     def test_two_reviewers_disagree_until_someone_else_decides(self):
         self.plan()

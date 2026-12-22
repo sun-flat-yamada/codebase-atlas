@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -37,6 +38,21 @@ class RenderTest(unittest.TestCase):
         states = {"aik-c": "disputed", "aik-b": "confirmed"}
         self.assertEqual(out, atlas_skills.render("legacy", list(reversed(self.ITEMS)), states))
         self.assertEqual(atlas_skills.problems(out, out, 200), [])
+
+    def test_description_is_valid_yaml_for_any_title(self):
+        """表題の ": "・" #"・引用符で front-matter が壊れない（#169）。"""
+        titles = ["foo: bar", "a #if b", '"引用" [x]', "{y}", "back\\slash"]
+        items = [{"id": f"aik-{n}", "part": "net", "title": t, "presence": ""} for n, t in enumerate(titles)]
+        out = atlas_skills.render("legacy", items, {})
+        [text] = out.values()
+        line = next(x for x in text.splitlines() if x.startswith("description: "))
+        value = json.loads(line.partition(": ")[2])  # JSON の文字列は YAML の二重引用符の文字列でもある
+        self.assertTrue(all(t in value for t in titles))
+        self.assertEqual(atlas_run.front_matter(text)[0]["description"], value)
+        self.assertEqual(atlas_skills.problems(out, out, 200), [])
+        self.assertEqual(atlas_skills.one_line("a\x7f\x9b\ufffeb\u2028c"), "ab c")
+        broken = {k: v.replace(line, "description: foo: bar") for k, v in out.items()}
+        self.assertTrue(any("description を読めません" in p for p in atlas_skills.problems(broken, broken, 200)))
 
     def test_names_and_descriptions_fit_the_format(self):
         long = atlas_skills.skill_name("atlas", "x" * 100)

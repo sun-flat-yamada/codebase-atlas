@@ -208,6 +208,17 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
     dead lines are part of the materialized view.
   - C / C++ Playbook (#180): function templates and headers installed through `${CMAKE_CURRENT_SOURCE_DIR}` count as public API;
     headers behind variables that cannot be expanded are listed on stderr.
+- Report, projection and documentation fixes from the re-check of merged changes (#181):
+  - `units report` averages only the calls of the units it divides by, and adds the estimated cost and cache hit ratio per
+    unit (#157).
+  - `review campaign record` stops when the code behind a unit or its text changed after the campaign was planned;
+    `--rechecked` records it after a second look. A two-reviewer unit is done only when both saw the same version (#171).
+  - Playbook entry lists ignore paths that leave the target through `..` or a symlink, and `run.json` / `denominator.json`
+    keep the `PLAYBOOK_*` settings next to the counts (#161).
+  - `SKILL.md` descriptions are quoted (#169), `items_sha256` in a delivery's `baseline.json` covers the item files, not only
+    their IDs (#170), and Structurizr identifiers no longer collide for names that differ in case, symbols or
+    non-ASCII characters (#173). After `upgrade-tool`, run `human` once, and `skills` and `deliver render` if you use them.
+  - Status tables in `docs/designs/` match what is implemented (#176).
 - Gate and ledger fixes from the re-check of merged changes (#181):
   - A unit finished in an earlier run counts as unfinished once the code or view it reads has changed (#172): `units
     pending`, `resume`, the worklist and the finish gate now share one answer, and `plan measure` uses the latest state (#155).

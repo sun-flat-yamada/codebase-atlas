@@ -62,6 +62,7 @@ import hashlib
 import json
 import os
 import platform
+import posixpath
 import re
 import secrets
 import shlex
@@ -1469,6 +1470,7 @@ def read_items(repo: Path) -> list[dict]:
                 "units": as_list(meta.get("units")),
                 "path": path.relative_to(repo).as_posix(),
                 "source_paths": as_list(meta.get("source-paths")),
+                "sha256": atlas_unit.sha256_text(text),
             }
         )
     return items
@@ -2223,6 +2225,13 @@ def cmd_campaign_record(args: argparse.Namespace) -> int:
         raise InputError(f"キャンペーンの対象でない単位があります: {', '.join(outside)}")
     basis = review_basis(repo, cfg, args.basis)
     current = unit_current(repo, cfg, basis)
+    # 計画時に止めた版と違うコードや本文の確認は、変わった後を見たと言わない限り記録しない（#171）
+    changed = atlas_campaign.changed_units(plan, [r["unit"] for r in rows], current)
+    if changed and not args.rechecked:
+        raise InputError(
+            f"計画の後に根拠のコードか項目の本文が変わった単位があります: {', '.join(changed)}"
+            "（いまの版で確かめ直してから --rechecked を付けて記録する。まだなら表から外す）"
+        )
     via = {"kind": "campaign", "ref": args.name}
     statements = [
         human_statement(
@@ -4276,11 +4285,12 @@ def playbook_env(cfg: dict[str, str]) -> dict[str, str]:
     Playbook は値が環境に無いと、仕様生成ワークフローの置き場（../00-ingestion/gate-config.env）を読みにいく。
     調査の置き場にはそれが無いので、除外の設定などはここから渡す（#21）。
     """
-    env = dict(os.environ)
-    for key, value in cfg.items():
-        if key.startswith(PLAYBOOK_ENV_PREFIX) and len(key) > len(PLAYBOOK_ENV_PREFIX):
-            env[key[len(PLAYBOOK_ENV_PREFIX) :]] = value
-    return env
+    return {**os.environ, **{k[len(PLAYBOOK_ENV_PREFIX) :]: v for k, v in playbook_settings(cfg).items()}}
+
+
+def playbook_settings(cfg: dict[str, str]) -> dict[str, str]:
+    """Playbook に渡した設定（PLAYBOOK_<名前>）。どの除外で数えたかを、数と一緒に記録に残す（#161）。"""
+    return {k: v for k, v in sorted(cfg.items()) if k.startswith(PLAYBOOK_ENV_PREFIX) and k != PLAYBOOK_ENV_PREFIX}
 
 
 def playbook_list(cfg: dict[str, str], sub: str) -> list[str]:
@@ -4308,10 +4318,13 @@ def playbook_list(cfg: dict[str, str], sub: str) -> list[str]:
             for prefix in prefixes:
                 if rel.startswith(prefix):
                     rel = rel[len(prefix) :]
-            if rel and not rel.startswith(("/", "..")) and (source / rel).is_file():
-                if rel not in paths:
-                    paths.append(rel)
-                break
+            # 途中の .. やシンボリックリンクで解析対象の外を指すものは使わない（#161）
+            rel = posixpath.normpath(rel) if rel else ""
+            if rel and not rel.startswith(("/", "../")) and (source / rel).is_file():
+                if (source / rel).resolve().is_relative_to(source.resolve()):
+                    if rel not in paths:
+                        paths.append(rel)
+                    break
     return paths
 
 
@@ -4347,6 +4360,7 @@ def playbook_record(cfg: dict[str, str]) -> dict:
     return {
         "name": cfg.get("ATLAS_PLAYBOOK", ""),
         "sha256": digest.hexdigest(),
+        "settings": playbook_settings(cfg),
         "counts": {sub: playbook_count(cfg, sub) for sub in PLAYBOOK_COUNTS},
     }
 
@@ -4373,6 +4387,7 @@ def denominator(repo: Path, cfg: dict[str, str]) -> dict:
     if superseded:
         record["partition_superseded"] = dict(sorted(superseded.items()))  # 分けた区画は減ったと数えない（#23）
     if cfg.get("ATLAS_PLAYBOOK"):
+        record["playbook_settings"] = playbook_settings(cfg)
         record["playbook_counts"] = {sub: playbook_count(cfg, sub) for sub in PLAYBOOK_COUNTS}
     return record
 
@@ -5062,15 +5077,20 @@ def cmd_units_report(args: argparse.Namespace) -> int:
         for phase in ("generate", "verify")
     }
     every = summarize_metrics(records)
-    # 生成を終えた単位あたりの平均（生成と検証の両方を含む）。次の規模の走行の見積もりに使う（#18・#34）。
+    # 生成を終えた単位あたりの平均。分子も同じ単位の呼び出し（やり直しと検証を含む）だけにする。ほかの単位の検証や
+    # 終わらなかった単位の失敗は入れない（#157）。次の規模の走行の見積もりに使う（#18・#34）。
     generated = sorted(
         {r["unit"] for r in records if r.get("phase", "generate") == "generate" and r["status"] == "done"}
     )
-    per_unit = (
-        {k: round(every[k] / len(generated), 1) for k in (*METRIC_TOKENS, "duration_ms", "duration_api_ms")}
-        if generated
-        else {}
-    )
+    mine = set(generated)
+    own = [r for r in records if r["unit"] in mine]
+    spent = summarize_metrics(own)
+    per_unit: dict = {}
+    if generated:
+        n = len(generated)
+        per_unit = {k: round(spent[k] / n, 1) for k in ("calls", *METRIC_TOKENS, "duration_ms", "duration_api_ms")}
+        per_unit["cost_usd_estimate"] = round(sum(float(r.get("cost_usd") or 0) for r in own) / n, 6)
+        per_unit["cache_hit_ratio"] = spent["cache_hit_ratio"]
     report = {
         "branch": branch,
         "units": counts,
@@ -5727,6 +5747,7 @@ def build_parser() -> argparse.ArgumentParser:
     cr.add_argument("--file", required=True, help="CSV（見出しつき）")
     cr.add_argument("--basis")
     cr.add_argument("--at", help="確認した時刻（RFC 3339。既定: いま）")
+    cr.add_argument("--rechecked", action="store_true", help="計画の後に変わった単位も、いまの版で確かめた")
     cr.set_defaults(func=cmd_campaign_record)
     cg = with_repo(rcs.add_parser("progress", help="進み具合（review/campaigns/<名前>.md）を作り直して出す"))
     cg.add_argument("--name", required=True)

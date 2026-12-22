@@ -73,6 +73,19 @@ class DeliverCommandTest(ReviewCase):
         (self.current() / "document.md").write_text(doc + "手で足した\n", encoding="utf-8")
         self.assertTrue(any("台帳と合いません" in p for p in atlas_run.deliver_problems(self.repo)))
 
+    def test_items_hash_covers_the_text(self):
+        """ID が同じまま本文だけが変わっても、版の記録で分かる（#170）。"""
+
+        def recorded() -> str:
+            self.assertEqual(self.dv("render", "--format", FORMAT)[0], 0)
+            return json.loads((self.current() / "baseline.json").read_text("utf-8"))["items_sha256"]
+
+        before = recorded()
+        self.assertEqual(before, recorded())
+        [item] = (self.repo / "ai-knowledge" / "items").glob("*/*.md")
+        item.write_text(item.read_text("utf-8") + "\n補足。\n", encoding="utf-8")
+        self.assertNotEqual(before, recorded())
+
     def test_disputed_is_left_out_and_counted(self):
         self.record("disputed", "--notes", "前提が違う", "--action", "fix")
         self.assertEqual(self.dv("render", "--format", FORMAT)[0], 0)
