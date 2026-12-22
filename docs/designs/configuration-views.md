@@ -216,7 +216,7 @@ python3 tools/atlas_view.py presence --out views --configs pro lite > 00-setup/p
 - `.tsx`・`.jsx`・`.js`・`.mjs`・`.cjs` は JSX として字句にする（地の文のアポストロフィや閉じタグを文字列・正規表現と読まない。#179）。
 - 定数の名前が出てこないファイルは字句にしない。`*.d.ts` は見ない。
 - `node_modules`・`.git`・`.angular` は読まない。`dist`・`build`・`out`・`coverage` は、断面のルートか、`package.json`・
-  `angular.json`・`tsconfig.json` と並んでいるときだけ出力の置き場と見なして読まない（`src` の下は読む。#203）。
+  `angular.json`・`tsconfig.json` と並んでいるときだけ出力の置き場と見なして読まない（`src` の下で、並ぶのが `tsconfig.json` だけなら読む。#203）。
   読まなかった置き場は標準エラーに名前とファイル数を出し、中のファイルは `unbuilt.txt` に載せる。
   ビルドのスクリプトなど、ソースとして読みたいものは `ts-build --read-dir <ディレクトリ>` で足す（置き場の中の一部だけでもよい）。
 
