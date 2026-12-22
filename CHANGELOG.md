@@ -243,6 +243,9 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- c-cpp Playbook: `ep`, `list-ep` and `list-surface` no longer lose the declarations that follow a function whose head is
+  written on both sides of an `#if` (everything after it in the file was dropped), a raw string literal, or a digit
+  separator such as `1'000` (#204). On the recorded snapshots, mimalloc is unchanged and RocksDB gains one definition in `list-surface`.
 - Configuration views no longer miss conditions or call live code dead:
   - `presence.json` has `unbuilt` (#200): files that only some configurations build, such as `posix.c` and `win.c`, and
     headers that only some of them read. `G-PRESENCE` refuses a fact about such a file with no presence, with `all`, or with

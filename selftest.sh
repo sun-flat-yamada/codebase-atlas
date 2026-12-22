@@ -11423,6 +11423,33 @@ printf 'install(FILES inc/u.h DESTINATION include)\n' > "$CC/tpl/CMakeLists.txt"
 cc_eq "API_CLASSES・OPTION_STRUCTS の公開メンバだけを、クラスの名前つきで数える" \
   "$(API_CLASSES='Db' OPTION_STRUCTS='Opts' bash "$_ccg" list-surface "$CC/tpl" 2>&1 | cut -f1,2 | tr '\t\n' '= ')" 'api=Db::Get option=Opts::depth '
 cc_has "API_CLASSES が未設定のとき、数えていない公開メンバ関数の個数を知らせる" "$(bash "$_ccg" list-surface "$CC/tpl" 2>&1 >/dev/null)" '公開メンバ関数 2 個'
+# 宣言の後ろが黙って消える 3 つの形（#204）: #if の両側にある関数の頭・生文字列・桁区切り
+cat > "$CC/tpl/inc/u.h" <<'EOF'
+#ifdef A
+inline int both(int a) {
+#else
+inline int both(long a) {
+#endif
+  return 0;
+}
+int after_if(void);
+#ifdef A
+extern "C" {
+#else
+namespace n {
+#endif
+int in_scope(void);
+}
+const char* const kText = R"x(it's "one { )" two)x";
+int after_raw(void);
+const int kMax = 0xFF'FF + 1'000;
+int after_digit(void);
+const char kBrace = '{';
+const char* const kNotRaw = FOOR"(";
+int after_quote(void);
+EOF
+cc_eq "#if の両側の関数の頭・生文字列・桁区切りの後の宣言も数える（#204）" \
+  "$(bash "$_ccg" list-ep "$CC/tpl" 2>&1 | cut -f2 | tr '\n' ' ')" 'both both after_if in_scope after_raw after_digit after_quote '
 rm -rf "$CC/tpl" "$WORK/c-cpp-warn"
 ln -s "$CC" "$WORK/c-cpp-link"
 cc_eq "シンボリックリンクで渡しても同じ数を返す" "$(bash "$_ccg" ep "$WORK/c-cpp-link" 2>>"$_cce")" 6
