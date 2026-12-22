@@ -38,6 +38,9 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
   gate          調査用のゲート（milestone・finish・resume の 2 層。milestone・finish・resume も先に走らせる。#37）
   plan          調査計画（init・sync-units・sample・render・measure。正本は 01-plan/plan/model.json。#41 ほか）
   human         人間用ナレッジ（render: 台帳から章を作り直す。項目を書くたびにも作る。#42）
+  analyze       台帳の事実を分析の視点で読み解く（usecases: ユースケース・architecture: コンポーネントと責務・
+                nlr: NLR 法。人の合意は agree で残す。
+                正本は analysis/<視点>.json、章は human-knowledge/08〜10。#240）
   skills        区画ごとの Agent Skills を項目から作り直す（ATLAS_SKILLS=on のとき。既定は off。#117）
   okf           AI 用の項目を OKF v0.3 の Markdown の束（okf/）として書き出す（#142・D27）
   pointer       解析対象の入口に貼る数行（束の場所と使い方だけ。正本は写さない。#12 D21）を出す・確かめる
@@ -78,6 +81,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import atlas_analysis  # noqa: E402
 import atlas_c4  # noqa: E402
 import atlas_campaign  # noqa: E402
 import atlas_ci  # noqa: E402
@@ -85,6 +89,7 @@ import atlas_deliver  # noqa: E402
 import atlas_gaps  # noqa: E402
 import atlas_graph  # noqa: E402
 import atlas_human  # noqa: E402
+import atlas_nlr  # noqa: E402
 import atlas_okf  # noqa: E402
 import atlas_ops  # noqa: E402
 import atlas_plan  # noqa: E402
@@ -455,6 +460,12 @@ def load_config(repo: Path) -> dict[str, str]:
         raise InputError(f"ATLAS_PLAN_COVERAGE は on か off です: {cfg['ATLAS_PLAN_COVERAGE']}")
     if cfg.get("ATLAS_VERIFY_REJECT", "redo") not in ("redo", "drop"):
         raise InputError(f"ATLAS_VERIFY_REJECT は redo か drop です: {cfg['ATLAS_VERIFY_REJECT']}")
+    unknown = sorted(set(cfg.get("ATLAS_ANALYSIS", "").split()) - set(atlas_analysis.LENSES))
+    if unknown:
+        raise InputError(f"ATLAS_ANALYSIS は {' '.join(atlas_analysis.LENSES)} から選びます: {', '.join(unknown)}")
+    budget = cfg.get("ATLAS_ANALYSIS_BUDGET_TOKENS", str(atlas_analysis.DEFAULT_BUDGET_TOKENS))
+    if not budget.isdigit() or int(budget) < 1000:
+        raise InputError(f"ATLAS_ANALYSIS_BUDGET_TOKENS は 1000 以上の整数です: {budget}")
     cfg["SOURCE_PATH"] = str(repo.parent)
     cfg["ATLAS_ROOT"] = str(repo)
     return cfg
@@ -731,6 +742,7 @@ README = """# codebase-atlas（このリポジトリのコードベース調査�
 | `01-plan/` | 調査計画（正本は `plan/model.json`）と承認の記録 |
 | `facts/` | 事実の台帳（2 系統の正本） |
 | `ai-knowledge/` | AI 用のナレッジ（入口は `AGENTS.md`、一覧は `index.json`） |
+| `analysis/` | 事実を分析の視点で読み解いた結果（`atlas_run.py analyze`。ユースケース・設計・NLR 法。#240） |
 | `deliverables/` | 納品用の設計書（`atlas_run.py deliver`。様式ごとに `current/`・固定した版・指摘の台帳。#120） |
 | `human-knowledge/` | 人間用のナレッジ（台帳から作る。注記は `notes/`） |
 | `review/` | 確認台帳（追記だけ）と表示 |
@@ -790,6 +802,12 @@ ATLAS_VERIFY_RECHECK=impact
 # 検証役が合わないとした主張の扱い（#34）。drop = その主張だけを外し、残りを採る（外すと残りが 2/3 を下回るとき・要約も
 # 誤っているとき・名前の分母が欠けるときは作り直す）。redo = 1 件でも合わなければ単位を作り直す。無い設定は redo。
 ATLAS_VERIFY_REJECT=drop
+# 完了のときに求める分析の視点（空白区切り。#240）。architecture = コンポーネントと責務（Clean Architecture・DDD）、
+# usecases = ユースケース、nlr = 要求には無いが想定しておくべき条件の候補（NLR 法）。`atlas_run.py analyze all` で作る。
+# 空（この行の無い古い導入も）なら求めない。
+ATLAS_ANALYSIS='architecture usecases nlr'
+# 1 つの分析に渡す事実の上限（トークンの目安 = バイト数 / 4。日本語の実際は約 1.7 倍）。超えた分は渡さず、数を章に書く。
+ATLAS_ANALYSIS_BUDGET_TOKENS=80000
 # 断面のソースのファイルが、どれかの単位か外した理由の記録に入っているかを、完了のときに調べる（on / off。G-COVER）
 ATLAS_PLAN_COVERAGE=on
 # AI 用の入口（ai-knowledge/AGENTS.md）の行数の上限（G-AIK-SIZE）。
@@ -1951,6 +1969,8 @@ def rendered_human(repo: Path) -> dict[str, str]:
         states,
         review_units(repo),
         ops_facts(repo),
+        read_analysis(repo, facts)[0],
+        atlas_nlr.fold(read_agreements(repo)[0]),
     )
 
 
@@ -2025,6 +2045,358 @@ def human_problems(repo: Path) -> list[str]:
     return atlas_human.human_problems(human_on_disk(repo), rendered_human(repo), facts, items)
 
 
+# ---- 分析（ユースケース・コンポーネントと責務。#240） -----------------------------------------------------------
+
+ANALYSIS_LOG = "analysis.jsonl"  # runs/<走行>/ に置く、分析の呼び出しの記録（単位の記録とは分ける）
+VERIFY_BATCH = 100  # 1 回の検証で確かめる要素の数
+
+
+def read_analysis(repo: Path, facts: list[dict]) -> tuple[dict[str, dict], list[str]]:
+    """分析の記録（視点 → 記録）と、形の誤り。章に描けるのは、形の合った記録だけ。"""
+    records: dict[str, dict] = {}
+    problems: list[str] = []
+    for lens in atlas_analysis.LENSES:
+        path = repo / atlas_analysis.path_of(lens)
+        if not path.is_file():
+            continue
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError as e:
+            problems.append(f"{atlas_analysis.path_of(lens)}: JSON として読めません: {e}（G-ANALYSIS）")
+            continue
+        found = atlas_analysis.record_problems(lens, record, facts, False, False)
+        problems += found
+        if not found:
+            records[lens] = record
+    return records, problems
+
+
+def read_agreements(repo: Path) -> tuple[list[dict], list[str]]:
+    """NLR 法の候補についての人の合意（正しい行だけ）と、形の誤り。"""
+    path = repo / atlas_nlr.AGREEMENTS
+    good: list[dict] = []
+    problems: list[str] = []
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    for n, line in enumerate(text.split("\n"), 1):
+        if not line.strip():
+            continue
+        where = f"{atlas_nlr.AGREEMENTS}:{n}"
+        try:
+            record = json.loads(line)
+        except ValueError as e:
+            problems.append(f"{where}: JSON として読めません: {e}（G-ANALYSIS）")
+            continue
+        found = atlas_nlr.agreement_problems(record, where)
+        problems += found
+        if not found:
+            good.append(record)
+    return good, problems
+
+
+def analysis_problems(repo: Path, cfg: dict[str, str], facts: list[dict], finish: bool) -> list[str]:
+    """G-ANALYSIS: 分析の形と引用。完了では、求めた視点がそろい、いまの台帳と合い、独立検証を通っていること。"""
+    records, problems = read_analysis(repo, facts)
+    problems += read_agreements(repo)[1]
+    if not finish or not facts:
+        return problems
+    need_verify = cfg.get("ATLAS_VERIFY", "required") == "required"
+    for lens, record in records.items():
+        problems += atlas_analysis.record_problems(lens, record, facts, True, need_verify)
+    for lens in cfg.get("ATLAS_ANALYSIS", "").split():
+        if not (repo / atlas_analysis.path_of(lens)).is_file():
+            label = atlas_analysis.LENS_LABEL[lens]
+            problems.append(
+                f"{label}がありません（analyze {lens} で作る。求めないなら ATLAS_ANALYSIS から外す。G-ANALYSIS）"
+            )
+    return problems
+
+
+def analysis_inputs(repo: Path) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
+    """（台帳の全事実, 否認を除いた事実, 項目, 計画の区画）。"""
+    facts, items = read_ledger(repo), read_items(repo)
+    states = json.loads(rendered_review_states(repo)[REVIEW_STATES_JSON])["items"]
+    disputed = {i for i, s in atlas_review.fact_states(items, states).items() if s == "disputed"}
+    planned: list[dict] = []
+    if (repo / atlas_plan.PLAN_MODEL).is_file():
+        planned = atlas_plan.load_model(repo).get("partitions", [])
+    facts = [{"kind": "note", "claim": "", "refs": [], **f} for f in facts]
+    usable = [f for f in facts if f["id"] not in disputed]
+    return facts, usable, [i for i in items if states.get(i["id"]) != "disputed"], planned
+
+
+def call_analyst(
+    repo: Path,
+    cfg: dict[str, str],
+    branch: str,
+    lens: str,
+    phase: str,
+    prefix: str,
+    body: str,
+    schema: dict,
+    model: str,
+    effort: str,
+) -> tuple[str, str, int | None, object]:
+    """道具を持たせずに claude を 1 回呼び、記録を残す。返すのは（結末, 理由, 利用枠の戻る時刻, 構造化出力）。"""
+    prefix, _ = atlas_unit.redact(prefix, scan_text(cfg, prefix))
+    body, red = atlas_unit.redact(body, scan_text(cfg, body))  # 秘密は伏せてから送る（#27）
+    work = repo / ".atlas-work" / run_id(branch) / f"analysis-{lens}"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / f"{phase}-prefix.md").write_text(prefix, encoding="utf-8", newline="\n")
+    (work / f"{phase}-body.md").write_text(body, encoding="utf-8", newline="\n")
+    proc = subprocess.run(
+        [
+            *claude_argv(cfg, [], model, "", effort),
+            *("--append-system-prompt-file", str(work / f"{phase}-prefix.md")),
+            *("--json-schema", atlas_unit.canonical(schema)),
+        ],
+        cwd=session_dir(repo),
+        input=body,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=claude_env(cfg),
+    )
+    result, retries = parse_stream(proc.stdout)
+    status, error, resets_at = classify(result, retries, proc.returncode)
+    if status == "failed" and proc.stderr:
+        sys.stderr.write(proc.stderr)
+    record = {
+        "lens": lens,
+        "phase": phase,
+        "status": status,
+        "error": error,
+        "model": model,
+        "effort": effort,
+        "cost_usd": (result or {}).get("total_cost_usd"),
+        "usage": (result or {}).get("usage"),
+        "metrics": usage_metrics(result),
+        "session_id": (result or {}).get("session_id", ""),
+        "redactions": red,
+        "at": now_iso(),
+    }
+    log = repo / "runs" / run_id(branch) / ANALYSIS_LOG
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(dumps_line(record) + "\n")
+    return status, error, resets_at, (result or {}).get("structured_output")
+
+
+def commit_analysis(repo: Path, branch: str, message: str) -> None:
+    """分析の成果・章・呼び出しの記録だけをコミットする（人の書きかけを巻き込まない）。"""
+    rels = [atlas_analysis.ANALYSIS_DIR, atlas_human.HUMAN_DIR, f"runs/{run_id(branch)}/{ANALYSIS_LOG}"]
+    rels = [r for r in rels if (repo / r).exists()]
+    if git(repo, "status", "--porcelain", "--", *rels):
+        git(repo, "add", "-A", "--", *rels)
+        git(repo, "commit", "-q", "-m", message, "--", *rels)
+
+
+def stop_analysis(
+    repo: Path, state: dict, branch: str, lens: str, status: str, error: str, resets_at: int | None
+) -> int:
+    """呼び出しが終わらなかったとき。できた所までは残してあるので、同じコマンドで続けられる。"""
+    commit_analysis(repo, branch, f"atlas: analysis {lens} {status}")
+    if status == "invalid":
+        print(f"INVALID {lens} の分析が検査に合いません（やり直す）: {error}", file=sys.stderr)
+        return EXIT_INVALID
+    if status == "paused":
+        state["runs"][branch].update(
+            status="paused", paused_at=now_iso(), resets_at=resets_at, reason=error, unit=f"analysis:{lens}"
+        )
+        save_state(repo, state)
+        print(f"PAUSED {error}: {lens} の分析は未完了。resume のあと、analyze {lens} で続ける", file=sys.stderr)
+        return EXIT_PAUSED
+    print(f"FAILED {error}: 解析の提供元が断りました（待っても直らない）", file=sys.stderr)
+    return EXIT_REFUSED
+
+
+def write_analysis(repo: Path, lens: str, record: dict) -> None:
+    write_json(repo / atlas_analysis.path_of(lens), atlas_analysis.seal(record))
+    rebuild_human(repo)
+
+
+def verify_analysis(
+    repo: Path, cfg: dict[str, str], state: dict, branch: str, lens: str, record: dict, facts: list[dict], model: str
+) -> int:
+    """分析の要素を、分析役とは別の呼び出しで、引用した事実だけと照らして確かめる。"""
+    content = record["content"]
+    keys = [k for k, _, _ in atlas_analysis.statements(lens, content)]
+    results: list[dict] = []
+    todo = [keys[i : i + VERIFY_BATCH] for i in range(0, len(keys), VERIFY_BATCH)]
+    usable = analysis_inputs(repo)[1]
+    again = False
+    while todo:
+        batch = todo.pop(0)
+        body, aliases = atlas_analysis.verify_context(lens, content, facts, set(batch), usable)
+        status, error, resets_at, output = call_analyst(
+            repo,
+            cfg,
+            branch,
+            lens,
+            "verify",
+            atlas_analysis.verify_prompt(lens),
+            body,
+            atlas_analysis.VERDICT_SCHEMA,
+            model,
+            "",
+        )
+        if status != "done":
+            return stop_analysis(repo, state, branch, lens, status, error, resets_at)
+        if atlas_unit.validate(output, atlas_analysis.VERDICT_SCHEMA):
+            return stop_analysis(repo, state, branch, lens, "invalid", "検証役の出力がスキーマに合いません", None)
+        assert isinstance(output, dict)
+        results += [
+            {**r, "reason": atlas_analysis.name_facts(r["reason"], aliases)}
+            for r in output["results"]
+            if r["key"] in batch
+        ]
+        if not todo and not again:  # 答えの抜けた要素だけを、1 回だけ聞き直す
+            again = True
+            missing = [k for k in keys if k not in {r["key"] for r in results}]
+            todo = [missing[i : i + VERIFY_BATCH] for i in range(0, len(missing), VERIFY_BATCH)]
+    try:
+        content, dropped, unchecked = atlas_analysis.apply_verdicts(lens, content, {"results": results}, facts)
+    except atlas_analysis.AnalysisError as e:
+        return stop_analysis(
+            repo, state, branch, lens, "invalid", f"検証のあと: {e}（同じ分析は通らない。--redo で作り直す）", None
+        )
+    if len(unchecked) * 10 > len(keys):
+        why = f"検証役が {len(keys)} 件のうち {len(unchecked)} 件に答えませんでした"
+        return stop_analysis(repo, state, branch, lens, "invalid", why, None)
+    by_id = {f["id"]: f for f in facts}
+    record = {
+        **record,
+        "content": content,
+        "dropped": [*record["dropped"], *dropped],
+        "basis": {i: atlas_analysis.fact_hash(by_id[i]) for i in atlas_analysis.cited_ids(content)},
+        "verified": {"model": model, "checked": len(keys) - len(unchecked), "unchecked": unchecked},
+    }
+    write_analysis(repo, lens, record)
+    commit_analysis(repo, branch, f"atlas: analysis {lens} verified")
+    print(f"verified {lens}: {len(keys)} 要素・外した要素 {len(dropped)}・判定なし {len(unchecked)}")
+    return 0
+
+
+def analyze_lens(repo: Path, cfg: dict[str, str], state: dict, branch: str, lens: str, args: argparse.Namespace) -> int:
+    facts, usable, items, planned = analysis_inputs(repo)
+    if not facts:
+        raise InputError("事実の台帳が空です（単位を回してから分析する）")
+    records, broken = read_analysis(repo, facts)
+    before = records.get(lens)
+    components = records["architecture"]["content"]["components"] if "architecture" in records else None
+    if lens != "usecases":
+        components = None
+    usecases = records["usecases"]["content"]["usecases"] if lens == "nlr" and "usecases" in records else None
+    budget = int(cfg.get("ATLAS_ANALYSIS_BUDGET_TOKENS", str(atlas_analysis.DEFAULT_BUDGET_TOKENS)))
+
+    def context(previous: dict | None) -> tuple[str, dict[str, str], list[dict]]:
+        return atlas_analysis.build_context(lens, usable, items, planned, budget, previous, components, usecases)
+
+    model, effort, _ = choose_model(cfg, None, args.model or "", args.effort or "")
+    prefix = atlas_analysis.COMMON_PROMPT + atlas_analysis.LENS_PROMPT[lens]
+    body, aliases, chosen = context(before["content"] if before else None)
+    digest = atlas_unit.sha256_text(prefix + "\n" + context(None)[0])  # 前回の id は入れない（作るたびに変わる）
+    if args.dry_run:
+        tokens = atlas_unit.approx_tokens(prefix + body)
+        print(f"{lens}: 渡す事実 {len(chosen)} / {len(facts)} 件・本文の目安 {tokens} トークン")
+        return 0
+    snapshot = run_snapshot(repo, branch)
+    fresh = before and before["context_sha256"] == digest and not atlas_analysis.stale_facts(before, facts)
+    if args.from_file:
+        try:
+            given = json.loads(Path(args.from_file).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise InputError(f"分析のファイルを読めません: {e}") from e
+        output = given["content"] if isinstance(given, dict) and "content" in given else given
+        found = scan_text(cfg, atlas_unit.canonical(output))
+        if found:
+            raise InputError(
+                f"秘密情報らしいものがあります（{', '.join(sorted({f['rule'] for f in found}))}）。書きません"
+            )
+        made_by = "file"
+    elif before and fresh and not args.redo:
+        record = before
+        output = None
+        made_by = ""
+    else:
+        if broken and before is None and (repo / atlas_analysis.path_of(lens)).is_file():
+            print(f"note: 前の {atlas_analysis.path_of(lens)} は形が合わないので作り直します", file=sys.stderr)
+        status, error, resets_at, output = call_analyst(
+            repo, cfg, branch, lens, "generate", prefix, body, atlas_analysis.SCHEMAS[lens], model, effort
+        )
+        if status != "done":
+            return stop_analysis(repo, state, branch, lens, status, error, resets_at)
+        made_by = model or "default"
+    edges = None
+    if lens == "architecture" and args.graph:
+        edges = graph_inputs(args.graph, cfg)[1]
+    if made_by:
+        try:
+            content, dropped = atlas_analysis.normalize(lens, output, facts, aliases)
+        except atlas_analysis.AnalysisError as e:
+            if made_by == "file":
+                raise InputError(str(e)) from e
+            return stop_analysis(repo, state, branch, lens, "invalid", str(e), None)
+        record = atlas_analysis.make_record(
+            lens,
+            content,
+            dropped,
+            facts,
+            shown=len(chosen),
+            source_commit=snapshot,
+            model=made_by,
+            context_sha256=digest,
+        )
+    if edges is not None:
+        record["code_edges"] = atlas_analysis.component_edges(edges, record["content"]["components"])
+    if made_by or edges is not None:
+        write_analysis(repo, lens, record)
+        commit_analysis(repo, branch, f"atlas: analysis {lens}")
+        print(f"analyzed {lens}: 引用した事実 {len(record['basis'])} 件・外した要素 {len(record['dropped'])}")
+    if record.get("verified") or args.no_verify:
+        if not made_by:
+            print(f"skip {lens}（前の分析のあとに、渡す事実が変わっていない。作り直すなら --redo）")
+        return 0
+    verifier = cfg.get("ATLAS_VERIFIER_MODEL", "") or model
+    return verify_analysis(repo, cfg, state, branch, lens, record, facts, verifier)
+
+
+def cmd_analyze(args: argparse.Namespace) -> int:
+    """台帳の事実を分析の視点で読み解き、人間用の章（08〜10）を作る（#240）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    state = load_state(repo)
+    branch = working_run(repo, state)
+    if own_dir(repo) != repo:
+        raise InputError("分析は区画のブランチではなく、区画を統合した解析用ブランチで行います")
+    if args.from_file and args.lens == "all":
+        raise InputError("--from-file は視点を 1 つ選んで使います")
+    for lens in atlas_analysis.LENSES if args.lens == "all" else (args.lens,):
+        rc = analyze_lens(repo, cfg, state, branch, lens, args)
+        if rc:
+            return rc
+    return 0
+
+
+def cmd_agree(args: argparse.Namespace) -> int:
+    """NLR 法の要素について、関係者が合意した仕様分類と理由を残す（人だけが決める。追記だけ。#240）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    require_ops_branch(repo)
+    record = read_analysis(repo, read_ledger(repo))[0].get("nlr")
+    if record is None:
+        raise InputError("NLR 法の分析がありません（analyze nlr で作る）")
+    row = atlas_nlr.items(record["content"]).get(args.id)
+    if row is None:
+        raise InputError(f"NLR 法の分析にその要素がありません: {args.id}（ID は {atlas_nlr.CHAPTER} の表）")
+    agreed = atlas_nlr.agreement(row, args.spec_class, args.reason.strip(), ops_actor(args.by), now_iso())
+    problems = atlas_nlr.agreement_problems(agreed, "agree")
+    if problems:
+        raise InputError("記録できません:\n  " + "\n  ".join(problems))
+    append_jsonl(repo, cfg, atlas_nlr.AGREEMENTS, agreed)
+    print(f"agreed {args.id} {args.spec_class}")
+    return 0
+
+
 # ---- 人・運用由来の根拠と運用の章（#119） ---------------------------------------------------------------
 
 
@@ -2064,12 +2436,12 @@ def ops_actor(by: str) -> str:
     return by
 
 
-def append_ops(repo: Path, cfg: dict[str, str], record: dict) -> None:
-    """1 版を追記する。秘密情報の検査を通らなければ書かない（#27）。"""
+def append_jsonl(repo: Path, cfg: dict[str, str], rel: str, record: dict) -> None:
+    """人の書いた 1 行を追記し、章を作り直す。秘密情報の検査を通らなければ書かない（#27）。"""
     found = scan_text(cfg, dumps_line(record))
     if found:
         raise InputError(f"秘密情報らしいものがあります（{', '.join(sorted({f['rule'] for f in found}))}）。書きません")
-    path = repo / atlas_ops.OPS_FILE
+    path = repo / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8", newline="\n") as f:
         f.write(dumps_line(record) + "\n")
@@ -2100,7 +2472,7 @@ def cmd_ops_add(args: argparse.Namespace) -> int:
     problems = atlas_ops.fact_problems(record, "ops add", units, {f["id"] for f in read_ledger(repo)})
     if problems:
         raise InputError("記録できません:\n  " + "\n  ".join(problems))
-    append_ops(repo, cfg, record)
+    append_jsonl(repo, cfg, atlas_ops.OPS_FILE, record)
     print(f"recorded {record['id']}")
     if record.get("contradicts"):
         cmd_queue_add(
@@ -2134,7 +2506,7 @@ def cmd_ops_verify(args: argparse.Namespace) -> int:
     problems = atlas_ops.fact_problems(record, "ops verify")
     if problems:
         raise InputError("記録できません:\n  " + "\n  ".join(problems))
-    append_ops(repo, cfg, record)
+    append_jsonl(repo, cfg, atlas_ops.OPS_FILE, record)
     print(f"verified {args.id} {record['verified_on']}（期限 {atlas_ops.expires_on(record).isoformat()}）")
     return 0
 
@@ -2149,7 +2521,7 @@ def cmd_ops_retire(args: argparse.Namespace) -> int:
     problems = atlas_ops.fact_problems(record, "ops retire")
     if problems:
         raise InputError("記録できません:\n  " + "\n  ".join(problems))
-    append_ops(repo, cfg, record)
+    append_jsonl(repo, cfg, atlas_ops.OPS_FILE, record)
     print(f"retired {args.id}")
     return 0
 
@@ -6030,6 +6402,8 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
     problems += human_problems(repo)  # 人間用は台帳からの投影で、AI 用と一致する（#42・G-AIK-COVER）
     problems += review_problems(repo, cfg)  # 確認の台帳は追記だけで、表示と合う（#25・#38）
     problems += skills_problems(repo, cfg)  # Skills は項目からの投影で、形と大きさの上限に収まる（#117）
+    done = layer == "finish" and run.get("kind") in ("explore", "update", "audit")
+    problems += analysis_problems(repo, cfg, read_ledger(repo), done)  # 分析は台帳の事実だけを根拠にする（#240）
     problems += deliver_problems(repo)  # 納品用の文書は投影と合い、固定した版は書き換えない（#120）
     run_json = repo / "runs" / run_id(branch) / "run.json"
     snapshot = json.loads(run_json.read_text(encoding="utf-8")).get("source_commit", "") if run_json.is_file() else ""
@@ -6399,6 +6773,13 @@ def model_key(record: dict) -> str:
     return f"{key}/{record['effort']}" if record.get("effort") else key
 
 
+def analysis_usage(repo: Path, branch: str) -> dict:
+    log = repo / "runs" / run_id(branch) / ANALYSIS_LOG
+    records = parse_jsonl(log.read_text(encoding="utf-8")) if log.is_file() else []
+    cost = round(sum(float(r.get("cost_usd") or 0) for r in records), 6)
+    return {"cost_usd_estimate": cost, **summarize_metrics(records)}
+
+
 def cmd_units_report(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     branch = working_run(repo, load_state(repo))
@@ -6441,6 +6822,8 @@ def cmd_units_report(args: argparse.Namespace) -> int:
         "tokens": dict(sorted(tokens.items())),
         "metrics": {**by_phase, "all": every},
         "per_generated_unit": {"units": len(generated), **per_unit},
+        # 分析（analyze）の呼び出し。単位の記録とは別のファイルなので、上の合計には入らない（#240）
+        "analysis": analysis_usage(repo, branch),
         # モデルと effort ごとの内訳。割り振りの表を決めるときに見る（#29）
         "by_model": {
             key: summarize_metrics([r for r in records if model_key(r) == key])
@@ -7010,6 +7393,28 @@ def build_parser() -> argparse.ArgumentParser:
     with_repo(hus.add_parser("render", help="章を台帳から作り直す（notes/ は残す）")).set_defaults(
         func=cmd_human_render
     )
+
+    an = with_repo(sub.add_parser("analyze", help="台帳の事実を分析の視点で読み解き、人間用の章を作る（#240）"))
+    an.add_argument(
+        "lens", choices=[*atlas_analysis.LENSES, "all"], help="視点（all は architecture → usecases → nlr の順）"
+    )
+    an.add_argument("--graph", help="コードグラフ（graph.json）。コンポーネントの依存を実際の参照と突き合わせる")
+    an.add_argument(
+        "--from-file", help="分析を呼ばずに、人が書いた・直した JSON（analysis/<視点>.json の content）を取り込む"
+    )
+    an.add_argument("--model")
+    an.add_argument("--effort", choices=atlas_unit.EFFORTS)
+    an.add_argument("--redo", action="store_true", help="渡す事実が前と同じでも作り直す")
+    an.add_argument("--no-verify", action="store_true", help="独立検証を後にする（完了のゲートは検証を求める）")
+    an.add_argument("--dry-run", action="store_true", help="渡す事実の数と大きさだけを出す（呼ばない・書かない）")
+    an.set_defaults(func=cmd_analyze)
+
+    ag = with_repo(sub.add_parser("agree", help="NLR 法の要素について、人が合意した仕様分類と理由を残す（#240）"))
+    ag.add_argument("id", help="要素の ID（human-knowledge/10-nlr.md の表）")
+    ag.add_argument("spec_class", choices=list(atlas_nlr.CLASSES), help="仕様分類")
+    ag.add_argument("--by", required=True, help="決めた人（user:<名前>・github:<名前> など）")
+    ag.add_argument("--reason", required=True, help="合意の理由・実現の時期など")
+    ag.set_defaults(func=cmd_agree)
 
     up = sub.add_parser("upgrade-tool", help="codebase-atlas の checkout から、解析対象のツールの写しを入れ替える")
     up.add_argument("target", help="解析対象のリポジトリ（codebase-atlas/ を含む）")

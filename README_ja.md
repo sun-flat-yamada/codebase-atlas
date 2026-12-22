@@ -255,6 +255,7 @@ Playbook は、特定の技術について「何を数えれば全体を網羅�
 | 自動の取り込み・単位ごとの人の確認状態（VEX にならう）・確認キャンペーン・定期監査（提案） | [docs/designs/review-status-and-audit.md](docs/designs/review-status-and-audit.md) |
 | 計画してから調べる自律走行（観点サンプリング・マイルストーンと判断条件・人の計画レビュー）（提案） | [docs/designs/planned-exploration.md](docs/designs/planned-exploration.md) |
 | コードベース調査を独立したワークフローにする（入口・リポジトリ・規約・ゲートを既存の仕様生成から分ける）（方針は決定・細部は提案） | [docs/designs/investigation-workflow.md](docs/designs/investigation-workflow.md) |
+| 人間用の章に足す分析（ユースケース・設計の見方・NLR 法） | [docs/designs/analysis-lenses.md](docs/designs/analysis-lenses.md) |
 | 設計文書（検証役の隔離） | [docs/designs/verifier-isolation.md](docs/designs/verifier-isolation.md) |
 | AI ツール対応の仕組み | [hosts/README.md](hosts/README.md) |
 | 生成の規約・品質の決まり（AI エージェントが参照する文書。人が読む必要はありません） | [pipeline.md](pipeline.md) ・ [playbook.md](playbook.md) |

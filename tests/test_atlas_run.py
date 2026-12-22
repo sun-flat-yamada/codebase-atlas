@@ -76,6 +76,9 @@ class RunnerCase(unittest.TestCase):
     def init(self) -> None:
         template = atlas_run.CONFIG_TEMPLATE
         off = template.replace("ATLAS_PLAN_COVERAGE=on", f"ATLAS_PLAN_COVERAGE={self.plan_coverage}")
+        # 分析（analyze）は test_atlas_analysis.py が確かめる。ほかのテストの完了のゲートでは求めない（#240）
+        off, changed = re.subn(r"(?m)^ATLAS_ANALYSIS=.*$", "ATLAS_ANALYSIS=", off)
+        self.assertEqual(changed, 1)
         with mock.patch.object(atlas_run, "CONFIG_TEMPLATE", off):
             rc, _, err = run("init", str(self.source), "legacy")
         self.assertEqual(rc, 0, err)

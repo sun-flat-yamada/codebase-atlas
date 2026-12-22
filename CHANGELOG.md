@@ -8,6 +8,12 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- `atlas_run.py analyze` adds three chapters to the human-facing knowledge (#240): use cases (`08-usecases.md`), components and
+  responsibilities seen through Clean Architecture and DDD (`09-architecture.md`), and conditions to foresee found with the NLR
+  method (`10-nlr.md`), with Mermaid diagrams. They are interpretations: kept in `analysis/` apart from the fact ledger, every
+  element cites facts, and a separate call verifies them. `atlas_run.py agree` records what people agreed for the NLR method.
+  New installs require all three at `finish` (`ATLAS_ANALYSIS`; about $3.5 in one trial on 2,031 facts); older installs do not.
+  See `docs/designs/analysis-lenses.md`.
 - Review of the RocksDB S0 and mojo S1 results (#34, #226-#238): `docs/evaluations/2026-12-22-results-review.md`. The effect
   of the changes on a new run has not been measured.
 - `atlas_run.py units gaps` counts code no fact cites, without an LLM, and `plan gaps` adds units for just those ranges, including

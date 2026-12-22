@@ -11,6 +11,7 @@
 - ドメイン: ``03-domain.md``（計画の正本の概念の図と、責務・不変条件の事実）
 - 振る舞い: ``04-behavior.md``（流れの事実）
 - 外部境界: ``05-boundaries.md``（外部境界の図と、API・依存の事実）
+- 分析（#240。あるときだけ）: ``08-usecases.md``・``09-architecture.md``・``10-nlr.md``（解釈。atlas_analysis.py）
 - 構成の違い: ``06-configurations.md``（構成ごとに効く事実の数と、presence 条件ごとの事実）
 
 検査（ゲートから呼ぶ）: 章の欠落と手直し、入口の存在、図の中身、台帳への参照の解決、
@@ -27,6 +28,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
 
+import atlas_analysis
 import atlas_c4
 import atlas_ops
 import atlas_plan
@@ -218,6 +220,8 @@ def render(
     states: dict[str, str] | None = None,
     units: list[dict] | None = None,
     operations: dict[str, dict] | None = None,
+    analysis: dict[str, dict] | None = None,
+    agreements: dict[str, dict] | None = None,
 ) -> dict[str, str]:
     """台帳の事実・AI 用の項目・計画の正本から、人間用の章を決定的に作る（パス → 中身）。
 
@@ -225,6 +229,8 @@ def render(
     states: 項目 ID → 人の確認状態（review/states.json の items）。None なら確認状態を出さない。
     units: 確認の単位（review/units.jsonl）。``c4`` を持つ単位を C4 のモデルの要素に結ぶ。
     operations: 人・運用由来の事実（atlas_ops.fold の結果）。あれば運用の章を作る（#119）。
+    analysis: 分析の記録（視点 → 記録）。あれば、ユースケース・コンポーネント・NLR 法の章を作る（#240）。
+    agreements: NLR 法の候補についての人の合意（要素の ID → 記録）。
     """
     # 古い記録や手で足した事実にも欄をそろえる（種類が無ければ note）。
     fstates = atlas_review.fact_states(items, states) if states is not None else {}
@@ -351,6 +357,26 @@ def render(
         "5. [外部境界](05-boundaries.md)",
         "6. [構成の違い](06-configurations.md)",
         *(["7. [運用](07-operations.md)（人・運用由来の根拠）"] if operations else []),
+        *(
+            ["8. [ユースケース](08-usecases.md)（分析: アクター・目的・流れの図）"]
+            if "usecases" in (analysis or {})
+            else []
+        ),
+        *(
+            ["9. [コンポーネントと責務](09-architecture.md)（分析: Clean Architecture・DDD の視点の図）"]
+            if "architecture" in (analysis or {})
+            else []
+        ),
+        *(
+            ["10. [想定しておくべき条件](10-nlr.md)（分析: NLR 法で洗い出した候補と、関係者の合意）"]
+            if "nlr" in (analysis or {})
+            else []
+        ),
+        *(
+            ["", "1〜7 は台帳の事実を並べたもの、8〜10 はその事実を分析の視点で読み解いた**解釈**。"]
+            if analysis
+            else []
+        ),
         "",
         "全体像と外部境界の図は C4 のモデル（c4/model.json・Structurizr DSL の c4/workspace.dsl）から作る。"
         + (
@@ -378,6 +404,16 @@ def render(
     if operations:
         out[atlas_ops.CHAPTER] = atlas_ops.render_chapter(
             operations, chapter(make_id, atlas_ops.CHAPTER, "all", "運用", [])
+        )
+    if analysis:
+        out.update(
+            atlas_analysis.render(
+                analysis,
+                facts,
+                lambda rel, title, ids: chapter(make_id, rel, "all", title, ids),
+                fact_line,
+                agreements,
+            )
         )
     out.update(atlas_c4.render_files(c4))  # 図の正本も同じ投影として書く（手で直さない。#118）
     return out
