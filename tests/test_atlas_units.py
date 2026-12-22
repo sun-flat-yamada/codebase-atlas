@@ -51,6 +51,14 @@ class PureTest(unittest.TestCase):
         self.assertTrue(all(lines[a - 1].startswith("int f") for a, _ in ranges))  # 宣言の途中で切らない
         self.assertEqual(atlas_units.split_lines(["x" * 9000, "y"], 100), [(1, 1), (2, 2)])  # 長すぎる 1 行でも進む
 
+    def test_large_units_ask_for_more_claims(self):
+        def lines(n: int) -> list[str]:
+            return [f"{i:>6}| x();" for i in range(n)] + ["   999| "] * 900 + ["   999| ⟪この構成では通らない行⟫"] * 900
+
+        self.assertEqual(atlas_units.claims_range(lines(400)), [])  # 空行と通らない行は数えない
+        self.assertEqual(atlas_units.claims_range(lines(800)), [12, 25])
+        self.assertEqual(atlas_units.claims_range(lines(5000)), [20, 40])
+
 
 class PlanUnitsTest(RunnerCase):
     def setUp(self) -> None:
@@ -106,6 +114,16 @@ class PlanUnitsTest(RunnerCase):
         before = {p.name: p.read_bytes() for p in (self.repo / "01-plan" / "units").iterdir()}
         self.assertEqual(self.units("--view", "rel", "--view", "dbg")[0], 0)
         self.assertEqual({p.name: p.read_bytes() for p in (self.repo / "01-plan" / "units").iterdir()}, before)
+
+    def test_the_body_carries_the_number_of_claims(self):
+        (self.source / "src/main.c").write_text("int x;\n" * 900, encoding="utf-8")
+        view = atlas_run.view_dir(self.repo, "dbg") / "src/main.c"
+        view.write_text("int x;\n" * 900, encoding="utf-8")
+        self.units("--view", "dbg")
+        spec = self.specs()["mod/src/main.c"]
+        self.assertEqual(spec["claims"], [13, 27])
+        self.assertIn("13〜27 件", atlas_unit.build_body(spec, view.parents[1], {})[0])
+        self.assertNotIn("claims", self.specs()["mod/src/net.c"])
 
     def test_narrowing_needs_a_decision_and_is_told_to_readers(self):
         self.assertNotIn("調べた範囲", atlas_run.render_ai_entry(self.repo))

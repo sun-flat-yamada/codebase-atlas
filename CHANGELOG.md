@@ -16,6 +16,8 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   Installs without the setting keep `redo`.
 - `G-COVER` asks for an ADR (`scope:include`) when `plan units --include` leaves source files out, and the AI entry
   (`ai-knowledge/AGENTS.md`) says how many files were not investigated (#34).
+- `plan units` asks large units for more claims (up to 40, by the number of live lines) instead of the fixed 5 to 15
+  (#34: small headers got over 200 claims per 1,000 lines, the largest files fewer than 10).
 - The default conventions of `plan units` tell the generator that assertions do nothing in builds that disable them,
   and to mark what only a comment says (#34; the most common reasons the verifier rejected claims on RocksDB).
 - c-cpp Playbook: public member functions of C++ classes and fields of option structs can be counted in the surface

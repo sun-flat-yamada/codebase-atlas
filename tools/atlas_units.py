@@ -30,6 +30,8 @@ CONVENTIONS = "01-plan/rules/conventions.md"
 PROMPT = "01-plan/prompts/module.md"
 DEFAULT_GLOBS = ("*.c", "*.cc", "*.cpp", "*.cxx", "*.h", "*.hh", "*.hpp", "*.hxx", "*.inc")
 HEAD_ROOM_TOKENS = 1000  # 本文の頭（単位の名前・見出し）に残す分
+CLAIMS_FROM_LINES = 400  # 中身のある行がこれを超える単位は、主張の件数の目安を大きさに合わせる
+CLAIMS_MAX = 40
 SUMMARY_TOKENS = 400  # 下位の単位 1 つの要約に残す分（合わせて上限の半分まで）
 KEEP_KEYS = ("model", "effort", "review_units", "verifier_prompt")  # 人が足した欄。作り直しても残す
 INCLUDE_RE = re.compile(r'^\s*#\s*(?:include|import)\s*([<"])([^">]+)[">]')
@@ -56,7 +58,8 @@ DEFAULT_CONVENTIONS = """# 調査の規約（生成役）
 DEFAULT_PROMPT = """# 手順（module）
 
 1. 抜粋のファイルが担う責務を 1〜2 文で `summary` に、短い名前を `title` に書く。
-2. `claims` に 5〜15 件の事実を書く。優先: 公開・外部の入口（api）、他の単位との依存（dependency）、
+2. `claims` に 5〜15 件（本文に「主張の件数の目安」があるときはその件数）の事実を書く。
+   優先: 公開・外部の入口（api）、他の単位との依存（dependency）、
    守っている不変条件（invariant）、主要な処理の流れ（flow）、構成（マクロ・オプション）で変わる振る舞い。
 3. `relations` に、依存している他のファイル・モジュール（target はパス）と種類（includes・calls など）を書く。
 4. 出力は出力スキーマの JSON だけ。
@@ -188,6 +191,19 @@ def pick_view(path: str, views: list[tuple[str, Path, set[str]]]) -> tuple[str, 
     return "", "どの構成のビルドにも入らない"
 
 
+def claims_range(lines: Iterable[str]) -> list[int]:
+    """大きい単位に求める主張の件数の目安（下限, 上限）。小さい単位は手順の「5〜15 件」のままにするので空。
+
+    件数が単位の大きさによらないと、小さいヘッダは 1,000 行あたり 200 件を超え、中心の大きいファイルは 10 件に届かない
+    （#34 の RocksDB の S0）。空行・この構成で通らない行は数えない。
+    """
+    n = sum(1 for x in lines if x.split("|", 1)[-1].strip() and "⟪" not in x)
+    if n <= CLAIMS_FROM_LINES:
+        return []
+    top = min(CLAIMS_MAX, 15 + (n - CLAIMS_FROM_LINES) // 40)
+    return [top // 2, top]
+
+
 def make_specs(
     files: list[str],
     source: Path,
@@ -228,10 +244,12 @@ def make_specs(
     deps, cut = break_cycles({f: {d for d in ds if d in texts} for f, ds in deps.items()})
     skipped = {name: atlas_unit.load_skipped({"view": name}, root) for name, root, _ in views}
     ranges: dict[str, list[tuple[int, int]]] = {}
+    excerpts: dict[str, list[str]] = {}
     for f in dependencies_first(deps):  # 要約に残す分は、分けた後の下位の単位の数で決まる
         summaries = SUMMARY_TOKENS * sum(len(ranges[d]) for d in deps[f])
         root = roots.get(chosen[f], source)
         shown = atlas_unit.excerpt(root, {"path": f, "start": 1, "end": len(texts[f])}, skipped.get(chosen[f]))
+        excerpts[f] = shown
         room = budget - HEAD_ROOM_TOKENS - min(budget // 2, summaries)
         ranges[f] = split_lines(texts[f], room, shown)
 
@@ -253,6 +271,9 @@ def make_specs(
                 "depends_on": sorted(n for d in deps[f] for n in names(d)),
                 "budget_tokens": budget,
             }
+            wanted = claims_range(excerpts[f][start - 1 : end])
+            if wanted:
+                spec["claims"] = wanted
             if chosen[f]:
                 spec.update(view=chosen[f], presence=chosen[f], configs=[chosen[f]])
             specs.append(spec)
