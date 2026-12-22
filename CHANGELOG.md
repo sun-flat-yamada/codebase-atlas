@@ -244,10 +244,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 ### Fixed
 
 - Text input and output no longer depend on the operating system (#205): child process output and files are read as UTF-8,
-  files are written with LF, and every tool prints UTF-8, so `atlas_view.py presence > presence.json` works on a console
+  files are written with LF, and every tool reads and prints UTF-8, so `atlas_view.py presence > presence.json` works on a console
   that uses another encoding. `tests/test_text_io.py` checks this for `tools/`, `scripts/` and `bench/`.
 - `atlas_ab.py` (#208): an arm whose `cmd` or `env` changed is run again instead of reusing the old answers, and `report`
   leaves out records of the old definition (records without `arm_sha256`, from before this change, are never reused).
+  After going back to an old definition, `report --arms` picks the records of the current one.
   Differences compare only the questions both arms answered, with the number of pairs. Output that is not
   UTF-8 is replaced instead of stopping the run. The measurement report now says how weak the 20% guide is.
 - Values in Markdown tables (#209): `\|` in a value no longer splits the row, and `<T>` in `std::vector<T>` no longer disappears.

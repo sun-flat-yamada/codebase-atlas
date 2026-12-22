@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -53,6 +54,11 @@ def calls_without_encoding(tree: ast.AST) -> list[tuple[int, str]]:
     return out
 
 
+def reads_stdin_as_text(source: str) -> bool:
+    """標準入力を OS の文字コードで読むか（バイト列で読むか、入口で utf8_stdio() を呼べばよい）。"""
+    return bool(re.search(r"sys\.stdin\b(?!\.buffer)", source)) and "utf8_stdio()" not in source
+
+
 class ExplicitEncodingTest(unittest.TestCase):
     def test_the_check_itself(self):
         bad = 'import subprocess\nsubprocess.run(["x"], text=True)\np.write_text("a", encoding="utf-8")\n'
@@ -65,6 +71,21 @@ class ExplicitEncodingTest(unittest.TestCase):
         for path in FILES:
             with self.subTest(path=path.relative_to(ROOT).as_posix()):
                 self.assertEqual(calls_without_encoding(ast.parse(path.read_text(encoding="utf-8"))), [])
+
+
+class StdinTest(unittest.TestCase):
+    def test_standard_input_is_utf8_whatever_the_console_uses(self):
+        self.assertTrue(reads_stdin_as_text("json.load(sys.stdin)"))
+        self.assertFalse(reads_stdin_as_text("sys.stdin.buffer.read()"))
+        for path in FILES:
+            with self.subTest(path=path.relative_to(ROOT).as_posix()):
+                self.assertFalse(reads_stdin_as_text(path.read_text(encoding="utf-8")))
+        code = "import sys, atlas_unit; atlas_unit.utf8_stdio(); print(ascii(sys.stdin.read()))"
+        env = {**os.environ, "PYTHONIOENCODING": "cp932", "PYTHONUTF8": "0"}
+        out = subprocess.run(
+            [sys.executable, "-c", code], cwd=ROOT / "tools", env=env, input="接続？".encode(), capture_output=True
+        )
+        self.assertEqual(out.stdout.decode().strip(), ascii("接続？"), out.stderr)
 
 
 class StdoutTest(unittest.TestCase):

@@ -135,7 +135,13 @@ class HarnessTest(unittest.TestCase):
         _, out, err = run("report", "--results", str(self.out), "--format", "json")
         report = json.loads(out)
         self.assertEqual((report["arms"]["B"]["runs"], report["arms"]["B"]["files_recall_at_k"]), (4, 1.0))
-        self.assertIn("B の、いまと違う定義で走らせた記録 4 件", err)
+        self.assertIn("違う定義で走らせた記録 4 件", err)
+        # 定義を元に戻すと、前の結果を使い回して記録は増えない。方式ファイルを渡せば、いまの定義の記録で比べる
+        run(*argv, self.arms(A="good", B="bad"))
+        self.assertEqual(len(self.records()), 12)
+        back = ("report", "--results", str(self.out), "--format", "json", "--arms", str(self.tmp / "arms.json"))
+        report = json.loads(run(*back)[1])
+        self.assertEqual((report["arms"]["B"]["runs"], report["arms"]["B"]["files_recall_at_k"] < 1.0), (4, True))
         a = {"cmd": ["x"], "env": {"MODEL": "1"}}
         self.assertNotEqual(atlas_ab.arm_sha(a), atlas_ab.arm_sha({**a, "env": {"MODEL": "2"}}))
         # 定義の分からない前の版の記録は、済みとは見なさない

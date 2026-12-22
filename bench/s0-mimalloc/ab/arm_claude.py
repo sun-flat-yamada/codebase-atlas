@@ -49,7 +49,7 @@ def prepare(target: Path, knowledge: bool) -> Path:
 
 
 def main() -> None:
-    q = json.load(sys.stdin)
+    q = json.loads(sys.stdin.buffer.read())
     knowledge = os.environ.get("AB_KNOWLEDGE", "off") == "on"
     cwd = prepare(Path(os.environ["AB_TARGET"]), knowledge)
     proc = subprocess.run(
