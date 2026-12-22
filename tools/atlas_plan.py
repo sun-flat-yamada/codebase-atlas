@@ -32,6 +32,7 @@ WORK_PLAN = "01-plan/work-plan.md"
 ROADMAP = "01-plan/roadmap.md"
 OVERVIEW = "01-plan/plan/overview.md"
 SAMPLES = "01-plan/plan/samples.tsv"
+ENTRIES = "01-plan/plan/entries.tsv"  # Playbook ごとの入口の一覧（#186。記録で、ゲートはかけない）
 TERMS = "01-plan/plan/term-candidates.json"  # 用語の候補（#28。参考の出力で、ゲートはかけない）
 CHECKPOINTS = "01-plan/plan/checkpoints.jsonl"
 UNITS_DIR = "01-plan/units"

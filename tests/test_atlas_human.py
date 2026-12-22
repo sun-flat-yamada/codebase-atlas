@@ -8,6 +8,8 @@ Playbook の数え方が仕様生成ワークフローと同じ呼び方で数�
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -277,6 +279,139 @@ class PlaybookTest(RunnerCase):
         self.assertEqual(atlas_run.playbook_list(cfg, "list-ep"), [inside])
         (pb / "gate-snippets.sh").write_text(f'printf "{top}/../{inside}:3\\n{inside}\\n"\n', encoding="utf-8")
         self.assertEqual(atlas_run.playbook_list(cfg, "list-ep"), [inside])  # .. を通っても中なら使う
+
+    def fake_playbook(self, name: str, body: str) -> Path:
+        pb = self.tmp / name
+        pb.mkdir()
+        (pb / "gate-snippets.sh").write_text(f'#!/bin/bash\ncase "$1" in\n{body}\nesac\n', encoding="utf-8")
+        return pb
+
+    def test_two_playbooks_keep_their_entries_and_counts_apart(self):
+        """並べた Playbook の入口と数は、足し合わせずに Playbook ごとに残る（#186）。"""
+        rc, _, err = run(
+            "init", str(self.source), "legacy", "--playbook", "java-jaxrs-jpa", "--playbook", "angular-typescript"
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn(
+            "ATLAS_PLAYBOOK='java-jaxrs-jpa angular-typescript'\n", (self.repo / "atlas.config.env").read_text("utf-8")
+        )
+        for name in ("java-jaxrs-jpa", "angular-typescript"):
+            self.assertTrue((self.repo / "tool" / "playbooks" / name / "gate-snippets.sh").is_file())
+        record = json.loads((self.repo / "runs" / f"setup-20261219-{self.sha7}" / "run.json").read_text("utf-8"))
+        self.assertNotIn("playbook", record)
+        by_name = {p["name"]: p for p in record["playbooks"]}
+        self.assertEqual(list(by_name), ["java-jaxrs-jpa", "angular-typescript"])
+        self.assertEqual(by_name["java-jaxrs-jpa"]["counts"], {"ep": "2", "bnd": "1", "mod": "2"})
+        self.assertNotEqual(by_name["java-jaxrs-jpa"]["sha256"], by_name["angular-typescript"]["sha256"])
+        den = atlas_run.denominator(self.repo, atlas_run.load_config(self.repo))
+        self.assertNotIn("playbook_counts", den)
+        self.assertEqual(den["playbook_counts_by_name"], {n: p["counts"] for n, p in by_name.items()})
+
+    def test_sample_records_the_entries_of_each_playbook(self):
+        java = "api/src/main/java/shop/OrderResource.java"
+        item = "api/src/main/java/shop/ItemResource.java"
+        a = self.fake_playbook("pb-a", f'  list-ep) printf "{java}\\n{item}\\n" ;;')
+        b = self.fake_playbook("pb-b", f'  list-ep) printf "screen\\tx\\t{java}:1\\n" ;;')
+        self.assertEqual(run("init", str(self.source), "legacy")[0], 0)
+        self.commit(atlas_run.LOCK_FILE, json.dumps({"configurations": ["default"]}))
+        self.assertEqual(self.r("finish")[0], 0)
+        self.assertEqual(self.r("start", "plan")[0], 0)
+        config = self.repo / "atlas.config.env"
+        base = config.read_text("utf-8")
+        config.write_text(base.replace("ATLAS_PLAYBOOK=\n", f"ATLAS_PLAYBOOK='{a} {b}'\n"), encoding="utf-8")
+        graph = self.tmp / "graph.json"
+        nodes = [{"id": f, "label": Path(f).name, "file_type": "code", "source_file": f} for f in (java, item)]
+        graph.write_text(json.dumps({"nodes": nodes, "links": []}), encoding="utf-8")
+        self.assertEqual(run("plan", "init", "--graph", str(graph), "--repo", str(self.repo))[0], 0)
+        rc, _, err = run("plan", "sample", "--graph", str(graph), "--repo", str(self.repo))
+        self.assertEqual(rc, 0, err)
+        entries = self.repo / "01-plan" / "plan" / "entries.tsv"
+        self.assertEqual(
+            entries.read_text("utf-8").splitlines(),
+            ["playbook\tfile", f"pb-a\t{java}", f"pb-a\t{item}", f"pb-b\t{java}"],
+        )
+        # 入口を手で渡したときは、前の一覧を残さない
+        given = self.tmp / "entries.txt"
+        given.write_text(java + "\n", encoding="utf-8")
+        self.assertEqual(
+            run("plan", "sample", "--graph", str(graph), "--entries", str(given), "--repo", str(self.repo))[0], 0
+        )
+        self.assertFalse(entries.exists())
+
+    def test_surface_of_several_playbooks(self):
+        """list-surface を持つものだけをつなぎ、持たないものは知らせる。持つのに失敗したら止める（#186）。"""
+        self.assertEqual(run("init", str(self.source), "legacy")[0], 0)
+        a = self.fake_playbook("pb-a", '  list-surface) printf "api\\tf\\ta.h:1\\tdecl" ;;')
+        b = self.fake_playbook("pb-b", '  list-surface) printf "option\\tg\\tb.ts:2\\tdecl\\n" ;;')
+        none = self.fake_playbook("pb-none", "  ep) echo 1 ;;")
+        broken = self.fake_playbook("pb-broken", "  list-surface) exit 3 ;;")
+        cfg = atlas_run.load_config(self.repo)
+
+        def surface(*books: Path) -> tuple[str, str]:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                text = atlas_run.playbook_surface({**cfg, "ATLAS_PLAYBOOK": " ".join(map(str, books))})
+            return text, err.getvalue()
+
+        text, err = surface(a, none, b)
+        self.assertEqual(text, "api\tf\ta.h:1\tdecl\noption\tg\tb.ts:2\tdecl\n")
+        self.assertIn("pb-none", err)
+        with self.assertRaises(atlas_run.InputError):
+            surface(a, broken)
+        with self.assertRaises(atlas_run.InputError):
+            surface(none, self.fake_playbook("pb-none2", "  ep) echo 1 ;;"))
+
+    def test_playbook_names_are_checked_when_several_are_listed(self):
+        cases = {
+            ("java-jaxrs-jpa", "no-such-playbook"): "no-such-playbook",
+            ("java-jaxrs-jpa", "java-jaxrs-jpa"): "重なって",
+        }
+        for names, message in cases.items():
+            flags = [x for n in names for x in ("--playbook", n)]
+            rc, _, err = run("init", str(self.source), "legacy", *flags)
+            self.assertEqual(rc, 2)
+            self.assertIn(message, err)
+            self.assertFalse(self.repo.exists())
+            with self.assertRaises(atlas_run.InputError):
+                atlas_run.playbook_cfgs({"ATLAS_PLAYBOOK": " ".join(names)})
+        spaced = self.fake_playbook("my book", "  ep) echo 1 ;;")  # 空白を含む 1 つのパスは、区切らない
+        cfg = {"ATLAS_PLAYBOOK": str(spaced)}
+        self.assertEqual(atlas_run.playbook_cfgs(cfg), [cfg])
+        rc, _, err = run("init", str(self.source), "legacy", "--playbook", "java-jaxrs-jpa", "--playbook", str(spaced))
+        self.assertEqual(rc, 2)
+        self.assertIn("空白", err)
+        rc, _, err = run("init", str(self.source), "legacy", "--playbook", str(spaced))
+        self.assertEqual(rc, 0, err)
+        cfg = atlas_run.load_config(self.repo)
+        self.assertEqual(cfg["ATLAS_PLAYBOOK"], "my book")
+        self.assertEqual(atlas_run.playbook_cfgs(cfg), [cfg])  # 写しの中の、空白を含む 1 つの名前
+
+    def test_playbooks_from_outside_the_framework_survive_an_upgrade(self):
+        """本体に無い Playbook を並べても、走行の数と upgrade-tool が写しを使う（#186）。"""
+        books = [self.fake_playbook(n, f"  ep) echo {i} ;;") for i, n in enumerate(("pb-a", "pb-b"), 1)]
+        flags = [x for b in books for x in ("--playbook", str(b))]
+        rc, _, err = run("init", str(self.source), "legacy", *flags)
+        self.assertEqual(rc, 0, err)
+        record = json.loads((self.repo / "runs" / f"setup-20261219-{self.sha7}" / "run.json").read_text("utf-8"))
+        self.assertEqual({p["name"]: p["counts"]["ep"] for p in record["playbooks"]}, {"pb-a": "1", "pb-b": "2"})
+        self.commit(atlas_run.LOCK_FILE, json.dumps({"configurations": ["default"]}))
+        self.assertEqual(self.r("finish")[0], 0)
+        rc, _, err = run("upgrade-tool", str(self.source))
+        self.assertEqual(rc, 0, err)
+        for name in ("pb-a", "pb-b"):
+            self.assertTrue((self.repo / "tool" / "playbooks" / name / "gate-snippets.sh").is_file())
+        self.assertEqual(atlas_run.tool_problems(self.repo), [])
+        # 綴り違いは、写しもブランチも変えずに止まる
+        config = self.repo / "atlas.config.env"
+        config.write_text(config.read_text("utf-8").replace("'pb-a pb-b'", "'pb-a pb-x'"), encoding="utf-8")
+        sh(self.source, "git", "commit", "-qam", "typo")
+        rc, _, err = run("upgrade-tool", str(self.source))
+        self.assertEqual(rc, 2)
+        self.assertIn("pb-x", err)
+        with self.assertRaises(atlas_run.InputError):
+            atlas_run.begin_run(self.repo, atlas_run.load_config(self.repo), "plan", "")
+        self.assertEqual(sh(self.source, "git", "branch", "--show-current"), "atlas/legacy")
+        self.assertTrue((self.repo / "tool" / "playbooks" / "pb-b").is_dir())
 
     def test_unknown_playbook_is_refused(self):
         rc, _, err = run("init", str(self.source), "legacy", "--playbook", "no-such-playbook")

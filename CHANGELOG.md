@@ -8,6 +8,12 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- The investigation workflow can use several Playbooks at once (#186): repeat `init --playbook`, or list the names in
+  `ATLAS_PLAYBOOK` separated by spaces. Counts are never added up: `run.json` (`playbooks`) and `denominator.json`
+  (`playbook_counts_by_name`) keep them per Playbook, and `plan sample` records which Playbook listed each entry in
+  `01-plan/plan/entries.tsv`. `plan surface` joins the listings of the Playbooks that have `list-surface`, names the ones
+  that do not, and stops when one that has it fails. With a single Playbook the settings and records are unchanged.
+  A Playbook given by an outside path is kept by `upgrade-tool` (it used to be lost).
 - `ATLAS_VERIFY_REJECT=drop` (default for new installs, #34): when the verifier rejects some claims of a unit, only
   those claims are dropped and the rest are kept as verified, instead of redoing the whole unit. The dropped claims and
   reasons are recorded in `units.jsonl`. The unit is still redone when the verifier did not list every kept claim as
