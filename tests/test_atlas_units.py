@@ -93,6 +93,16 @@ class PlanUnitsTest(RunnerCase):
         found = (json.loads(p.read_text("utf-8")) for p in (self.repo / "01-plan" / "units").glob("*.json"))
         return {s["unit"]: s for s in found}
 
+    def test_files_beyond_the_scope_of_a_view_are_not_called_unbuilt(self):
+        """--include で範囲を絞って作った構成ビューの外を、「ビルドに入らない」と記録しない（#34）。"""
+        scope = atlas_run.views_root(self.repo) / "dbg" / "scope.json"
+        scope.write_text(json.dumps({"include": ["src/net.*"]}), encoding="utf-8")
+        rc, _, err = self.units("--view", "dbg")
+        self.assertEqual(rc, 2)
+        self.assertIn("src/main.c", err)
+        self.assertEqual(self.units("--view", "dbg", "--include", "src/net.*")[0], 0)
+        self.assertEqual(sorted(self.specs()), ["mod/src/net.c", "mod/src/net.h"])
+
     def test_units_follow_the_views_and_nothing_is_dropped_silently(self):
         rc, _, err = self.units()
         self.assertEqual(rc, 2)

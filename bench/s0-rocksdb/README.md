@@ -26,11 +26,12 @@ bash bench/s0-rocksdb/prepare.sh "$WORK"                      # target/ と answ
 python3 tools/atlas_run.py init "$WORK/target" rocksdb --playbook c-cpp
 cd "$WORK/target"; A="python3 codebase-atlas/tool/tools/atlas_run.py"; W=.git/atlas-work; SNAP=$W/source/<断面>
 export ATLAS_PP_TRACE=pp-trace-18                             # pp-trace が版の番号つきの名前で入っているとき
-# 初期化 1 段目: 構成ビューと presence（1 構成に 6 分前後。4 コア）
+# 初期化 1 段目: 構成ビューと presence（1 構成に 20 秒前後。4 コア。S0 のときは範囲を絞れず 6 分前後）
+SCOPE="$(sed 's/^/--include /' <このフォルダ>/files.txt) $(printf -- '--include include/rocksdb/%s.h ' write_batch write_batch_base write_buffer_manager memtablerep options advanced_options)"
 for c in "rel:-DCMAKE_BUILD_TYPE=Release" "dbg-asc:-DCMAKE_BUILD_TYPE=Debug -DASSERT_STATUS_CHECKED=ON"; do
   cmake -S $SNAP -B $W/build/${c%%:*} -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DROCKSDB_BUILD_SHARED=OFF -DWITH_GFLAGS=OFF -DWITH_TESTS=OFF -DWITH_BENCHMARK_TOOLS=OFF ${c#*:}
-  python3 codebase-atlas/tool/tools/atlas_view.py build --compile-commands $W/build/${c%%:*} --source $SNAP --config ${c%%:*} --out $W/views --materialize
+  python3 codebase-atlas/tool/tools/atlas_view.py build --compile-commands $W/build/${c%%:*} --source $SNAP --config ${c%%:*} --out $W/views --materialize $SCOPE
 done
 python3 codebase-atlas/tool/tools/atlas_view.py presence --out $W/views --configs rel dbg-asc > codebase-atlas/00-setup/presence.json
 # configurations.md・configurations.lock.json・decisions.md（範囲の ADR と、どの構成でも通らない範囲の ADR）を書いてコミット → $A finish

@@ -26,9 +26,14 @@ import atlas_view  # noqa: E402
 
 # 引数のファイル名で、出力と終了コードを決める偽の pp-trace（環境変数 FAKE_PP に JSON で渡す）。
 FAKE = """
-import json, os, sys
+import json, os, re, sys
 plan = json.loads(os.environ["FAKE_PP"])
 src = sys.argv[2]
+if os.path.basename(src) not in plan:  # 構文木を作らせない包み
+    src = re.search('#include "(.+)"', open(src, encoding="utf-8").read()).group(1)
+if os.environ.get("FAKE_LOG"):
+    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as f:
+        f.write(os.path.basename(src) + chr(10))
 case = plan[os.path.basename(src)]
 print("---")
 for path in [src] + case.get("enter", []):
@@ -173,6 +178,123 @@ class FakeCase(unittest.TestCase):
         )
 
 
+class ScopeTest(unittest.TestCase):
+    """--include で範囲を絞る（#34）。読まない翻訳単位は動かさず、範囲の中の結果は全部を動かしたときと同じ。"""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.src, self.out = self.root / "src", self.root / "out"
+        self.src.mkdir()
+        self.out.mkdir()
+        self.log = self.root / "log"
+        (self.root / "fake.py").write_text(FAKE, encoding="utf-8")
+        self.plan: dict[str, dict] = {}
+        self.entries: list[dict] = []
+
+    def add(self, name: str, text: str, flags: tuple = (), **case) -> None:
+        (self.src / name).parent.mkdir(parents=True, exist_ok=True)
+        (self.src / name).write_text(text, encoding="utf-8")
+        if name.endswith(".c"):
+            path = str(self.src / name)
+            self.entries.append({"directory": str(self.out), "file": path, "arguments": ["cc", *flags, "-c", path]})
+            self.plan[name] = {
+                "enter": [str(self.src / x) for x in case.get("enter", [])],
+                "ranges": [[str(self.src / f), a, b] for f, a, b in case.get("ranges", [])],
+                "exit": case.get("exit", 0),
+            }
+
+    def build(self, *include: str) -> tuple[dict, set[str]]:
+        self.log.write_text("", encoding="utf-8")
+        env = {
+            atlas_view.PP_TRACE_ENV: f"{shlex.quote(sys.executable)} {shlex.quote(str(self.root / 'fake.py'))}",
+            "FAKE_PP": json.dumps(self.plan),
+            "FAKE_LOG": str(self.log),
+        }
+        with mock.patch.dict(os.environ, env):
+            result = atlas_view.build(self.entries, self.src, jobs=4, include=list(include))
+        return result, set(self.log.read_text("utf-8").split())
+
+    def test_only_the_units_that_can_read_the_scope_run(self):
+        self.add("in/v.h", "#pragma once\n#ifdef A\nint a;\n#endif\n")
+        self.add("mid.h", '#include "in/v.h"\n')
+        self.add("u1.c", '#include "mid.h"\n', enter=["mid.h", "in/v.h"], ranges=[("in/v.h", 2, 4)])
+        self.add("u2.c", "#include <in/v.h>\n", enter=["in/v.h"])  # A がある翻訳単位。動かさないと「通らない」と誤る
+        self.add("far.c", "#ifdef B\nint b;\n#endif\n", ranges=[("far.c", 1, 3)])
+        full, _ = self.build()
+        part, ran = self.build("in/*")
+        self.assertEqual(ran, {"u1.c", "u2.c"})
+        self.assertEqual(part["variance"], {"in/v.h": [[3, 3]]})
+        self.assertEqual(part["variance"], full["variance"])
+        self.assertEqual((part["skipped"], part["built"], part["unbuilt"]), ([], ["in/v.h"], []))
+        self.assertEqual(part["scope"]["translation_units"], {"run": 2, "all": 3})
+        self.assertNotIn("scope", full)
+
+    def test_a_header_without_branches_stops_at_the_first_reader(self):
+        self.add("in/p.h", "#ifndef P_H\n#define P_H\nint p;\n#endif\n")
+        for i in range(30):
+            self.add(f"r{i:02d}.c", '#include "in/p.h"\n', enter=["in/p.h"] if i == 20 else [])
+        part, ran = self.build("in/p.h")
+        self.assertEqual((part["built"], len(ran)), (["in/p.h"], 24))  # 8 件、次の 16 件で見つかる
+        self.plan["r20.c"]["enter"] = []
+        part, ran = self.build("in/p.h")
+        self.assertEqual((part["unbuilt"], len(ran)), (["in/p.h"], 30))  # ビルドに入らないと言うのは全部を見てから
+
+    def test_a_failed_reader_makes_the_file_unknown(self):
+        self.add("in/v.h", "#ifdef A\nint a;\n#endif\n")
+        self.add("ok.c", '#include "in/v.h"\n', enter=["in/v.h"], ranges=[("in/v.h", 1, 3)])
+        self.add("ng.c", '#include "in/v.h"\n', exit=1)
+        part, _ = self.build("in/*")
+        self.assertEqual((part["unknown"]["files"], part["skipped"]), (["in/v.h"], []))
+
+    def test_includes_that_cannot_be_read_from_the_text_are_kept(self):
+        self.add("in/v.h", "#ifdef A\n#endif\n")
+        self.add("macro.c", "#define H <in/v.h>\n#include H\n")
+        self.add("forced.c", "int x;\n", flags=("-include", "in/v.h"))
+        self.add("generated.c", '#include "gen.h"\n')
+        self.add("joined.c", '#include \\\n  "in/v.h"\n')
+        self.add("response.c", "int y;\n", flags=("@args.rsp",))
+        self.add("none.c", "#include <stdio.h>\n")
+        (self.out / "gen.h").write_text("#include <IN/V.h>\n", encoding="utf-8")
+        _, ran = self.build("in/v.h")
+        self.assertEqual(ran, {"macro.c", "forced.c", "generated.c", "joined.c", "response.c"})
+
+    def test_conditions_other_than_the_guard(self):
+        for text, expected in (
+            ("int a;\n", False),
+            ("#ifndef X\n#define X\nint a;\n#endif\n", False),
+            ("#if !defined(X)\n#define X\nint a;\n#endif  // X\n", False),
+            ("#ifndef X\n#define X\nint a;\n#else\nint b;\n#endif\n", True),
+            ("#ifndef X\nint a;\n#endif\n", True),
+            ("#ifndef X\n#define X 1\n#endif\nint a;\n#define Y\n", True),
+            ("#if !defined(X) && defined(Y)\n#define X\nint a;\n#endif\n", True),
+            ("#pragma once\n#ifdef Y\nint a;\n#endif\n", True),
+        ):
+            with self.subTest(text):
+                self.assertEqual(atlas_view.has_conditions(text), expected)
+
+    def test_the_scope_is_recorded_and_must_agree(self):
+        self.add("in/a.c", "int a;\n")
+        self.add("b.c", "int b;\n")
+        views = self.root / "views"
+        full, part = self.build()[0], self.build("in/*")[0]
+        atlas_view.write(views / "x", full, self.src, materialize=True)
+        atlas_view.write(views / "x", part, self.src, materialize=True)
+        self.assertFalse((views / "x" / "view" / "b.c").exists())  # 広い範囲で作った写しを残さない
+        table = atlas_view.presence(views, ["x"])
+        self.assertEqual(table["scope"], ["in/*"])
+        self.assertTrue(atlas_view.beyond_scope(table["scope"], "b.c"))
+        self.assertFalse(atlas_view.beyond_scope(table["scope"], "in/a.c"))
+        self.assertFalse(atlas_view.beyond_scope(table["scope"], "README.txt"))
+        self.assertFalse(atlas_view.beyond_scope([], "b.c"))
+        atlas_view.write(views / "y", full, self.src, materialize=False)
+        with self.assertRaises(atlas_view.ViewError):
+            atlas_view.presence(views, ["x", "y"])
+        with self.assertRaises(atlas_view.ViewError):
+            self.build("no/*")
+
+
 class PureTest(unittest.TestCase):
     def test_entry_argv_drops_outputs_and_the_source(self):
         e = {"directory": "/w", "file": "x.c", "command": "cc -DX=1 -Iinc -c x.c -o x.o -MD -MF x.d -MTx.o -ofoo"}
@@ -217,6 +339,36 @@ class RealPpTraceTest(unittest.TestCase):
             result["skipped"], [{"path": "m.c", "start": 4, "end": 4}, {"path": "m.c", "start": 6, "end": 6}]
         )
         self.assertEqual([u["tu"] for u in result["unknown"]["tus"]], ["g.c"])
+
+    def test_the_wrapped_run_reports_the_same_as_the_plain_one(self):
+        """構文木を作らせない包みは、失敗せずに、包まないときと同じ範囲・同じファイルを返す。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "h.h").write_text(
+                '#ifndef H\n#define H\n#ifdef __cplusplus\nextern "C" {\n#endif\nint h(int);\n'
+                "#ifdef __cplusplus\n}\n#endif\n#endif\n",
+                encoding="utf-8",
+            )
+            body = (
+                '#include <stddef.h>\n#include "h.h"\n#include "h.h"\n'
+                "#if X > 1\nint big;\n#else\nint f(void) { return h(1); }\n#endif\n"
+            )
+            (root / "work").mkdir()
+            for name, flags in (
+                ("c.c", ["-std=c99", "-Werror", "-pedantic"]),
+                ("p.cc", ["-std=c++17"]),
+                ("q.cc", ["-DX=2"]),
+            ):
+                (root / name).write_text(body, encoding="utf-8")
+                entry = {"directory": str(root), "file": name, "arguments": ["clang", *flags, "-c", name]}
+                src = str(root / name)
+                wrapper = atlas_view.scan_wrapper(src, root / "work")
+                with self.subTest(name):
+                    quick = atlas_view.trace(entry, src, str(wrapper), ["-w"])
+                    plain = atlas_view.trace(entry, src, src, [])
+                    quick["entered"].pop(str(wrapper))
+                    self.assertEqual((quick["exit"], plain["exit"]), (0, 0))
+                    self.assertEqual((quick["skipped"], quick["entered"]), (plain["skipped"], plain["entered"]))
 
 
 if __name__ == "__main__":

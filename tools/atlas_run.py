@@ -3119,11 +3119,23 @@ def view_text(
     path = view_dir(repo, view) / rel
     if view_dir(repo, view).is_dir():
         return atlas_unit.inspect_source(path.read_bytes(), rel=rel) if path.is_file() else None
-    if source is None or presence is None:
-        return None
+    if source is None or presence is None or atlas_view.beyond_scope(presence.get("scope", []), rel):
+        return None  # 範囲の外は、ビューがある機械でもファイルが無い
     dead = dead_lines(presence, view, rel)
     lines = ["" if n in dead else x for n, x in enumerate(source.lines, 1)]
     return atlas_unit.SourceText(lines, source.encoding, tuple(n for n in source.lossy if n not in dead))
+
+
+def require_in_view_scope(repo: Path, view: str, paths: Iterable[str]) -> None:
+    """構成ビューを範囲を絞って作ったとき、その外のファイルを「ビルドに入らない」と取り違えないように止める（#34）。"""
+    scope = atlas_view.view_scope(view_dir(repo, view).parent)
+    beyond = sorted({p for p in paths if atlas_view.beyond_scope(scope, p)})
+    if beyond:
+        more = f" ほか {len(beyond) - 5} 件" if len(beyond) > 5 else ""
+        raise InputError(
+            f"構成ビュー {view} を作った範囲の外のファイルです: {', '.join(beyond[:5])}{more}"
+            "（atlas_view.py build の --include に足して、すべての構成のビューと presence.json を作り直す）"
+        )
 
 
 def unit_view_root(repo: Path, spec: dict, source: Path) -> Path:
@@ -4448,6 +4460,8 @@ def cmd_plan_units(args: argparse.Namespace) -> int:
     files = [f for f in present if atlas_units.matches(f, globs) and f not in shut_out]
     if not files:
         raise InputError(f"単位にするファイルがありません（--include: {' '.join(globs)}）")
+    for name, _, _ in views:
+        require_in_view_scope(repo, name, files)
     bad = [f for f in files if not UNIT_RE.match(f"mod/{f}")]
     if bad:
         raise InputError(f"単位の名前に使えない文字を含むパスがあります: {', '.join(bad[:5])}（--exclude で外す）")
@@ -4636,6 +4650,8 @@ def cmd_plan_surface(args: argparse.Namespace) -> int:
         raise InputError("--per-unit は 1 以上にしてください")
     commit = run_snapshot(repo, branch)
     views = [(view, *view_reader(repo, cfg, view, commit)) for view in dict.fromkeys(args.view)]
+    for view, _, _ in views:
+        require_in_view_scope(repo, view, (r["path"] for rows in kinds.values() for r in rows))
     old = {s["unit"]: s for _, s in surface_units(repo)}
     conventions = "01-plan/rules/conventions.md"
     prefix = [conventions] if (repo / conventions).is_file() else []
@@ -5226,6 +5242,13 @@ def presence_problems(repo: Path, facts: list[dict]) -> list[str]:
     problems = []
     for f in sorted(facts, key=lambda x: x["id"]):
         cond = str(f.get("presence", "") or "").strip()
+        beyond = [x["path"] for x in f.get("refs", []) if atlas_view.beyond_scope(table.get("scope", []), x["path"])]
+        if beyond:  # 表に無いのは「どの構成でも通る」からではなく、調べていないから
+            problems.append(
+                f"構成ビューを作っていない範囲を根拠に持つ事実があります（G-PRESENCE）: {f['id']} {beyond[0]}"
+                "（atlas_view.py build の --include に足して、ビューと presence.json を作り直す）"
+            )
+            continue
         if cond and cond.lower() != "all":
             problems += [
                 f"{f['id']} の presence {cond} {why}（G-PRESENCE）" for why in presence_mismatch(cond, f, table, known)

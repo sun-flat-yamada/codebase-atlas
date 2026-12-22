@@ -201,6 +201,7 @@ clone したものの中のパスは解析対象のパスと違うので、構�
 ```bash
 python3 tools/atlas_view.py build --compile-commands /workspaces/work/build/<構成名> --source <断面の写し> \
         --config <構成名> --out /workspaces/work/views      # exit 1 なら確定できない翻訳単位がある（unknown.json）
+# 大きい題材で一部だけを調べるなら --include <glob> を足す（すべての構成で同じ範囲に。plan units・plan surface で読むファイルを全部入れる）
 python3 tools/atlas_view.py presence --out /workspaces/work/views --configs <構成名>... > presence.json
 # TypeScript のビルド時定数（#145）は pp-trace を使わない: atlas_tsconst.py extract で表を作り、ts-build で同じ形の正本を作る
 ```

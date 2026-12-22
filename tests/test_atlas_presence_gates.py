@@ -66,6 +66,20 @@ class GateTest(ReviewCase):
         ledger.write_text("".join(json.dumps({**r, "presence": ""}) + "\n" for r in rows), encoding="utf-8")
         self.assertTrue(any("G-PRESENCE" in p for p in atlas_run.gate_problems(self.repo, cfg, "milestone")))
 
+    def test_evidence_beyond_the_scope_of_the_views_is_refused(self):
+        """範囲を絞って作った表に無いファイルは、「どの構成でも通る」のではなく、調べていない（#34）。"""
+        path = self.repo / atlas_run.PRESENCE_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"files": {}, "unknown": {}, "scope": ["src/other.c"]}), encoding="utf-8")
+        for presence in ("", "cfg-a"):
+            [problem] = atlas_run.presence_problems(self.repo, self.facts(presence=presence))
+            self.assertIn("src/net.c", problem)
+            self.assertIn("--include", problem)
+        source = atlas_run.atlas_unit.SourceText(["int a;"], "utf-8", ())
+        table = atlas_run.load_presence(self.repo)
+        self.assertIsNone(atlas_run.view_text(self.repo, "cfg-a", "src/net.c", source, table))
+        self.assertIsNotNone(atlas_run.view_text(self.repo, "cfg-a", "src/other.c", source, table))
+
     def test_never_built_needs_knowledge_or_an_adr(self):
         self.write_table()
         problems = atlas_run.never_built_problems(self.repo, self.facts())
