@@ -125,6 +125,10 @@ SKELETON_DIRS = ("00-setup", "01-plan", "facts", "ai-knowledge", "human-knowledg
 SHARD_DIR = ".atlas-shards"
 # 解析対象の .gitattributes（*.json を git-lfs に入れる、など）を調査の置き場に効かせない（#160）
 ATLAS_ATTRIBUTES = "* -filter !diff\n*.jsonl merge=union\n"
+# 調査の置き場は解析対象のリポジトリの中にあるので、解析対象の .gitignore（runs/・*.jsonl など）が成果に当たる。
+# 先頭の !* で外の指定を打ち消し、版管理しないものだけを書く（#213）。
+IGNORE_RESET = "!*"
+IGNORE_JUNK = ("__pycache__/", ".DS_Store", "Thumbs.db", "*~", "*.swp")
 STATE_FILE = "atlas-state.json"
 PLAYBOOKS_ROOT = Path(__file__).resolve().parent.parent / "playbooks"
 FORMATS_ROOT = Path(__file__).resolve().parent.parent / "formats"  # 納品用の様式（#120）
@@ -897,12 +901,26 @@ def begin_run(repo: Path, cfg: dict[str, str], kind: str, model: str) -> str:
     elif playbooks:
         record["playbooks"] = [playbook_record(c) for c in playbooks]  # 数は足し合わせない（#186）
     write_json(repo / "runs" / run_id(branch) / "run.json", record)
+    if reset_ignore(repo):  # 前の版で導入した置き場。無視されていた成果とツールの写しも、ここで版管理に入れる
+        git(repo, "add", "-A", "--", ".")
     git(repo, "add", "runs")
     git(repo, "commit", "-q", "-m", f"atlas: start {branch}")
     state["runs"][branch] = {"status": "active", "kind": kind, "started_at": record["started_at"], "milestones": 0}
     save_state(repo, state)
     print(f"started {branch}")
     return branch
+
+
+def reset_ignore(repo: Path) -> bool:
+    """置き場の .gitignore に、解析対象の無視の指定を打ち消す行を足す（#213）。足したら True。"""
+    path = repo / ".gitignore"
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    lines = text.split("\n")
+    if IGNORE_RESET in lines:
+        return False
+    more = [x for x in IGNORE_JUNK if x not in lines]
+    path.write_text("\n".join([IGNORE_RESET, *more, ""]) + text, encoding="utf-8", newline="\n")
+    return True
 
 
 def tool_files(root: Path) -> list[Path]:
@@ -963,7 +981,7 @@ def tool_problems(repo: Path) -> list[str]:
     manifest = dest / MANIFEST_FILE
     if not manifest.is_file():
         return [f"ツールの写しがありません: {ATLAS_DIR}/{TOOL_DIR}/{MANIFEST_FILE}（init か upgrade-tool で入れる）"]
-    want = dict(line.split("  ", 1)[::-1] for line in manifest.read_text(encoding="utf-8").splitlines() if line)
+    want = dict(line.split("  ", 1)[::-1] for line in manifest.read_text(encoding="utf-8").split("\n") if line)
     have = {f.relative_to(dest).as_posix(): sha256_file(f) for f in tool_files(dest)}
     where = f"{ATLAS_DIR}/{TOOL_DIR}"
     problems = [f"ツールの写しが手で直されています: {where}/{k}" for k in sorted(want) if have.get(k) != want[k]]
@@ -997,6 +1015,11 @@ def cmd_init(args: argparse.Namespace) -> int:
     repo = source / ATLAS_DIR
     if repo.exists():
         raise InputError(f"もう導入されています: {repo}（ツールの更新は upgrade-tool）")
+    if git_ok(source, "check-ignore", "-q", f"{ATLAS_DIR}/"):  # 置き場ごと無視されると、中の .gitignore では戻せない
+        raise InputError(
+            f"解析対象の git の設定が {ATLAS_DIR}/ を無視しています（成果をコミットできない）。"
+            f"`git check-ignore -v {ATLAS_DIR}/` で出る指定を外してから init してください"
+        )
     chosen = [{"ATLAS_PLAYBOOK": p} for p in args.playbook or [] if p]
     require_playbooks(chosen)
     for one in chosen if len(chosen) > 1 else []:
@@ -1030,7 +1053,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         README.format(name=name, source_branch=source_branch), encoding="utf-8", newline="\n"
     )
     # 生成する一覧（queue/README.md）と作業の場所は版管理しない。追記だけの記録は、両方の追記を残す union で併合する。
-    ignore = f"/{SHARD_DIR}/\n/.atlas-work/\n/queue/README.md\n__pycache__/\n"
+    ignore = "\n".join([IGNORE_RESET, f"/{SHARD_DIR}/", "/.atlas-work/", "/queue/README.md", *IGNORE_JUNK]) + "\n"
     (repo / ".gitignore").write_text(ignore, encoding="utf-8", newline="\n")
     (repo / ".gitattributes").write_text(ATLAS_ATTRIBUTES, encoding="utf-8", newline="\n")
     for d in SKELETON_DIRS:
@@ -1038,6 +1061,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         (repo / d / ".gitkeep").write_text("", encoding="utf-8")
     (repo / DECISIONS_FILE).write_text(DECISIONS_TEMPLATE, encoding="utf-8", newline="\n")
     (repo / LESSONS_FILE).write_text(LESSONS_TEMPLATE, encoding="utf-8", newline="\n")
+    for rel, text in rendered_review_states(repo).items():  # 最初の確認の前から、入口の案内する場所に置く（#212）
+        (repo / rel).write_text(text, encoding="utf-8", newline="\n")
     git(repo, "add", "-A", ".")
     git(repo, "commit", "-q", "-m", f"atlas: init {name}")
     print(f"installed {repo} (mainline atlas/{name}, source branch {source_branch})")
@@ -1321,6 +1346,19 @@ def merge_into_mainline(repo: Path, cfg: dict[str, str], branch: str, what: str)
         raise InputError(f"本線へ取り込めませんでした（衝突）: {proc.stdout.strip()} {proc.stderr.strip()}")
 
 
+def read_if_file(path: Path) -> str | None:
+    return path.read_text(encoding="utf-8") if path.is_file() else None
+
+
+def commit_review_states(repo: Path) -> None:
+    """確認状態の表示を台帳から作り直し、変わっていればコミットする（単位の一覧を直した後など。#212）。"""
+    if all(text == read_if_file(repo / rel) for rel, text in rendered_review_states(repo).items()):
+        return
+    write_review_states(repo)
+    git(repo, "add", "-A", "--", ".")
+    git(repo, "commit", "-q", "-m", "atlas: review states")
+
+
 def cmd_milestone(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
@@ -1328,6 +1366,7 @@ def cmd_milestone(args: argparse.Namespace) -> int:
     branch, run = active_run(repo, state)
     require_clean(repo)
     require_mainline_intact(repo, cfg)
+    commit_review_states(repo)
     run_gate(repo, cfg, "milestone")
     run["milestones"] = run.get("milestones", 0) + 1
     log = repo / "runs" / run_id(branch) / "milestones.jsonl"
@@ -1350,6 +1389,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
     require_clean(repo)
     require_mainline_intact(repo, cfg)
     check_completion(repo, run["kind"], run_snapshot(repo, branch))
+    commit_review_states(repo)
     before = git(repo, "rev-parse", "HEAD")
     record_denominator(repo, cfg, branch)
     try:
@@ -1440,7 +1480,7 @@ def assemble(repo: Path, branch: str) -> list[str]:
     ledger_path = repo / "facts" / "ledger.jsonl"
     ledger: dict[str, dict] = {}
     if ledger_path.is_file():
-        for line in ledger_path.read_text(encoding="utf-8").splitlines():
+        for line in ledger_path.read_text(encoding="utf-8").split("\n"):
             if line.strip():
                 obj = json.loads(line)
                 ledger[obj["id"]] = obj
@@ -1449,14 +1489,14 @@ def assemble(repo: Path, branch: str) -> list[str]:
         json.loads(line).get("unit")
         for shard in shards
         for f in (shards_root / shard / "facts").glob("*.jsonl")
-        for line in f.read_text(encoding="utf-8").splitlines()
+        for line in f.read_text(encoding="utf-8").split("\n")
         if line.strip()
     } - {None, ""}
     ledger = {k: v for k, v in ledger.items() if v.get("unit") not in redone}
     seen: dict[str, str] = {}
     for shard in shards:
         for f in sorted((shards_root / shard / "facts").glob("*.jsonl")):
-            for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            for n, line in enumerate(f.read_text(encoding="utf-8").split("\n"), 1):
                 if not line.strip():
                     continue
                 obj = json.loads(line)
@@ -1467,22 +1507,24 @@ def assemble(repo: Path, branch: str) -> list[str]:
                     raise InputError(f"区画 {seen[fid]} と {shard} で事実の id がぶつかりました: {fid}")
                 seen[fid] = shard
                 ledger[fid] = obj  # 作り直した単位は区画の成果で置き換える
-    ledger_path.parent.mkdir(exist_ok=True)
-    ledger_path.write_text(
-        "".join(dumps_line(ledger[k]) + "\n" for k in sorted(ledger)), encoding="utf-8", newline="\n"
-    )
-    # AI 用の項目: 区画の ai-knowledge/ を本体へ写す。区画どうしで同じパスなら止める。
-    placed: dict[str, str] = {}
+    # AI 用の項目: 区画どうしで同じパスなら止める。衝突は、何かを書く前にすべて調べる（途中で止まると、
+    # 台帳だけ新しい作業ツリーが残り、直した後の shard merge も始められない。#218）。
+    placed: dict[str, tuple[str, Path]] = {}
     for shard in shards:
         src = shards_root / shard / "ai-knowledge"
         for f in sorted(p for p in src.rglob("*") if p.is_file()):
             rel = f.relative_to(src).as_posix()
             if rel in placed:
-                raise InputError(f"区画 {placed[rel]} と {shard} で同じ AI 用の項目を書いています: {rel}")
-            placed[rel] = shard
-            dest = repo / "ai-knowledge" / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(f, dest)
+                raise InputError(f"区画 {placed[rel][0]} と {shard} で同じ AI 用の項目を書いています: {rel}")
+            placed[rel] = (shard, f)
+    ledger_path.parent.mkdir(exist_ok=True)
+    ledger_path.write_text(
+        "".join(dumps_line(ledger[k]) + "\n" for k in sorted(ledger)), encoding="utf-8", newline="\n"
+    )
+    for rel, (_, f) in placed.items():
+        dest = repo / "ai-knowledge" / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(f, dest)
     # キュー: 区画が積んだ追記を、区画の名前の順に本体へ足す（同じ ID は 1 回だけ）。
     for kind, rel in QUEUE_FILES.items():
         events = queue_events(repo, kind)
@@ -1492,7 +1534,7 @@ def assemble(repo: Path, branch: str) -> list[str]:
             f = shards_root / shard / rel
             if not f.is_file():
                 continue
-            for line in f.read_text(encoding="utf-8").splitlines():
+            for line in f.read_text(encoding="utf-8").split("\n"):
                 if not line.strip():
                     continue
                 event = json.loads(line)
@@ -1508,7 +1550,7 @@ def assemble(repo: Path, branch: str) -> list[str]:
         if f.is_file():
             run_units.parent.mkdir(parents=True, exist_ok=True)
             with run_units.open("a", encoding="utf-8", newline="\n") as out:
-                out.write("".join(x + "\n" for x in f.read_text(encoding="utf-8").splitlines() if x.strip()))
+                out.write("".join(x + "\n" for x in f.read_text(encoding="utf-8").split("\n") if x.strip()))
     # 単位の出力（構造化出力）: 区画の outputs/ を走行の記録へ写す。
     for shard in shards:
         for f in sorted((shards_root / shard / "outputs").glob("*.json")):
@@ -1516,7 +1558,7 @@ def assemble(repo: Path, branch: str) -> list[str]:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(f, dest)
     rebuild_index(repo)
-    rebuild_human(repo)
+    write_review_states(repo)  # 人間用の章も作り直す
     shutil.rmtree(shards_root)
     return shards
 
@@ -1635,7 +1677,7 @@ def rendered_okf(repo: Path) -> dict[str, str]:
     for it in read_items(repo):
         text = (repo / it["path"]).read_text(encoding="utf-8")
         meta, end = front_matter(text)
-        body = "\n".join(text.splitlines()[end:])
+        body = "\n".join(text.split("\n")[end:])
         items.append({**it, "body": body, "source_commit": str(meta.get("source-commit", "") or "")})
         if not git(repo, "status", "--porcelain", "--", it["path"], check=False):
             stamp = git(repo, "log", "-1", "--format=%cI", "--", it["path"], check=False)
@@ -1672,7 +1714,7 @@ def read_ledger(repo: Path) -> list[dict]:
     ledger = repo / "facts" / "ledger.jsonl"
     if not ledger.is_file():
         return []
-    return [json.loads(x) for x in ledger.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return [json.loads(x) for x in ledger.read_text(encoding="utf-8").split("\n") if x.strip()]
 
 
 def read_ops(repo: Path) -> tuple[list[dict], list[str]]:
@@ -1691,7 +1733,7 @@ def read_items(repo: Path) -> list[dict]:
     for path in sorted((repo / "ai-knowledge" / "items").glob("*/*.md")):
         text = path.read_text(encoding="utf-8")
         meta, end = front_matter(text)
-        body = [x.strip() for x in text.splitlines()[end:] if x.strip()]
+        body = [x.strip() for x in text.split("\n")[end:] if x.strip()]
         title = next((x[2:].strip() for x in body if x.startswith("# ")), str(meta.get("title", "")))
         summary = next((x for x in body if not x.startswith("#")), "")
         items.append(
@@ -2002,7 +2044,7 @@ def feedback_events(repo: Path, name: str) -> list[dict]:
     path = deliver_root(repo, name) / "feedback.jsonl"
     if not path.is_file():
         return []
-    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").split("\n") if x.strip()]
 
 
 def deliver_problems(repo: Path) -> list[str]:
@@ -2110,7 +2152,7 @@ REVIEW_STATES_MD = "review/states.md"
 
 
 def parse_jsonl(text: str) -> list[dict]:
-    return [json.loads(x) for x in text.splitlines() if x.strip()]
+    return [json.loads(x) for x in text.split("\n") if x.strip()]
 
 
 def review_units(repo: Path) -> list[dict]:
@@ -2122,7 +2164,7 @@ def review_statements(repo: Path) -> list[dict]:
     path = repo / atlas_review.STATUS_FILE
     if not path.is_file():
         return []
-    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").split("\n") if x.strip()]
 
 
 def unit_facts(repo: Path, unit: str, facts: list[dict], items: list[dict]) -> tuple[list[dict], dict[str, str]]:
@@ -2164,7 +2206,7 @@ def symbol_table() -> dict[str, dict] | None:
     if not path:
         return None
     try:
-        lines = Path(native_path(path)).read_text(encoding="utf-8").splitlines()
+        lines = Path(native_path(path)).read_text(encoding="utf-8").split("\n")
         return {s["id"]: s for s in (json.loads(x) for x in lines if x.strip())}
     except (OSError, json.JSONDecodeError, KeyError, TypeError) as e:
         raise InputError(f"{SYMBOLS_ENV} の記号の一覧が読めません: {path}: {e}") from e
@@ -2254,7 +2296,7 @@ def review_problems(repo: Path, cfg: dict[str, str], base: str | None = None) ->
         problems += atlas_review.ledger_problems(
             text, review_base_text(repo, base or default_review_base(repo, cfg)), units
         )
-    if path.is_file() or (repo / REVIEW_STATES_JSON).is_file():
+    if path.is_file():  # 確認が 1 件も無いうちは、どの項目も未確認で、古くても誤りにならない
         for rel, want in rendered_review_states(repo).items():
             have = (repo / rel).read_text(encoding="utf-8") if (repo / rel).is_file() else None
             if have != want:
@@ -2765,7 +2807,7 @@ def cmd_shard_merge(args: argparse.Namespace) -> int:
         sb = shard_branch(cfg, branch, shard)
         git(repo, "merge", "--no-ff", "-q", "-m", f"atlas: merge shard {shard}", sb)
     merged = assemble(repo, branch)
-    git(repo, "add", "-A", "facts", "ai-knowledge", "human-knowledge", "queue", "runs", "shards")
+    git(repo, "add", "-A", "facts", "ai-knowledge", "human-knowledge", "queue", "review", "runs", "shards")
     git(repo, "commit", "-q", "-m", f"atlas: assemble shards ({', '.join(merged)})")
     for shard in names:
         git(repo, "worktree", "remove", "--force", str(repo / SHARD_DIR / shard), check=False)
@@ -2876,7 +2918,7 @@ def parse_stream(text: str) -> tuple[dict | None, list[dict]]:
     """stream-json の出力から、最後の result と API の再試行イベントを取り出す。"""
     result: dict | None = None
     retries: list[dict] = []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         line = line.strip()
         if not line.startswith("{"):
             continue
@@ -2891,14 +2933,24 @@ def parse_stream(text: str) -> tuple[dict | None, list[dict]]:
     return result, retries
 
 
+STRUCTURED_FAILURE = "error_max_structured_output_retries"
+
+
 def classify(result: dict | None, retries: list[dict], returncode: int) -> tuple[str, str, int | None]:
-    """呼び出しの結末を done・paused（待てば続けられる）・failed（待っても直らない）に分ける。"""
-    resets = [r["usage_limit"]["resets_at"] for r in retries if isinstance(r.get("usage_limit"), dict)]
-    resets_at = max(int(x) for x in resets) if resets else None
+    """done・paused（待てば続けられる）・invalid（単位の出力が合わない）・failed の結末に分ける。"""
+    limits = [r["usage_limit"] for r in retries if isinstance(r.get("usage_limit"), dict)]
+    times = [int(x["resets_at"]) for x in limits if x.get("resets_at")]
+    resets_at = max(times) if times else None
     error = retries[-1].get("error", "") if retries else ""
     if result is not None and not result.get("is_error") and returncode == 0:
         return "done", "", None
-    if resets_at is not None:
+    subtype = str((result or {}).get("subtype", ""))
+    if subtype == STRUCTURED_FAILURE:  # 提供元の不調ではなく、この単位の出力がスキーマに合わなかっただけ（#211）
+        errors = (result or {}).get("errors")
+        detail = " ".join(str(x) for x in errors) if isinstance(errors, list) else ""
+        why = f"構造化出力がスキーマに合いませんでした（{subtype}）"
+        return "invalid", f"{why}: {detail[:300]}" if detail else why, None
+    if limits:
         return "paused", "usage_limit", resets_at
     text = str((result or {}).get("result", ""))
     if re.search(r"hit your .*limit", text, re.IGNORECASE):
@@ -2907,7 +2959,7 @@ def classify(result: dict | None, retries: list[dict], returncode: int) -> tuple
         return "failed", error, None
     if error or returncode in (143, 130) or result is None:
         return "paused", error or f"exit {returncode}", None  # 混雑・中断・途中で切れた
-    return "failed", "is_error", None
+    return "failed", subtype if subtype.startswith("error_") else "is_error", None
 
 
 def own_dir(repo: Path) -> Path:
@@ -2927,7 +2979,7 @@ def unit_records(repo: Path, branch: str) -> list[dict]:
     records: list[dict] = []
     for path in dict.fromkeys((repo / "runs" / run_id(branch) / "units.jsonl", units_path(repo, branch))):
         if path.is_file():
-            records += [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+            records += [json.loads(x) for x in path.read_text(encoding="utf-8").split("\n") if x.strip()]
     return records
 
 
@@ -3045,13 +3097,36 @@ def all_records(repo: Path) -> list[dict]:
     return sorted(out, key=lambda r: str(r.get("at", "")))
 
 
+def run_started(run_dir: Path) -> str:
+    """走行の始まった時刻（記録が無ければ空）。"""
+    path = run_dir / "run.json"
+    return str(json.loads(path.read_text(encoding="utf-8")).get("started_at", "")) if path.is_file() else ""
+
+
+def added_depth(repo: Path, path: Path) -> int:
+    """ファイルを足したコミットの、祖先の数（本線は 1 本なので、後の走行ほど多い）。コミットに無ければ 0。"""
+    commit = git(repo, "log", "-1", "--diff-filter=A", "--format=%H", "--", str(path)).strip()
+    return int(git(repo, "rev-list", "--count", commit)) if commit else 0
+
+
+def newest(repo: Path, found: list[tuple[str, Path]]) -> Path:
+    """（走行の始まった時刻, ファイル）のうち、いちばん新しい走行のもの。
+
+    走行のフォルダ名は種類・日付・断面のハッシュなので、名前の順は時刻の順ではない（#198）。started_at は秒までなので、
+    同じ秒に始まった走行は、後から履歴に入った方（祖先のコミットが多い方）を新しいとみなす。
+    """
+    latest = max(f[0] for f in found)
+    tied = [f[1] for f in found if f[0] == latest]
+    return tied[0] if len(tied) == 1 else max(tied, key=lambda p: (added_depth(repo, p), p.as_posix()))
+
+
 def find_output(repo: Path, branch: str, unit: str) -> dict | None:
     """単位の最新の構造化出力（いまの区画 → いまの走行 → 過去の走行の新しい順）。"""
     name = f"{atlas_unit.slug(unit)}.json"
     candidates = [own_dir(repo) / "outputs" / name, repo / "runs" / run_id(branch) / "outputs" / name]
-    candidates += sorted(repo.glob(f"runs/*/outputs/{name}"), key=lambda p: p.parent.parent.name.split("-", 1)[-1])[
-        ::-1
-    ]
+    if not any(p.is_file() for p in candidates):
+        past = [(run_started(p.parent.parent), p) for p in repo.glob(f"runs/*/outputs/{name}")]
+        candidates = [newest(repo, past)] if past else []
     for path in candidates:
         if path.is_file():
             return json.loads(path.read_text(encoding="utf-8"))
@@ -3261,12 +3336,13 @@ def write_unit_outputs(repo: Path, branch: str, spec: dict, output: dict, view_r
         if ledger_path.is_file():
             ledger = {
                 o["id"]: o
-                for o in (json.loads(x) for x in ledger_path.read_text(encoding="utf-8").splitlines() if x.strip())
+                for o in (json.loads(x) for x in ledger_path.read_text(encoding="utf-8").split("\n") if x.strip())
                 if o.get("unit") != spec["unit"]
             }
         ledger.update({x["id"]: x for x in facts})
         ledger_path.parent.mkdir(exist_ok=True)
-        ledger_path.write_text("".join(dumps_line(ledger[k]) + "\n" for k in sorted(ledger)), encoding="utf-8")
+        text = "".join(dumps_line(ledger[k]) + "\n" for k in sorted(ledger))
+        ledger_path.write_text(text, encoding="utf-8", newline="\n")
     item_id = make_id("aik", spec["part"], spec["key"])
     prompt_sha = (
         atlas_unit.sha256_text((repo / spec["prompt"]).read_text(encoding="utf-8"))[:12] if spec.get("prompt") else "-"
@@ -3278,7 +3354,7 @@ def write_unit_outputs(repo: Path, branch: str, spec: dict, output: dict, view_r
     item.write_text(md, encoding="utf-8", newline="\n")
     if not in_shard:
         rebuild_index(repo)
-        rebuild_human(repo)
+        write_review_states(repo)  # 項目が増えると確認状態の表示も変わる（#212）。人間用の章も作り直す
     return item_id
 
 
@@ -3419,9 +3495,10 @@ def cmd_ask(args: argparse.Namespace) -> int:
         print(json.dumps(result, ensure_ascii=False))
         return 0
     # 止まった・合わなかった: 書きかけを捨て、その記録だけをコミットする。
-    # 単位の定義（--unit-file）で動かすときは、終わった単位はもうコミットしてあるので、捨てるのはこの単位の分だけ。
-    # 呼ぶ側が成果を書く形（--prompt-file）では、呼ぶ側が単位ごとにコミットする。
-    discard_partial(repo)
+    # 単位の定義（--unit-file）で動かすときは、成功するまで何も書いていないので、捨てるものが無い。人が直している途中の
+    # 計画や ADR を消さない（#206）。呼ぶ側が成果を書く形（--prompt-file）では、呼ぶ側が単位ごとにコミットする。
+    if not spec:
+        discard_partial(repo)
     path = append_unit(repo, branch, record)
     git(repo, "add", "--", str(path.relative_to(repo)))
     git(
@@ -4104,6 +4181,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
         )
         result, retries = parse_stream(proc.stdout)
         status, error, resets_at = classify(result, retries, proc.returncode)
+        if (
+            status == "invalid"
+        ):  # 検証役の不調で、単位の失敗にしない（read_verdict と同じ）
+            status, error = "paused", f"verifier-output: {error}"
         if status == "done":
             verdict = (result or {}).get("structured_output")
             status, error = read_verdict(verdict)
@@ -4775,7 +4856,7 @@ def cmd_plan_sample(args: argparse.Namespace) -> int:
     files, edges = graph_inputs(args.graph, cfg)
     entries: list[str] = []
     if args.entries:
-        entries = [x.strip() for x in Path(args.entries).read_text(encoding="utf-8").splitlines() if x.strip()]
+        entries = [x.strip() for x in Path(args.entries).read_text(encoding="utf-8").split("\n") if x.strip()]
     listed: list[tuple[str, str]] = []
     if not args.entries:  # 入口の目印は本体に書かず、Playbook の出力を使う（GP-105）
         listed = [(c["ATLAS_PLAYBOOK"], f) for c in playbook_cfgs(cfg) for f in playbook_list(c, "list-ep")]
@@ -4844,7 +4925,7 @@ def cmd_plan_measure(args: argparse.Namespace) -> int:
         unit_parts[spec.get("unit", spec_path.stem)] = spec.get("part", "")
     path = repo / atlas_plan.CHECKPOINTS
     previous = (
-        [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()] if path.is_file() else []
+        [json.loads(x) for x in path.read_text(encoding="utf-8").split("\n") if x.strip()] if path.is_file() else []
     )
     result = atlas_plan.measure(
         model, part_edges, unit_records(repo, branch), unit_parts, previous, args.milestone, all_records(repo)
@@ -5034,29 +5115,13 @@ def record_denominator(repo: Path, cfg: dict[str, str], branch: str) -> None:
         git(repo, "commit", "-q", "-m", f"atlas: denominator of {branch}")
 
 
-def added_depth(repo: Path, path: Path) -> int:
-    """ファイルを足したコミットの、祖先の数（本線は 1 本なので、後の走行ほど多い）。コミットに無ければ 0。"""
-    commit = git(repo, "log", "-1", "--diff-filter=A", "--format=%H", "--", str(path)).strip()
-    return int(git(repo, "rev-list", "--count", commit)) if commit else 0
-
-
 def previous_denominator(repo: Path, branch: str) -> tuple[str, dict] | None:
     """本線に取り込んだ走行のうち、いちばん新しい分母（いまの走行を除く）。"""
-    found = []
-    for path in repo.glob(f"runs/*/{DENOMINATOR_FILE}"):
-        rid = path.parent.name
-        if rid == run_id(branch):
-            continue
-        run_json = path.parent / "run.json"
-        started = json.loads(run_json.read_text(encoding="utf-8")).get("started_at", "") if run_json.is_file() else ""
-        found.append((started, rid, path))
-    if not found:
+    paths = [p for p in repo.glob(f"runs/*/{DENOMINATOR_FILE}") if p.parent.name != run_id(branch)]
+    if not paths:
         return None
-    latest = max(f[0] for f in found)
-    tied = [f[1:] for f in found if f[0] == latest]
-    # started_at は秒までなので、同じ秒に始まった走行は、後から履歴に入った方（祖先のコミットが多い方）を新しいとみなす
-    rid, path = tied[0] if len(tied) == 1 else max(tied, key=lambda f: (added_depth(repo, f[1]), f[0]))
-    return rid, json.loads(path.read_text(encoding="utf-8"))
+    path = newest(repo, [(run_started(p.parent), p) for p in paths])
+    return path.parent.name, json.loads(path.read_text(encoding="utf-8"))
 
 
 def adr_drops(text: str) -> tuple[set[str], list[str]]:
@@ -5067,7 +5132,7 @@ def adr_drops(text: str) -> tuple[set[str], list[str]]:
     numbers: list[int] = []
     in_adr = False
     fence = ""
-    for n, line in enumerate(text.splitlines(), 1):
+    for n, line in enumerate(text.split("\n"), 1):
         mark = re.match(r"\s*(`{3,}|~{3,})", line)
         if mark and (not fence or mark.group(1).startswith(fence)):
             fence = "" if fence else mark.group(1)[:3]  # コードの例は ADR として読まない（#44）
@@ -5166,7 +5231,8 @@ def coverage_problems(repo: Path, cfg: dict[str, str], commit: str) -> list[str]
         return []  # まだ単位を作っていない
     report_path = repo / atlas_units.REPORT
     report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
-    globs = report.get("include") or list(atlas_units.DEFAULT_GLOBS)
+    # 単位を手で書いた計画には --include が無い。単位が読むソースと同じ言語のファイルも数える（#214）
+    globs = report.get("include") or [*atlas_units.DEFAULT_GLOBS, *atlas_units.language_globs(covered)]
     outside = atlas_graph.compile_exclude(cfg.get("SOURCE_EXCLUDE", ""))
     decisions = repo / DECISIONS_FILE
     drops, _ = adr_drops(decisions.read_text(encoding="utf-8") if decisions.is_file() else "")
@@ -5377,9 +5443,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
     # 根拠の捏造 0・差分更新: 台帳の事実の根拠が、いまの断面で同じ中身のまま実在するか（ハッシュだけを書き換えない）。
     ledger = repo / "facts" / "ledger.jsonl"
     facts = (
-        [json.loads(x) for x in ledger.read_text(encoding="utf-8").splitlines() if x.strip()]
-        if ledger.is_file()
-        else []
+        [json.loads(x) for x in ledger.read_text(encoding="utf-8").split("\n") if x.strip()] if ledger.is_file() else []
     )
     presence_by_fact = {f["id"]: f.get("presence", "") for f in facts}
     problems += presence_problems(repo, facts)  # 構成で変わる根拠には presence（G-PRESENCE。#140）
@@ -5445,7 +5509,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
             problems.append(f"presence がありません: {item.relative_to(repo).as_posix()}")
     entry = repo / "ai-knowledge" / "AGENTS.md"
     limit = int(cfg.get("ATLAS_ENTRY_MAX_LINES", "150"))
-    if entry.is_file() and len(entry.read_text(encoding="utf-8").splitlines()) > limit:
+    if entry.is_file() and entry.read_text(encoding="utf-8").count("\n") > limit:
         problems.append(f"入口が {limit} 行を超えています: ai-knowledge/AGENTS.md（G-AIK-SIZE）")
     # 秘密情報: 束に入れる前に、置き場のコミットされるもの（ツールの写しを除く）をすべて検査する（#27）。
     # runs/（構造化出力の控え）・queue/・01-plan/・review/ もコミットされ、対象のリポジトリに残る。
@@ -5719,7 +5783,7 @@ def cmd_units_pending(args: argparse.Namespace) -> int:
     if plan.is_dir():  # 単位の定義のフォルダ（01-plan/units）なら、units order と同じ順（#34 S0）
         planned = [unit for _, unit, _ in ordered_specs(repo, plan)]
     elif plan.is_file():
-        planned = [x.strip() for x in plan.read_text(encoding="utf-8").splitlines()]
+        planned = [x.strip() for x in plan.read_text(encoding="utf-8").split("\n")]
     else:
         raise InputError(f"計画がありません: {plan}")
     seen: set[str] = set()
@@ -5798,7 +5862,7 @@ def queue_events(repo: Path, kind: str, base: Path | None = None) -> list[dict]:
     events: list[dict] = []
     for path in dict.fromkeys((repo / QUEUE_FILES[kind], (base or repo) / QUEUE_FILES[kind])):
         if path.is_file():
-            events += [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+            events += [json.loads(x) for x in path.read_text(encoding="utf-8").split("\n") if x.strip()]
     return events
 
 
@@ -5983,7 +6047,7 @@ def make_id(kind: str, part: str, key: str) -> str:
 
 def front_matter(text: str) -> tuple[dict[str, object], int]:
     """Markdown の先頭の front-matter（--- で囲んだ部分）から、平らな key: value と一覧だけを読む。"""
-    lines = text.splitlines()
+    lines = text.split("\n")
     if not lines or lines[0].strip() != "---":
         return {}, 0
     data: dict[str, object] = {}
@@ -6072,7 +6136,7 @@ def check_ids(repo: Path) -> list[str]:
     facts: set[str] = set()
     ledger = repo / "facts" / "ledger.jsonl"
     if ledger.is_file():
-        for n, line in enumerate(ledger.read_text(encoding="utf-8").splitlines(), 1):
+        for n, line in enumerate(ledger.read_text(encoding="utf-8").split("\n"), 1):
             if line.strip():
                 ident = str(json.loads(line).get("id", ""))
                 define(ident, f"facts/ledger.jsonl:{n}")
@@ -6085,7 +6149,7 @@ def check_ids(repo: Path) -> list[str]:
     units: set[str] = set()
     units_file = repo / UNITS_FILE
     if units_file.is_file():
-        for n, line in enumerate(units_file.read_text(encoding="utf-8").splitlines(), 1):
+        for n, line in enumerate(units_file.read_text(encoding="utf-8").split("\n"), 1):
             if line.strip():
                 ident = str(json.loads(line).get("id", ""))
                 define(ident, f"{UNITS_FILE}:{n}")
@@ -6106,14 +6170,14 @@ def check_ids(repo: Path) -> list[str]:
         for ref in as_list(meta.get("units")):
             if ref not in units:
                 problems.append(f"{rel}: 確認の単位が {UNITS_FILE} にありません: {ref}")
-        for n, line in enumerate(text.splitlines(), 1):
+        for n, line in enumerate(text.split("\n"), 1):
             for ref in REF_RE.findall(line):
                 if ref not in defined:
                     problems.append(f"{rel}:{n}: [[{ref}]] の参照先がありません")
     for path in sorted((repo / "review").glob("*.jsonl")):
         if path.name == Path(UNITS_FILE).name:
             continue
-        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        for n, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
             unit = json.loads(line).get("unit") if line.strip() else None
             if unit and unit not in units:
                 problems.append(f"review/{path.name}:{n}: 確認の単位が {UNITS_FILE} にありません: {unit}")

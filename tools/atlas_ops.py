@@ -125,7 +125,7 @@ def fact_problems(f: dict, where: str, units: set[str] | None = None, code_facts
 
 def parse(text: str) -> tuple[list[dict], list[str]]:
     out, problems = [], []
-    for n, line in enumerate(text.splitlines(), 1):
+    for n, line in enumerate(text.split("\n"), 1):
         if not line.strip():
             continue
         try:
