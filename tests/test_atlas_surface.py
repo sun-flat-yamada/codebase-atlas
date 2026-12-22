@@ -146,7 +146,19 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(
             atlas_surface.decl_range(["  Q(int n)", "      : n_(n) {", "    Init();", "  }", "  int g;"], 1), (1, 4)
         )
-        self.assertEqual(atlas_surface.decl_range(["class Q {", "  int f();", "};"], 1), (1, 1))
+        for text, end in (
+            ("class Q {|  int f();|};", 1),
+            ("class alignas(64) Q {|  int f();|};", 1),
+            ("class API(x) Q final : public B {|  int f();|};", 1),
+            ("public record P(int x) {|  int f() {}|}", 1),
+            ("struct foo f(int a) {|  return a;|}|int b;", 3),
+            ("int f() {|  /* a|  } b */|  g();|}|int z;", 5),
+            ("int f() {|#if A|  if (x) {|#else|  if (y) {|#endif|  }|}|int z;", 8),
+            ("  Q(int a)|      : a_(a),|        b_(0) {|    x();|  }|  int z;", 5),
+            ("  Q(int a)|      : a_(a) {}|  int z;", 2),
+        ):
+            with self.subTest(text):
+                self.assertEqual(atlas_surface.decl_range(text.split("|"), 1), (1, end))
 
     def test_class_members_are_found_by_their_last_name(self):
         """クラス::名前 の名前は、クラスの中の宣言には最後の名前だけがある。長い注釈は宣言に付けて渡す（#34）。"""

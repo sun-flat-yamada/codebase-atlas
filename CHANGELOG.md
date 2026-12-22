@@ -25,7 +25,8 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   candidates; `list-surface` says on stderr how many member functions are not counted when `API_CLASSES` is unset.
   Members are named `Class::member`, and the unit builder reads up to 40 lines of comment above a declaration.
 - Surface units include the body of a function defined inside a class or header, not only its first line (#34: without
-  the body, a unit could only say that `ShouldFlush` "returns bool").
+  the body, a unit could only say that `ShouldFlush` "returns bool"). Types stop at their opening brace.
+- S0 pilot of #34 on RocksDB (`bench/s0-rocksdb/`, report in `docs/evaluations/2026-12-22-s0-rocksdb.md`).
 - `atlas_run.py plan units` (#34) builds one unit definition per file from the plan's partitions and the
   configuration views (`tools/atlas_units.py`): each file is read in the first `--view` whose build includes it, and
   its `presence` is that configuration only. Dependencies come from `#include` (or `--graph`), cycles are cut

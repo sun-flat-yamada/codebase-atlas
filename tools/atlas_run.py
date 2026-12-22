@@ -610,7 +610,8 @@ def mainline_violations(repo: Path, cfg: dict[str, str]) -> list[str]:
                 projected = projected or sha
         bad = [f for f in files if not any(f.startswith(p) for p in ok)]
         if bad:
-            problems.append(f"{sha[:7]} 本線への直接のコミット（{', '.join(bad[:5])}）: {subject}")
+            hint = "。設定は解析用ブランチで変えて取り込みます" if f"{ATLAS_DIR}/{CONFIG_FILE}" in bad else ""
+            problems.append(f"{sha[:7]} 本線への直接のコミット（{', '.join(bad[:5])}）: {subject}{hint}")
     if projected:
         problems += projection_problems_at(repo, cfg, projected)
     return problems
@@ -3775,7 +3776,11 @@ def settled_claims(records: list[dict], fingerprint: str, now: dict[str, str]) -
             if r.get("input_fingerprint", "") != fingerprint:
                 good = {}
                 continue
-            for fact in re.findall(r"F-[A-Za-z0-9][A-Za-z0-9-]*", str(r.get("error", ""))):
+            # rejected が None なのは、どの主張への指摘か決められなかった判定。それまでに確かめたことも信用しない
+            rejected = r.get("rejected", re.findall(r"F-[A-Za-z0-9][A-Za-z0-9-]*", str(r.get("error", ""))))
+            if rejected is None:
+                good = {}
+            for fact in rejected or []:
                 good.pop(fact, None)
             good.update(r.get("accepted") or {})
     return {i for i, mark in good.items() if now.get(i) == mark}
@@ -3855,19 +3860,21 @@ def cmd_verify(args: argparse.Namespace) -> int:
         out = {}
         for c in claims:
             fact = atlas_unit.build_facts({"claims": [c]}, spec, view_root, "", make_id)[0]
-            out[fact["id"]] = atlas_unit.sha256_text(atlas_unit.canonical(fact))
+            # 同じ ID が 2 つあれば、台帳と同じく先のものを採る
+            out.setdefault(fact["id"], atlas_unit.sha256_text(atlas_unit.canonical(fact)))
         return out
 
+    narrowed = ""  # 1 回目の確認だけに添える（高影響の主張の 2 回目は、確かめる主張が違う）
     if dropping:
         instructions += atlas_unit.CLAIM_VERDICT_PROMPT
         now = marks((find_output(repo, branch, unit) or {}).get("claims", []))
         settled = settled_claims(records, st.get("fp", ""), now)
         todo = [i for i in now if i not in settled]
         if settled and todo:
-            context += atlas_unit.only_these_claims(todo)
+            narrowed = atlas_unit.only_these_claims(todo)
         else:
             settled = set()
-    prompt = f"{instructions}\n\n{context}\n# 確かめる項目\n\n{text}"
+    prompt = f"{instructions}\n\n{context}{narrowed}\n# 確かめる項目\n\n{text}"
     model = args.model or cfg.get("ATLAS_VERIFIER_MODEL", "") or cfg.get("ATLAS_MODEL", "")
 
     def check(prompt: str, second: bool = False, again: bool = False) -> tuple[str, str, int | None, dict, dict]:
@@ -3919,6 +3926,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
             },
             (result or {}).get("structured_output") or {},
         )
+        if status == "rejected":  # error は長いと切れるので、合わない主張の ID は別に残す
+            found[3]["rejected"] = atlas_unit.rejected_ids(found[4])
         if status == "incomplete":
             append_unit(repo, branch, found[3])
             note = f"前の確認では、次の主張が checked にありませんでした。全部を読んで確かめます: {', '.join(unread)}"
@@ -3967,12 +3976,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
         status = "verified"
         item = base / "ai-knowledge" / "items" / spec["part"] / f"{item_id}.md"
         text = item.read_text(encoding="utf-8")
-        prompt = f"{instructions}\n\n{context}\n# 確かめる項目\n\n{text}"
     if status == "verified" and "〔高影響" in text and cfg.get("ATLAS_VERIFY_RECHECK", "off") == "impact":
         # 高影響の主張は、合格をもう 1 回の独立した確認で裏づける（検証役の見落としは呼ぶたびに違う。#34 S0）
         append_unit(repo, branch, {**record, "status": "checked"})
         if record.get("dropped"):  # 2 回目が利用枠で止まっても、外した後の出力が残るように
             commit_unit(repo, branch, f"atlas: verify {unit} checked")
+        prompt = f"{instructions}\n\n{context}\n# 確かめる項目\n\n{text}"
         recheck = atlas_unit.IMPACT_RECHECK + (atlas_unit.IMPACT_RECHECK_CLAIMS if dropping else "")
         status, error, resets_at, record, verdict = check(f"{prompt}\n\n{recheck}", second=True)
         if status == "rejected" and dropping:

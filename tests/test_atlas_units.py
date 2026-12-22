@@ -403,6 +403,40 @@ class VerifierConfigTest(GateCase):
         self.assertNotIn(ids[0], listed)
         self.assertIn(ids[2], listed)
 
+    def test_a_rejection_without_a_claim_id_settles_nothing(self):
+        ids = self.three_claims()
+        problems = [{"fact": "二つ目", "reason": "根拠と合わない"}]
+        os.environ["FAKE_VERDICT"] = json.dumps({"verdict": "fail", "problems": problems, "checked": ids})
+        self.assertEqual(self.verify(self.spec())[0], atlas_run.EXIT_INVALID)
+        record = self.verify_records()[-1]
+        self.assertNotIn("accepted", record)
+        self.assertIsNone(record["rejected"])
+
+    def test_a_later_rejection_wins_even_when_the_reason_is_cut(self):
+        def rejected(**more) -> dict:
+            return {"status": "rejected", "input_fingerprint": "x", "error": "F-b-1: 長い理由…", **more}
+
+        now = {"F-a-1": "m", "F-b-1": "m"}
+        first = rejected(rejected=["F-b-1"], accepted={"F-a-1": "m"})
+        self.assertEqual(atlas_run.settled_claims([first], "x", now), {"F-a-1"})
+        self.assertEqual(atlas_run.settled_claims([first, rejected(rejected=["F-b-1", "F-a-1"])], "x", now), set())
+        self.assertEqual(atlas_run.settled_claims([first, rejected(rejected=None)], "x", now), set())
+
+    def test_the_second_check_after_a_redo_is_not_narrowed_to_the_changed_claims(self):
+        ids = self.three_claims(last="この関数はどこからも呼ばれない")
+        self.fail([ids[1]], ids[1:])  # 一つ目は読んでいないので作り直す。高影響の三つ目は確かめてある
+        self.assertEqual(self.verify(self.spec())[0], atlas_run.EXIT_INVALID)
+        redone = json.loads(os.environ["FAKE_OUTPUT"])
+        redone["claims"][1]["text"] = "直した"
+        os.environ["FAKE_OUTPUT"] = json.dumps(redone)
+        self.assertEqual(self.ask(self.spec())[0], 0)
+        checked = [ids[0], self.fact("直した"), ids[2]]
+        os.environ["FAKE_VERDICT"] = json.dumps({"verdict": "pass", "problems": [], "checked": checked})
+        self.assertEqual(self.verify(self.spec())[0], 0)
+        first, second = (c["stdin"] for c in self.calls()[-2:])
+        self.assertIn("# 今回確かめる主張", first)
+        self.assertNotIn("# 今回確かめる主張", second)
+
     def fact(self, claim: str) -> str:
         facts = [json.loads(x) for x in (self.repo / "facts" / "ledger.jsonl").read_text("utf-8").splitlines()]
         return next(f["id"] for f in facts if f["claim"] == claim)
