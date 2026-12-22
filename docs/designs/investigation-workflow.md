@@ -322,6 +322,13 @@ Windows の UTF-16 など）でも、ファイルごとに、ファイルの中�
 | `04-behavior.md`（振る舞い） | 流れの事実 |
 | `05-boundaries.md`（外部境界） | 外部境界の図と、API・依存の事実 |
 | `06-configurations.md`（構成の違い） | 構成ごとに条件つきで効く事実の数と、presence の条件ごとの事実 |
+| `07-operations.md`（運用） | 人・運用由来の根拠があるときだけ（#119） |
+| `08-usecases.md`・`08-usecases/`（ユースケース） | `analyze usecases` の結果: アクター・目的・手順の図（#240） |
+| `09-architecture.md`（コンポーネントと責務） | `analyze architecture` の結果: Clean Architecture・DDD の視点の図（#240） |
+| `10-nlr.md`（想定しておくべき条件） | `analyze nlr` の結果: NLR 法で洗い出した候補と、人の合意（#240） |
+
+`08`〜`10` は事実そのものではなく解釈で、正本は `analysis/` にある。作り方・検査・読み替えは
+[analysis-lenses.md](analysis-lenses.md)。
 
 各章の front-matter には `id`（`HK-…`）と、載せた事実の `derived-from` がある。事実は `[[F-…]]`、AI 用の項目は
 `[[AIK-…]]` で引く。ゲートは、章の欠落と手直し、台帳から作っていない章、入口、空の図、参照の解決と、
@@ -426,6 +433,8 @@ Playbook が仕様生成ワークフローの `00-ingestion/gate-config.env` か
 | 節目（`milestone`・`resume`） | ID の形・重複・参照の解決（`check-ids`）。台帳の全事実の根拠が、いまの走行の断面で同じ中身のまま実在するか（根拠の行のハッシュ。差分更新で作り直さなかった項目も、中身が同じなら通る）。構成で変わる根拠を持つ項目の `presence`。入口の行数。置き場のコミットされるもの（`tool/` の写しと作業用のフォルダを除く。`runs/`・`queue/`・`01-plan/`・`review/` も含む）の秘密情報。この走行で終えた単位の項目がそろっているか |
 | 節目（続き） | 根拠の行が、どの文字コードでも読めずに置換した行ではない（#93。前節） |
 | 節目（続き） | 人間用の章が台帳からの投影と合い、AI 用と両向きで一致する（`G-AIK-COVER`。#42） |
+| 節目（続き） | 分析（`analysis/`）の形・引用と、NLR 法の合意の記録の形（`G-ANALYSIS`。#240・[IV-3](../investigation/rules.md)） |
+| 完了（続き） | `ATLAS_ANALYSIS` で求めた分析がそろい、引用した事実が変わっておらず、独立検証を通っている（`G-ANALYSIS`。#240） |
 | 節目（続き） | 高影響の宣言（全称・唯一・不在・外部との境界）に検証範囲がある（`G-INDEP`。#47・[IV-1](../investigation/rules.md)） |
 | 完了（続き） | 高影響の宣言の単位が検証役に合格している（`ATLAS_VERIFY=optional` でも。#47） |
 | 節目（続き） | `ATLAS_SKILLS=on` のとき、区画ごとの Agent Skills（`ai-knowledge/skills/<名前>/SKILL.md`）が項目と確認状態からの投影と合い、name・description が Skills の形に、行数が `ATLAS_SKILL_MAX_LINES` に収まる（`G-AIK-SKILLS`。#117） |

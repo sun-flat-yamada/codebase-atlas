@@ -46,6 +46,7 @@ python3 tools/atlas_run.py init <解析対象ソースのパス> <名前>   # �
 python3 tools/atlas_run.py upgrade-tool <解析対象ソースのパス>  # 導入したツールの写しを入れ替える
 # ここから先は解析対象の中の写し（codebase-atlas/tool/tools/atlas_run.py）で
 python3 codebase-atlas/tool/tools/atlas_run.py start plan|explore|update|audit   # 本線 atlas/<名前> から解析用ブランチを切る
+python3 codebase-atlas/tool/tools/atlas_run.py analyze all      # 人間用の分析の章（ユースケース・設計・NLR 法。docs/designs/analysis-lenses.md）
 python3 codebase-atlas/tool/tools/atlas_run.py milestone | finish | sync | check-mainline
 ```
 
