@@ -11404,6 +11404,25 @@ printf 'install(FILES inc/t.hpp DESTINATION ${INC_DIR})\ninstall(FILES inc/u.h\n
 cc_eq "置き場の変数（DESTINATION より後ろ）を、決められないヘッダと知らせない" "$(bash "$_ccg" list-surface "$CC/tpl" 2>&1 >/dev/null)" ""
 printf 'set(T TYPE ) install(FILES inc/t.hpp DESTINATION ${D}) install(FILES\n  inc/u.h DESTINATION ${D})\n' > "$CC/tpl/CMakeLists.txt"
 cc_eq "1 行に並んだ install(FILES …) のヘッダを全部読む" "$(bash "$_ccg" public-headers "$CC/tpl" 2>&1 | tr '\n' ' ')" './inc/t.hpp ./inc/u.h '
+# C++ のクラスの公開メンバと、設定の構造体（落とし穴 17・18。#34 の RocksDB の S0 で 0 件だった）
+cat > "$CC/tpl/inc/u.h" <<'EOF'
+class Db {
+ public:
+  Db();
+  virtual int Get(int k, void (*cb)(int)) = 0;
+  int size_;
+ private:
+  void Hidden();
+};
+struct Opts {
+  int depth = 0;
+  bool Check() const;
+};
+EOF
+printf 'install(FILES inc/u.h DESTINATION include)\n' > "$CC/tpl/CMakeLists.txt"
+cc_eq "API_CLASSES・OPTION_STRUCTS の公開メンバだけを、クラスの名前つきで数える" \
+  "$(API_CLASSES='Db' OPTION_STRUCTS='Opts' bash "$_ccg" list-surface "$CC/tpl" 2>&1 | cut -f1,2 | tr '\t\n' '= ')" 'api=Db::Get option=Opts::depth '
+cc_has "API_CLASSES が未設定のとき、数えていない公開メンバ関数の個数を知らせる" "$(bash "$_ccg" list-surface "$CC/tpl" 2>&1 >/dev/null)" '公開メンバ関数 2 個'
 rm -rf "$CC/tpl" "$WORK/c-cpp-warn"
 ln -s "$CC" "$WORK/c-cpp-link"
 cc_eq "シンボリックリンクで渡しても同じ数を返す" "$(bash "$_ccg" ep "$WORK/c-cpp-link" 2>>"$_cce")" 6

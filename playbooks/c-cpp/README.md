@@ -46,6 +46,9 @@ bash playbooks/c-cpp/gate-snippets.sh stack <source>   # ビルドの仕組み�
   `EXPORT_MACRO`（`MYLIB_API` など）を `gate-config.env`（調査ワークフローでは `PLAYBOOK_PUBLIC_HEADERS`・`PLAYBOOK_EXPORT_MACRO`）に書く。
 - **設定項目の列挙型（調査ワークフローの計画のとき）。** 実行時オプションを列挙型で持つなら、そのタグを `PLAYBOOK_OPTION_ENUM` に書く。
   `plan surface` が、公開 API と設定項目の名前を分母に固定し、述べていない名前を完了のゲートで止める（`enumeration.md` 落とし穴 15・16）。
+- **C++ のクラスと、設定の構造体（調査ワークフローの計画のとき）。** クラスで API を出すなら `PLAYBOOK_API_CLASSES`（空白区切り。全部なら `*`）、
+  設定を構造体で持つなら `PLAYBOOK_OPTION_STRUCTS` に名前を書く。書かないと公開メンバは分母に入らない（標準エラーに個数が出る）。
+  候補は `gate-snippets.sh list-members` で見る（`enumeration.md` 落とし穴 17・18）。
 - **テスト・サンプル・同梱ライブラリを分母に含めるか。** 含めないなら `SCAN_EXCLUDE`（例: `'^\./(test|tests|examples|third_party)/'`）で外して ADR で処分する。
 - **単一の翻訳単位にまとめるビルド（unity build）か。** 翻訳単位の数はファイルの数ではない（`enumeration.md` 落とし穴 1）。
 

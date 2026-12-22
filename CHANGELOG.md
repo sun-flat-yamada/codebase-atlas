@@ -8,6 +8,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- c-cpp Playbook: public member functions of C++ classes and fields of option structs can be counted in the surface
+  denominator (#34, found on RocksDB). `API_CLASSES` and `OPTION_STRUCTS` choose the classes; `list-members` lists the
+  candidates; `list-surface` says on stderr how many member functions are not counted when `API_CLASSES` is unset.
+  Members are named `Class::member`, and the unit builder reads up to 40 lines of comment above a declaration.
 - `atlas_run.py plan units` (#34) builds one unit definition per file from the plan's partitions and the
   configuration views (`tools/atlas_units.py`): each file is read in the first `--view` whose build includes it, and
   its `presence` is that configuration only. Dependencies come from `#include` (or `--graph`), cycles are cut
