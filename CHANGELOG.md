@@ -262,6 +262,8 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 - Projections and the knowledge index show in which configurations a claim holds, also when the code is the same in all of them
   (#228), and the index carries titles and source files (#229).
   After `upgrade-tool`, run `human render` (and `deliver render`) once and commit it, because the generated wording changes.
+  A `presence.json` made before this version may not name every configuration it covers; then the condition stays as before until
+  `atlas_view.py presence` rebuilds it.
 - A claim whose evidence is only comments gets the prefix 「コメントでは、」 (#230). `#include` relations are added by the tool (#231).
 - `ask --redo` on unchanged sources shows the earlier output, and reports ranges no longer cited (#232).
 - `atlas_view.py` (#34): headers found through a relative `-I` (as GN writes them) are resolved against the entry's
