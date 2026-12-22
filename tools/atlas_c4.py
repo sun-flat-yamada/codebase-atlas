@@ -16,6 +16,7 @@ C4 のモデルを人間用の図の正本にする。描画の道具は必須�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -125,7 +126,12 @@ def build(
 
 
 def dsl_id(eid: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_]", "_", eid)
+    """要素の ID から DSL の識別子を作る。DSL は大文字と小文字を区別せず、記号と日本語は使えないので、
+    英小文字・数字・- だけでない ID には ID のハッシュを付けて、違う要素が同じ識別子にならないようにする（#173）。"""
+    name = re.sub(r"[^A-Za-z0-9]", "_", eid)
+    if re.fullmatch(r"[a-z0-9-]+", eid):
+        return name
+    return f"{name}_{hashlib.sha256(eid.encode('utf-8')).hexdigest()[:8]}"
 
 
 def dsl_text(text: str) -> str:

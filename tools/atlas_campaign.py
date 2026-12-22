@@ -3,7 +3,8 @@
 docs/designs/review-status-and-audit.md の「確認キャンペーン」を、決定的に決められる所だけスクリプトにする。
 
 - 計画（review/campaigns/<名前>.json）: 期間・対象の選び方・参加者・目標の確認率と、選んだ単位ごとの
-  計画時の evidence_hash（版を止める）と担当。単位は ID の順に選び、参加者に順番に振る。重要な単位は 2 人に振る。
+  計画時の evidence_hash と
+  本文の版（版を止める）と担当。単位は ID の順に選び、参加者に順番に振る。重要な単位は 2 人に振る。
 - 一括の記録: 表（CSV）の行を 1 件ずつ review record と同じ検証にかけ、全部が通ったときだけ台帳に追記する。
 - 進み具合（review/campaigns/<名前>.md）: 対象数・確認済み・否認・未着手、目標との差、2 人の判断の食い違い。
   台帳（review/status.review.jsonl）と計画だけから作るので、同じ台帳から同じ表になる。
@@ -42,7 +43,7 @@ def select_units(units: list[dict], states: dict[str, str], kinds: list[str], wa
 
 
 def assign(units: list[dict], reviewers: list[str], current: dict[str, dict]) -> list[dict]:
-    """担当を順番に振る。重要な単位は続く 2 人（参加者が 1 人ならその 1 人）。計画時の evidence_hash を残す。"""
+    """担当を順番に振る。重要な単位は続く 2 人（参加者が 1 人ならその 1 人）。計画時の版も残す。"""
     if not reviewers:
         raise CampaignError("参加者（--reviewer）を 1 人以上つけてください")
     if len(set(reviewers)) != len(reviewers):
@@ -59,6 +60,7 @@ def assign(units: list[dict], reviewers: list[str], current: dict[str, dict]) ->
                 "important": bool(u.get("important")),
                 "assignees": who,
                 "evidence_hash": current.get(u["id"], {}).get("evidence_hash", ""),
+                "item_versions": current.get(u["id"], {}).get("item_versions", {}),
             }
         )
     return out
@@ -87,6 +89,29 @@ def campaign_statements(statements: list[dict], name: str) -> list[dict]:
     return [s for s in statements if s.get("campaign") == name]
 
 
+def changed_units(plan: dict, units: list[str], current: dict[str, dict]) -> list[str]:
+    """計画の後に、根拠のコードか項目の本文が変わった単位（#171）。本文の版を持たない前の計画は、コードだけを比べる。"""
+    fixed = {t["unit"]: t for t in plan.get("targets", [])}
+    out = []
+    for u in sorted(set(units) & fixed.keys() & current.keys()):
+        code = atlas_review.evidence_changed(fixed[u].get("evidence_hash", ""), current[u])
+        text = "item_versions" in fixed[u] and fixed[u]["item_versions"] != current[u]["item_versions"]
+        if code or text:
+            out.append(u)
+    return out
+
+
+def votes(target: dict, statements: list[dict]) -> dict[str, dict]:
+    """担当ごとの最新の記録。いちばん新しい記録と違うコードか本文を見た記録は数えない（もう一度見てもらう。#171）。"""
+    latest = {}
+    newest: dict = {}
+    for s in statements:
+        if s["unit"] == target["unit"] and s["reviewer"] in target["assignees"]:
+            latest[s["reviewer"]] = newest = s
+    keys = ("evidence_hash", "item_versions")
+    return {who: s for who, s in latest.items() if all(s.get(k) == newest.get(k) for k in keys)}
+
+
 def unit_result(target: dict, mine: list[dict]) -> tuple[str, str]:
     """1 単位の結果（状態, 食い違いの説明）。2 人の単位は 2 人とも書くまで未着手か途中で、食い違えば決める人を待つ。"""
     by = [s for s in mine if s["unit"] == target["unit"]]
@@ -95,12 +120,8 @@ def unit_result(target: dict, mine: list[dict]) -> tuple[str, str]:
     assignees = target["assignees"]
     if len(assignees) < 2:
         return by[-1]["status"], ""
-    latest = {}
-    last_at = {}
-    for n, s in enumerate(by):
-        if s["reviewer"] in assignees:
-            latest[s["reviewer"]] = s["status"]
-            last_at[s["reviewer"]] = n
+    latest = {who: s["status"] for who, s in votes(target, by).items()}
+    last_at = {s["reviewer"]: n for n, s in enumerate(by) if s["reviewer"] in assignees}
     # 担当の 2 人より後に、担当でない人（決める人）が書いたら、それが結論
     decided = [s for n, s in enumerate(by) if s["reviewer"] not in assignees and n > max(last_at.values(), default=-1)]
     if decided:
@@ -174,11 +195,7 @@ def render_assignments(plan: dict, statements: list[dict], reviewer: str = "") -
     for who in plan.get("reviewers", []):
         if reviewer and who != reviewer:
             continue
-        todo = [
-            t["unit"]
-            for t in plan.get("targets", [])
-            if who in t["assignees"] and not any(s["unit"] == t["unit"] and s["reviewer"] == who for s in mine)
-        ]
+        todo = [t["unit"] for t in plan.get("targets", []) if who in t["assignees"] and who not in votes(t, mine)]
         lines += [f"## {who}（{len(todo)} 件）", ""] + [f"- {u}" for u in todo] + [""]
     lines += ["一括で記録する表（CSV）の見出し: " + ",".join(CSV_FIELDS)]
     return "\n".join(lines) + "\n"

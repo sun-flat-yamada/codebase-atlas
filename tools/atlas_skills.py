@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 
 import atlas_review
@@ -34,7 +35,9 @@ def skill_name(prefix: str, part: str) -> str:
 
 
 def one_line(text: str) -> str:
-    return re.sub(r"\s+", " ", str(text or "")).strip()
+    # YAML に書けない制御文字は捨てる（#169）
+    text = re.sub(r"[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\ud800-\udfff\ufffe\uffff]", "", str(text or ""))
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def description(project: str, part: str, titles: list[str], limit: int = DESCRIPTION_MAX) -> str:
@@ -71,7 +74,8 @@ def render(project: str, items: list[dict], states: dict[str, str], prefix: str 
         lines = [
             "---",
             f"name: {name}",
-            f"description: {desc}",
+            # 表題の ": " や " #" で YAML が壊れないよう、JSON の文字列（YAML でも同じ意味）で書く（#169）
+            f"description: {json.dumps(desc, ensure_ascii=False)}",
             "---",
             "",
             f"# 区画 {part} の知識（codebase-atlas が作る。手で直さない）",
@@ -104,6 +108,10 @@ def problems(on_disk: dict[str, str], want: dict[str, str], max_lines: int) -> l
     for rel, text in sorted(want.items()):
         head = text.split("\n---\n", 1)[0].splitlines()
         meta = dict(x.split(": ", 1) for x in head[1:] if ": " in x)
+        try:
+            meta["description"] = str(json.loads(meta.get("description", "")))
+        except json.JSONDecodeError:
+            out.append(f"Skills の description を読めません（引用符で囲む）: {rel}")
         if not NAME_RE.match(meta.get("name", "")) or len(meta.get("name", "")) > NAME_MAX:
             out.append(f"Skills の name が形に合いません: {rel}")
         if len(meta.get("description", "")) > DESCRIPTION_MAX:

@@ -78,6 +78,15 @@ class BuildTest(unittest.TestCase):
             self.assertIn(f"{atlas_c4.dsl_id(r['from'])} -> {atlas_c4.dsl_id(r['to'])}", dsl)
         self.assertEqual(dsl.count("{"), dsl.count("}"))
 
+    def test_dsl_identifiers_do_not_collide(self):
+        """記号・大文字小文字・日本語だけが違う要素も、別の識別子になる（#173）。"""
+        ids = ["external-a.b", "external-a-b", "external-a_b", "external-A-b", "external-外部DB", "external-決済DB"]
+        got = [atlas_c4.dsl_id(i) for i in ids]
+        self.assertEqual(len({g.lower() for g in got}), len(ids))
+        self.assertTrue(all(re.fullmatch(r"[A-Za-z0-9_]+", g) for g in got))
+        self.assertEqual(got[1], "external_a_b")
+        self.assertEqual(got, [atlas_c4.dsl_id(i) for i in ids])
+
     def test_dsl_escapes_quotes_and_newlines(self):
         model = {**MODEL, "name": 'a "b"\nc'}
         dsl = atlas_c4.render_dsl(atlas_c4.build(model, FACTS, ITEMS, EDGES))

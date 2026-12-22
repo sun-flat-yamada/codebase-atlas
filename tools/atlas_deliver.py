@@ -150,7 +150,8 @@ def baseline_record(
         "format_sha256": format_sha,
         "source_commits": commits,
         "ledger_sha256": sha256_text(ledger_text),
-        "items_sha256": sha256_text(json.dumps(sorted(i["id"] for i in items))),
+        # 項目のファイルの中身まで含める（ID だけでは、本文が変わっても同じ値になる。#170）
+        "items_sha256": sha256_text(json.dumps(sorted((i["id"], i["sha256"]) for i in items))),
         "states_sha256": sha256_text(json.dumps(states, sort_keys=True)),
         "listed": {"items": len(item_rows), "facts": len(fact_rows)},
         "withheld": withheld,
