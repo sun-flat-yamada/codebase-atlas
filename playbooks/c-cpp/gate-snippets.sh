@@ -100,10 +100,25 @@ decls() {
   local f
   while IFS= read -r f; do
     awk -v path="$f" '
-function flush(endch,   s, i, c, d, name, word, seen, rest) {
+function flush(endch,   s, i, c, c2, d, name, word, seen, rest) {
   s = stmt; gsub(/[ \t]+/, " ", s)
+  # template <…> の前置きを外して、続く関数の宣言を読む（関数テンプレートも公開 API。#180）。( ) の中の < > は比較なので数えない
+  while (s ~ /^ *template *</) {
+    d = 0; c2 = 0
+    for (i = index(s, "<"); i <= length(s); i++) {
+      c = substr(s, i, 1)
+      if (substr(s, i, 2) == "<<") { i++; continue }
+      if (c == "(") c2++; else if (c == ")") c2--
+      else if (c2 == 0 && c == "<") d++
+      else if (c2 == 0 && c == ">" && substr(s, i - 1, 1) != "-") { d--; if (d == 0) break }
+    }
+    s = substr(s, i + 1)
+  }
+  # 型の引数 <…> を外す（std::function<T(int)> f(…) の T( を名前と読まない。int spec<int>(int) は spec）。推論補助 Box(T) -> Box<T> は関数ではない
+  if (s ~ /^ *(explicit +)?[A-Za-z_0-9:]+ *\([^)]*\) *->/) { stmt = ""; return }
+  if (s !~ /operator/) { gsub(/->/, " ", s); while (s ~ /[A-Za-z0-9_] *<[^<>]*>/) { match(s, /<[^<>]*>/); s = substr(s, 1, RSTART - 1) " " substr(s, RSTART + RLENGTH) } }
   if (s ~ /^ *$/) { stmt = ""; return }
-  if (s ~ /^ *(typedef|using|static_assert|_Static_assert|friend|template *<)/) { stmt = ""; return }
+  if (s ~ /^ *(typedef|using|static_assert|_Static_assert|friend|concept)[^A-Za-z0-9_]/) { stmt = ""; return }
   d = 0; name = ""; word = ""; seen = 0
   for (i = 1; i <= length(s); i++) {
     c = substr(s, i, 1)
@@ -116,7 +131,7 @@ function flush(endch,   s, i, c, d, name, word, seen, rest) {
       if (d == 0 && word == "" && seen && match(substr(s, i), /^\( *[A-Za-z_][A-Za-z0-9_]* *\) *\(/)) {
         name = substr(s, i + 1, RLENGTH); sub(/^ */, "", name); sub(/[ )].*$/, "", name); break
       }
-      if (d == 0 && word != "" && seen && word !~ /^(__attribute__|__declspec|alignas|_Alignas|__pragma|_Pragma|decltype|noexcept|throw|sizeof|__asm__|asm)$/ && word !~ /^[0-9]/) { name = word; break }
+      if (d == 0 && word != "" && seen && word !~ /^(__attribute__|__declspec|alignas|_Alignas|__pragma|_Pragma|decltype|noexcept|requires|explicit|throw|sizeof|__asm__|asm)$/ && word !~ /^[0-9]/) { name = word; break }
       if (d == 0 && word != "") seen = 1
       d++; word = ""; continue
     }
@@ -157,7 +172,8 @@ BEGIN { depth = 0; stmt = ""; incom = 0; tdepth = 0; cont = 0 }
       if (c == "{") {
         t = stmt; gsub(/[ \t]+/, " ", t)
         if (t ~ /extern *"" *$/ || t ~ /^ *(inline +)?namespace( [A-Za-z_0-9:]*)? *$/) { stmt = ""; tdepth++; continue }
-        if (t ~ /\)[^;]*$/ && t !~ /^ *(struct|class|union|enum)[ {]/ && t !~ /= *$/) flush("{"); else stmt = ""
+        u = t; if (u ~ /^ *template *</) sub(/^.*> *(struct|class|union|enum) /, "struct ", u)
+        if (t ~ /\)[^;]*$/ && u !~ /^ *(struct|class|union|enum)[ {]/ && t !~ /= *$/) flush("{"); else stmt = ""
         depth++; continue
       }
       if (c == "}") { if (tdepth > 0) { tdepth--; stmt = ""; continue } }
@@ -178,16 +194,22 @@ public_headers() {
     list_files headers | grep -E -- "$PUBLIC_HEADERS" || true
     return
   fi
+  # 断面のルートを指す変数だけを展開する。ほかの変数（生成したヘッダの置き場など）は決められないので、落とさずに標準エラーで知らせる
   cmake_files | while IFS= read -r cf; do
     d="$(dirname -- "$cf")"
-    tr -d '\r' < "$cf" | awk '
+    tr -d '\r' < "$cf" | sed 's/#.*//' | awk '
       /install[ \t]*\([ \t]*FILES/ { on = 1 }
       on { print; if ($0 ~ /\)/) on = 0 }' \
-      | grep -oE '[A-Za-z0-9_./${}-]+\.(h|hh|hpp|hxx)' \
-      | grep -v '\$' | while IFS= read -r h; do
+      | grep -oE '[A-Za-z0-9_./${}+-]+\.(h|hh|hpp|hxx)|\$\{[A-Za-z0-9_]+\}([ \t)]|$)' | while IFS= read -r h; do
+          case "$h" in *'}'?) h="${h%?}" ;; esac
+          for v in CMAKE_CURRENT_SOURCE_DIR CMAKE_CURRENT_LIST_DIR; do h="${h/#\$\{$v\}/.}"; done
+          case "$h" in
+            '${CMAKE_SOURCE_DIR}/'*|'${PROJECT_SOURCE_DIR}/'*|'${'*'_SOURCE_DIR}/'*) h="${h#*\}/}"; [ -f "./$h" ] && echo "./$h" && continue ;;
+          esac
+          case "$h" in *'$'*) echo "公開ヘッダを決められません（変数を展開できない）: $cf: ${h}（PUBLIC_HEADERS で指定する）" >&2; continue ;; esac
           [ -f "$d/$h" ] && echo "$d/$h"
         done
-  done | sed 's|/\./|/|g' | sort -u > "$TMPD/pub"
+  done | sed -e 's|/\./|/|g' -e 's|^\./\./|./|' -e ':a' -e 's|/[^/.][^/]*/\.\./|/|' -e 'ta' | sort -u > "$TMPD/pub"
   if [ -s "$TMPD/pub" ]; then cat "$TMPD/pub"; else list_files headers | grep -E '^\./include/' || true; fi
 }
 

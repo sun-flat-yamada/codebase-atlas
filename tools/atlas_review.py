@@ -30,7 +30,9 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+
+import atlas_units
 
 STATUS_FILE = "review/status.review.jsonl"
 STATUSES = ("unreviewed", "confirmed", "corrected", "disputed", "stale", "not_applicable")
@@ -238,56 +240,101 @@ def fact_states(items: list[dict], item_states: dict[str, str]) -> dict[str, str
 
 _STR = r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"
 _WORD = r"[A-Za-z_][A-Za-z0-9_]*|\d[\w.]*|\S"
-# コメントの書き方ごとのトークンの正規表現（#24）。言語で `#` や `//` の意味が違うので、拡張子で分ける。
-# c: // と /* */ がコメント。# の行（プリプロセッサ）は 1 つのトークンとして残す（変われば分かる）。
-# hash: 行頭か空白の後の # から行末がコメント（Python の // は割り算なので消さない）。
+_BLOCK = r"//[^\n]*|/\*.*?\*/"
+# コメントの書き方ごとのトークンの正規表現（#24・#158）。言語で `#` や `//` の意味が違うので、拡張子で分ける。
+# c: // と /* */ がコメント。# の行（プリプロセッサ）は、コメントを除いて 1 つのトークンとして残す（変われば分かる）。
+# js・curly: // と /* */ がコメント。# はただの字（JavaScript の #x、Rust の #[...]）。複数行の文字列を持つ。
+# pound: 文字列の外の # から行末がコメント（Python・Starlark・GN・TOML）。
+# cmake: 同じだが、文字列は " だけで改行を含められ、[[ ]] と #[[ ]] がある。
+# hash: 行頭か空白の後の # だけがコメント（シェルの $#・${x#y}、YAML の a#b、Perl の s#a#b# は値の一部）。
 # plain: コメントを持たない（JSON・不明な形式など）。何も捨てない。
+_DIRECTIVE = r"#(?:[^\n/\"'\\]+|/\*.*?\*/|" + _STR + r"|\\[^\n]|(?!//)[^\n])*"
+_TRIPLE_D = r"\"\"\"(?:\\.|[^\\])*?\"\"\""
+_TRIPLE = _TRIPLE_D + r"|'''(?:\\.|[^\\])*?'''"
+_RAW = r"(?:u8|[uUL])?R\"(?P<raw>[^()\\\s]{0,16})\(.*?\)(?P=raw)\""
+_JS_REGEX = r"(?<=[(=,:\[!&|?{;])[ \t]*/(?![*/])(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\\[\n])+/"
 TOKEN_RES = {
-    "c": re.compile(r"//[^\n]*|/\*.*?\*/|#[^\n]*|" + _STR + "|" + _WORD, re.S),
+    "c": re.compile("|".join((_BLOCK, _DIRECTIVE, _RAW, _STR, _WORD)), re.S),
+    "js": re.compile("|".join((_JS_REGEX, _BLOCK, r"`(?:\\.|[^\\`])*`", _STR, _WORD)), re.S),
+    "curly": re.compile("|".join((_BLOCK, r"`[^`]*`", _TRIPLE_D, _STR, _WORD)), re.S),
+    "pound": re.compile("|".join((r"#[^\n]*", _TRIPLE, _STR, _WORD)), re.S),
+    "cmake": re.compile(
+        r"#\[(?P<c>=*)\[.*?\](?P=c)\]|#[^\n]*|\[(?P<b>=*)\[.*?\](?P=b)\]|\"(?:\\.|[^\"\\])*\"|" + _WORD, re.S
+    ),
     "hash": re.compile(r"(?<![^\s])#[^\n]*|" + _STR + "|" + _WORD, re.S),
     "plain": re.compile(_STR + "|" + _WORD, re.S),
 }
-TOKEN_RE = TOKEN_RES["c"]  # 互換のため（既定は C の書き方）
-C_EXTS = frozenset(
-    ".c .h .cc .cpp .cxx .c++ .hh .hpp .hxx .h++ .ipp .inl .tcc .m .mm .java .js .jsx .mjs .cjs .ts .tsx .mts "
-    ".cts .go .rs .cs .swift .kt .kts .scala .groovy .gradle .dart .proto .fidl .mojom .idl".split()
+C_LIKE = ("c", "js", "curly")
+POUND_LIKE = ("hash", "pound", "cmake")
+# 前の作り方（#158 より前）。前に記録した確認と比べるためだけに使う（evidence_changed）
+_LEGACY_C = re.compile(_BLOCK + r"|#[^\n]*|" + _STR + "|" + _WORD, re.S)
+LEGACY_TOKEN_RES = {
+    **dict.fromkeys(C_LIKE, _LEGACY_C),
+    **dict.fromkeys(POUND_LIKE, TOKEN_RES["hash"]),
+    "plain": TOKEN_RES["plain"],
+}
+DIRECTIVE_COMMENT_RE = re.compile(r"/\*.*?\*/|" + _STR + r"|\\.", re.S)
+C_EXTS = frozenset(".c .h .cc .cpp .cxx .c++ .hh .hpp .hxx .h++ .ipp .inl .tcc .m .mm".split())
+JS_EXTS = frozenset(".js .jsx .mjs .cjs .ts .tsx .mts .cts".split())
+CURLY_EXTS = frozenset(
+    ".java .go .rs .cs .swift .kt .kts .scala .groovy .gradle .dart .proto .fidl .mojom .idl".split()
 )
+POUND_EXTS = frozenset(".py .pyi .toml .gn .gni .bzl .bazel .star".split())
+POUND_NAMES = frozenset("BUILD BUILD.gn WORKSPACE .gn".split())
 HASH_EXTS = frozenset(
-    ".py .pyi .sh .bash .zsh .ksh .rb .pl .pm .cmake .yaml .yml .toml .gn .gni .mk .mak .r .ps1 .conf .cfg "
-    ".bzl .bazel .star .nix .tf .dockerfile".split()
+    ".r .nix .tf .sh .bash .zsh .ksh .rb .pl .pm .yaml .yml .mk .mak .ps1 .conf .cfg .dockerfile".split()
 )
-HASH_NAMES = frozenset(
-    "CMakeLists.txt Makefile makefile GNUmakefile Dockerfile Containerfile BUILD BUILD.gn WORKSPACE Kconfig "
-    "Rakefile Gemfile .gn".split()
-)
+HASH_NAMES = frozenset("Makefile makefile GNUmakefile Dockerfile Containerfile Kconfig Rakefile Gemfile".split())
 LICENSE_RE = re.compile(r"copyright|license|spdx-license-identifier", re.I)
 
 
 def comment_style(path: str) -> str:
-    """パスからコメントの書き方を決める（c・hash・plain）。パスが無ければ c（以前と同じ）。"""
+    """パスからコメントの書き方を決める（TOKEN_RES の名前）。パスが無ければ c（以前と同じ）。"""
     if not path:
         return "c"
     name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    if name in POUND_NAMES:
+        return "pound"
+    if name == "CMakeLists.txt":
+        return "cmake"
     if name in HASH_NAMES or name.startswith("Kconfig"):
         return "hash"
     ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
-    if ext in C_EXTS:
-        return "c"
-    if ext in HASH_EXTS:
-        return "hash"
-    return "plain"
+    for style, exts in (("c", C_EXTS), ("js", JS_EXTS), ("curly", CURLY_EXTS), ("pound", POUND_EXTS)):
+        if ext in exts:
+            return style
+    if ext == ".cmake":
+        return "cmake"
+    return "hash" if ext in HASH_EXTS else "plain"
 
 
-def tokens(text: str, style: str = "c") -> list[str]:
+def tokens(text: str, style: str = "c", legacy: bool = False) -> list[str]:
     """コメントと空白を除いたトークン。C の書き方では、プリプロセッサの行を 1 つのトークンにまとめ、空白を詰める。"""
-    out = []
-    for tok in TOKEN_RES[style].findall(text.replace("\r\n", "\n")):
-        if style == "c" and tok.startswith(("//", "/*")):
+    return [tok for _, tok in placed_tokens(text, style, legacy)]
+
+
+def placed_tokens(text: str, style: str, legacy: bool = False) -> Iterable[tuple[int, str]]:
+    """トークンと、その始まりの行（0 始まり）。行をまたぐ文字列は行ごとに分ける（範囲を行で切り出せるように）。"""
+    text = text.replace("\r\n", "\n")
+    line = at = 0
+    for m in (LEGACY_TOKEN_RES if legacy else TOKEN_RES)[style].finditer(text):
+        tok = m.group()
+        if style in C_LIKE and tok.startswith(("//", "/*")):
             continue
-        if style == "hash" and tok.startswith("#"):
+        if style in POUND_LIKE and tok.startswith("#"):
             continue
-        out.append(" ".join(tok.split()) if style == "c" and tok.startswith("#") else tok)
-    return out
+        line += text.count("\n", at, m.start())
+        at = m.start()
+        if tok.startswith("#") and (style == "c" or legacy and style in C_LIKE):
+            if not legacy:  # コメントを除く（中の改行は行の数を合わせるために残す）
+                tok = DIRECTIVE_COMMENT_RE.sub(
+                    lambda c: " " + "\n" * c.group().count("\n") if c.group().startswith("/*") else c.group(), tok
+                )
+            tok = "\n".join(" ".join(x.split()) for x in tok.split("\n"))
+        if legacy or "\n" not in tok:
+            yield line, tok
+        else:
+            yield from ((line + n, part) for n, part in enumerate(tok.split("\n")) if part)
 
 
 def strip_license(lines: list[str], start: int, style: str = "c") -> list[str]:
@@ -295,7 +342,7 @@ def strip_license(lines: list[str], start: int, style: str = "c") -> list[str]:
     if start != 1 or style == "plain":
         return lines
     text = "\n".join(lines)
-    if style == "hash":
+    if style in POUND_LIKE:
         m = re.match(r"(?:#![^\n]*\n)?((?:[ \t]*#[^\n]*\n)+)", text + "\n")
         if m and LICENSE_RE.search(m.group(1)):
             return text[m.end() :].splitlines()
@@ -306,59 +353,81 @@ def strip_license(lines: list[str], start: int, style: str = "c") -> list[str]:
     return lines
 
 
-def token_hash(lines: list[str], start: int = 0, path: str = "") -> str:
+def token_hash(lines: list[str], start: int = 0, path: str = "", legacy: bool = False) -> str:
     style = comment_style(path)
-    toks = tokens("\n".join(strip_license(lines, start, style)), style)
+    toks = tokens("\n".join(strip_license(lines, start, style)), style, legacy)
     return hashlib.sha256("\x1f".join(toks).encode("utf-8")).hexdigest()
+
+
+def rows_hash(rows: list[list[str]]) -> str:
+    """行ごとのトークン（token_rows の一部）のハッシュ。範囲がコメントや文字列の途中から始まってもよい（#158）。"""
+    return hashlib.sha256("\x1f".join(t for row in rows for t in row).encode("utf-8")).hexdigest()
 
 
 def anchor(lines: list[str], path: str = "") -> str:
     """宣言の行（範囲の最初の、コメントでも空でもない行）を、空白を詰めた形で。"""
-    style = comment_style(path)
-    for line in lines:
-        t = tokens(line, style)
-        if t:
-            return " ".join(t)
-    return ""
+    return next((x for x in line_tokens(lines, path) if x), "")
 
 
-def line_tokens(lines: list[str], path: str = "") -> list[str]:
-    """行ごとのトークンを空白でつないだもの（ファイルごとに 1 回だけ作って使い回す）。"""
+def token_rows(lines: list[str], path: str = "", legacy: bool = False) -> list[list[str]]:
+    """行ごとのトークン。複数行のコメントの中の行は空になる（ファイルをまとめて読む。#158）。"""
     style = comment_style(path)
-    return [" ".join(tokens(line, style)) for line in lines]
+    if legacy:
+        return [tokens(line, style, legacy) for line in lines]
+    rows: list[list[str]] = [[] for _ in lines]
+    for n, tok in placed_tokens("\n".join(x.rstrip("\r") for x in lines), style):
+        rows[n].append(tok)
+    return rows
+
+
+def line_tokens(lines: list[str], path: str = "", legacy: bool = False) -> list[str]:
+    """行ごとのトークンを空白でつないだもの。"""
+    return [" ".join(row) for row in token_rows(lines, path, legacy)]
 
 
 def locate(
-    old: list[str], start: int, new: list[str] | None, path: str = "", new_lines: list[str] | None = None
+    old: list[str],
+    start: int,
+    new: list[str] | None,
+    path: str = "",
+    new_rows: list[list[str]] | None = None,
+    legacy: bool = False,
+    old_rows: list[list[str]] | None = None,
 ) -> tuple[str, int, int]:
     """前の断面の範囲（old、開始行 start）を、いまのファイル（new）で探す。
 
     返す状態: same（同じ場所で同じ中身）・moved（行がずれただけ）・changed（宣言の行は見つかるが中身が違う）・gone。
     行がずれた先を探すときは、範囲の最初の宣言の行と同じトークンの行だけを候補にして、そこだけでハッシュを比べる
-    （ファイルの全部の位置でハッシュを取り直すと、大きなファイルで遅い。#24）。new_lines は new の line_tokens。
+    （ファイルの全部の位置でハッシュを取り直すと、大きなファイルで遅い。#24）。
+    new_rows は new の token_rows、old_rows は前のファイル全体の token_rows から範囲を切り出したもの
+    （1 回だけ作って使い回す。範囲がコメントや文字列の途中から始まるとき、範囲だけを読むと違う
+    トークンになるので、ファイル全体から切り出す。#158）。
     """
     if new is None or not old:
         return GONE, 0, 0
     n = len(old)
-    want = token_hash(old, start, path)
-    here = new[start - 1 : start - 1 + n]
-    if len(here) == n and token_hash(here, start, path) == want:
+    if new_rows is None:
+        new_rows = token_rows(new, path, legacy)
+    if old_rows is None:
+        old_rows = token_rows(old, path, legacy)
+
+    def digest(i: int) -> str:
+        return token_hash(new[i : i + n], i + 1, path, True) if legacy else rows_hash(new_rows[i : i + n])
+
+    want = token_hash(old, start, path, True) if legacy else rows_hash(old_rows)
+    if start - 1 + n <= len(new) and digest(start - 1) == want:
         return "same", start, start + n - 1
-    per_line = new_lines if new_lines is not None else line_tokens(new, path)
-    old_lines = line_tokens(old, path)
-    first = next((k for k, x in enumerate(old_lines) if x), None)
+    first = next((k for k, x in enumerate(old_rows) if x), None)
+    key = old_rows[first] if first is not None else []
+    hits = [i for i, x in enumerate(new_rows) if key and x == key]
     if first is None:  # 範囲がコメントと空行だけ: 宣言の行が無いので、全部の位置で比べる
-        positions = range(len(new) - n + 1)
+        positions: Iterable[int] = range(len(new) - n + 1)
     else:
-        positions = (
-            i - first for i, x in enumerate(per_line) if x == old_lines[first] and 0 <= i - first <= len(new) - n
-        )
-    candidates = [i for i in positions if token_hash(new[i : i + n], i + 1, path) == want]
+        positions = [i - first for i in hits if 0 <= i - first <= len(new) - n]
+    candidates = [i for i in positions if digest(i) == want]
     if candidates:
         i = min(candidates, key=lambda c: (abs(c + 1 - start), c))
         return "moved", i + 1, i + n
-    key = old_lines[first] if first is not None else ""
-    hits = [i for i, x in enumerate(per_line) if key and x == key]
     if len(hits) == 1:
         i = hits[0]
         return "changed", i + 1, min(len(new), i + n)
@@ -386,12 +455,18 @@ def attach_symbols(refs: list[dict], table: list[dict]) -> list[dict]:
 
 
 def locate_by_symbol(
-    old: list[str], start: int, new: list[str] | None, path: str, ref: dict, symbols: dict[str, dict]
+    old: list[str],
+    start: int,
+    new: list[str] | None,
+    path: str,
+    ref: dict,
+    symbols: dict[str, dict],
+    same: Callable[[int, int], bool],
 ) -> tuple[str, int, int] | None:
     """記号の ID で範囲を探す。記号の無い根拠なら None（ほかの探し方に任せる）。
 
     記号がいまの索引に無い・別のファイルへ移ったときは gone（根拠が消えた）。
-    あれば、定義の行のずれだけ範囲をずらして比べる。
+    あれば、定義の行のずれだけ範囲をずらして比べる（same(開始, 終わり) が、その範囲の中身が前と同じか）。
     """
     sid = ref.get("symbol")
     if not sid or new is None:
@@ -402,40 +477,222 @@ def locate_by_symbol(
         return GONE, 0, 0
     s = start + where["line"] - int(ref.get("symbol_line", start))
     n = len(old)
-    if s < 1 or s + n - 1 > len(new):
+    if s < 1 or s > len(new):
         return GONE, 0, 0
-    if token_hash(new[s - 1 : s - 1 + n], s, path) == token_hash(old, start, path):
-        return ("same" if s == start else "moved"), s, s + n - 1
-    return "changed", s, s + n - 1
+    e = min(len(new), s + n - 1)  # ファイルの末尾の定義が短くなっても、定義はある（消えたのではない。#167）
+    if same(s, e):
+        return ("same" if s == start else "moved"), s, e
+    return "changed", s, e
 
 
 # ---- 引用範囲が参照する定義（#125） -------------------------------------------------------------------
 
 DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)")
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
-TYPE_RE = re.compile(r"^\s*(typedef\s+)?(?:struct|union|enum|class)\s+(?:([A-Za-z_]\w*)\s*)?(?::[^{;]*)?\{")
-TYPEDEF_NAME_RE = re.compile(r"\}\s*([A-Za-z_]\w*)\s*;")
 IDENT_RE = re.compile(r"[A-Za-z_]\w*")
-COMMENT_RE = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+TYPE_WORDS = frozenset("struct union enum class interface".split())
+TYPE_STARTS = TYPE_WORDS | {"typedef", "using", "type", "template"}
+# 型の定義の前に付く語（読み飛ばす）
+TYPE_PREFIXES = frozenset(
+    "export declare default abstract public private protected internal static final sealed partial inline extern "
+    "friend const".split()
+)
+NOT_NAMES = TYPE_WORDS | frozenset("typedef void int char short long float double signed unsigned bool const".split())
+TYPE_HEAD_MAX = 12  # 定義の頭（{ か ; まで）を探す行数の上限
+CONTINUES = frozenset(
+    ["=", "|", "&", ",", ":", "?", "keyof", "typeof", "extends", "infer"]
+)  # 文が次の行へ続く行の終わり
+ALIAS_MAX = 50  # 型の別名の文で、括弧の外にある行数の上限
+INCLUDES_MAX = 400  # たどる #include のファイルの数の上限
 
 
-def brace_end(lines: list[str], start: int, style: str) -> int:
+def brace_end(rows: list[list[str]], start: int) -> int:
     """start 行（0 始まり）から括弧の対応で定義の終わりの行を決める（コメントと文字列の中の括弧は数えない）。"""
     depth, opened = 0, False
-    for i in range(start, len(lines)):
-        for tok in tokens(lines[i], style):
-            if tok.startswith(("'", '"', "#")):
-                continue
-            opened = opened or "{" in tok
-            depth += tok.count("{") - tok.count("}")
+    for i in range(start, len(rows)):
+        for tok in rows[i]:
+            opened = opened or tok == "{"
+            depth += (tok == "{") - (tok == "}")
         if opened and depth <= 0:
             return i
-    return len(lines) - 1
+    return len(rows) - 1
 
 
-def definitions(lines: list[str], path: str) -> dict[str, list[tuple[int, int]]]:
-    """ファイルの中のマクロ（#define。継続行を含む）と型（struct・union・enum・class・typedef の本体）の定義の範囲。"""
-    style = comment_style(path)
+def skip_group(toks: list[str], k: int, open_: str, close: str) -> int:
+    """toks[k] の開き括弧に対応する閉じ括弧の次の位置。"""
+    depth = 0
+    while k < len(toks):
+        depth += (toks[k] == open_) - (toks[k] == close)
+        k += 1
+        if depth <= 0:
+            break
+    return k
+
+
+def plain_words(toks: list[str]) -> list[str]:
+    """括弧・山括弧・角括弧の中（属性・型の引数・要素数）を除いた語。"""
+    out, k = [], 0
+    pairs = {"(": ")", "<": ">", "[": "]"}
+    while k < len(toks):
+        if toks[k] in pairs:
+            k = skip_group(toks, k, toks[k], pairs[toks[k]])
+            continue
+        out.append(toks[k])
+        k += 1
+    return out
+
+
+def alias_end(rows: list[list[str]], start: int, script: bool) -> int:
+    """; までの文の終わりの行。script（; を書かない言語）なら、括弧が閉じて続きの記号の無い行で終える。"""
+    depth = outside = 0
+    for i in range(start, len(rows)):
+        prev = ""
+        for tok in rows[i]:
+            depth += (tok in ("(", "[", "{")) - (tok in (")", "]", "}"))
+            if script:  # Pick<⏎ ... ⏎> の型の引数。=> の > は数えない
+                depth += (tok == "<") - (tok == ">" and prev != "=")
+            if tok == ";" and depth <= 0:
+                return i
+            prev = tok
+        outside += depth <= 0
+        if outside > ALIAS_MAX:
+            return start  # ; の無い壊れた文を、ファイルの終わりまで読まない
+        if script and depth <= 0 and rows[i] and rows[i][-1] not in CONTINUES and rows[i][-2:] != ["=", ">"]:
+            after = next((r[0] for r in rows[i + 1 :] if r), "")
+            if after not in ("|", "&", "?", ":", "=", "extends"):
+                return i
+    return len(rows) - 1
+
+
+def type_names(rows: list[list[str]], i: int, script: bool) -> tuple[list[str], int]:
+    """i 行から始まる型の定義の名前と終わりの行（定義でなければ空）。前方宣言・型を返す関数・変数は数えない。"""
+    row = rows[i]
+    if "template" in row and row.count("<") > row.count(">"):  # template <…> が次の行へ続く
+        for j in range(i + 1, min(len(rows), i + TYPE_HEAD_MAX)):
+            row = [*row, *rows[j]]
+            if row.count("<") <= row.count(">"):
+                rest = row[skip_group(row, row.index("<"), "<", ">") :]
+                if not rest and j + 1 < len(rows):
+                    j, rest = j + 1, rows[j + 1]
+                return type_names(_Overlay(rows, j, rest), j, script)  # type: ignore[arg-type]
+        return [], i
+    k = 0
+    while k < len(row) and (row[k] in TYPE_PREFIXES or row[k] == "template"):
+        k += 1
+        if row[k - 1] == "template" and k < len(row) and row[k] == "<":
+            k = skip_group(row, k, "<", ">")
+    word = row[k] if k < len(row) else ""
+    if word not in TYPE_STARTS:
+        return [], i
+    after = row[k + 1] if k + 1 < len(row) else ""
+    if word == "using" or (word == "type" and script):
+        if not IDENT_RE.fullmatch(after) or "=" not in row[k + 2 :] + (rows[i + 1] if i + 1 < len(rows) else []):
+            return [], i  # using namespace std; や、type という名前の変数
+        return [after], alias_end(rows, i, script)
+    names: list[str] = []
+    typedef = word == "typedef"
+    if typedef:
+        k += 1
+        while k < len(row) and row[k] in ("const", "volatile"):
+            k += 1
+        word = row[k] if k < len(row) else ""
+    head: list[str] = []
+    stop, angle = "", 0
+    if word in TYPE_WORDS:
+        for j in range(i, min(len(rows), i + TYPE_HEAD_MAX)):
+            for tok in rows[j][k + 1 :] if j == i else rows[j]:
+                angle = max(0, angle + (tok == "<") - (tok == ">" and head[-1:] != ["="]))
+                if tok in ("{", ";", "=") and not angle:  # 型の引数の既定値（<T = {}>）の中は読み飛ばす
+                    stop = tok
+                    break
+                head.append(tok)
+            if stop:
+                break
+        if stop == "{":
+            cut = next(
+                (n for n, t in enumerate(head) if t in ("extends", "implements", "where") or is_base_colon(head, n)),
+                None,
+            )
+            words = [w for w in plain_words(head[:cut]) if IDENT_RE.fullmatch(w)]
+            words = [
+                w for w in words if w not in ("class", "struct", "final", "alignas", "__attribute__", "__declspec")
+            ]
+            function = "(" in head[:cut] and head[head.index("(") - 1 : head.index("(")] == words[-1:]
+            end = brace_end(rows, i)
+            if words and not function:
+                names.append(words[-1])
+            elif not typedef and function:
+                return [], i
+            if not typedef:
+                return names, end
+        elif not typedef:
+            return [], i
+    if not typedef:
+        return [], i
+    end = alias_end(rows, i, False)
+    stmt = [t for r in rows[i : end + 1] for t in r]
+    stmt = stmt[: len(stmt) - 1 - stmt[::-1].index(";")] if ";" in stmt else stmt
+    if "}" in stmt:
+        stmt = stmt[len(stmt) - stmt[::-1].index("}") :]
+    if pointer := function_pointer(stmt):
+        return [*names, pointer], end
+    for part in split_commas(stmt):
+        words = [w for w in plain_words(part) if IDENT_RE.fullmatch(w)]
+        if words and words[-1] not in NOT_NAMES:
+            names.append(words[-1])
+    return names, end
+
+
+class _Overlay:
+    """rows の at 行だけを差し替えた見え方（行を写さない）。"""
+
+    def __init__(self, rows: list[list[str]], at: int, row: list[str]) -> None:
+        self.rows, self.at, self.row = rows, at, row
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, n: int | slice) -> list:
+        if isinstance(n, slice):
+            return [self[i] for i in range(*n.indices(len(self.rows)))]
+        return self.row if n == self.at else self.rows[n]
+
+
+def function_pointer(stmt: list[str]) -> str:
+    """typedef int (WINAPI *name)(...); の名前。関数へのポインター・ブロック・配列へのポインターでなければ空。"""
+    for k, tok in enumerate(stmt):
+        if tok != "(":
+            continue
+        close = skip_group(stmt, k, "(", ")")
+        inner = stmt[k + 1 : close - 1]
+        star = next((n for n, t in enumerate(inner) if t in ("*", "^")), None)
+        if star is not None and stmt[close : close + 1] in (["("], ["["]):
+            return next((t for t in inner[star:] if IDENT_RE.fullmatch(t) and t not in ("const", "volatile")), "")
+    return ""
+
+
+def is_base_colon(head: list[str], n: int) -> bool:
+    """基底クラス・下の型を書く `:`（名前空間の `::` ではない）か。"""
+    return head[n] == ":" and ":" not in (head[n - 1 : n] or [""]) and ":" not in head[n + 1 : n + 2]
+
+
+def split_commas(toks: list[str]) -> list[list[str]]:
+    parts: list[list[str]] = [[]]
+    depth = 0
+    for t in toks:
+        depth += (t in "([{<") - (t in ")]}>")
+        if t == "," and depth == 0:
+            parts.append([])
+        else:
+            parts[-1].append(t)
+    return parts
+
+
+def definitions(lines: list[str], path: str, rows: list[list[str]] | None = None) -> dict[str, list[tuple[int, int]]]:
+    """ファイルの中のマクロ（#define。継続行を含む）と型（struct・union・enum・class・typedef・using、TypeScript の
+    interface・type）の定義の範囲。"""
+    rows = token_rows(lines, path) if rows is None else rows
+    script = path.endswith((".ts", ".tsx", ".mts", ".cts"))
     out: dict[str, list[tuple[int, int]]] = defaultdict(list)
     i = 0
     while i < len(lines):
@@ -445,12 +702,10 @@ def definitions(lines: list[str], path: str) -> dict[str, list[tuple[int, int]]]
             while lines[end].rstrip().endswith("\\") and end + 1 < len(lines):
                 end += 1
             out[m.group(1)].append((i, end))
-        elif m := TYPE_RE.match(line):
-            end = brace_end(lines, i, style)
-            if m.group(2):
-                out[m.group(2)].append((i, end))
-            if m.group(1) and (t := TYPEDEF_NAME_RE.search(lines[end])):
-                out[t.group(1)].append((i, end))
+        else:
+            names, end = type_names(rows, i, script)
+            for name in dict.fromkeys(names):
+                out[name].append((i, end))
         i += 1
     return out
 
@@ -472,6 +727,58 @@ def include_paths(path: str, lines: list[str]) -> list[str]:
     return out
 
 
+def included_files(
+    path: str,
+    lines: list[str],
+    read: Callable[[str, str], list[str] | None],
+    commit: str,
+    tree: Callable[[str], Iterable[str]] | None,
+    cache: dict,
+) -> list[tuple[str, list[list[str]], dict[str, list[tuple[int, int]]]]]:
+    """path と、そこから #include で届くファイル（何段でも）の、行ごとのトークンと定義。
+
+    -I の並びは知らないので、断面のファイルの一覧（tree）からパスの後ろが一致するものを探す（atlas_units と同じ決め方。
+    候補が複数なら入れない）。tree が無ければ、同じディレクトリからの相対だけを見る。
+    """
+    if ("tree", commit) not in cache:
+        files = set(tree(commit)) if tree is not None else set()
+        by_name: dict[str, list[str]] = defaultdict(list)
+        for f in files:
+            by_name[f.rsplit("/", 1)[-1]].append(f)
+        cache["tree", commit] = (files, by_name)
+    files, by_name = cache["tree", commit]
+    out, seen, queue = [], {path}, [path]
+    while queue and len(out) < INCLUDES_MAX:
+        here = queue.pop(0)
+        if ("defs", commit, here) not in cache:
+            found = lines if here == path else read(commit, here)
+            incs: list[str] = []
+            if found is not None:
+                incs = (
+                    sorted(atlas_units.resolve_includes(here, found, files, by_name)[0])
+                    if tree is not None
+                    else include_paths(here, found)
+                )
+            rows = cached_rows(cache, commit, here, found)
+            cache["defs", commit, here] = (rows, definitions(found, here, rows) if found is not None else {}, incs)
+        rows, defs, incs = cache["defs", commit, here]
+        if rows is None:
+            continue
+        out.append((here, rows, defs))
+        for inc in incs:
+            if inc not in seen:
+                seen.add(inc)
+                queue.append(inc)
+    return out
+
+
+def cached_rows(cache: dict, commit: str, path: str, lines: list[str] | None) -> list[list[str]] | None:
+    """ある断面のファイルの token_rows（1 回だけ作る）。"""
+    if ("rows", commit, path) not in cache:
+        cache["rows", commit, path] = token_rows(lines, path) if lines is not None else None
+    return cache["rows", commit, path]
+
+
 def definition_digest(
     path: str,
     lines: list[str],
@@ -479,34 +786,33 @@ def definition_digest(
     end: int,
     read: Callable[[str, str], list[str] | None],
     commit: str,
+    tree: Callable[[str], Iterable[str]] | None = None,
+    cache: dict | None = None,
 ) -> str:
     """引用範囲（start〜end 行。1 始まり）が参照するマクロと型の定義のハッシュ。無ければ空。
 
-    探すのは同じファイルと、そのファイルが #include "…" で読むファイル（1 段。同じディレクトリからの相対で
-    見つかるもの）。範囲の中の識別子と同じ名前の定義だけを入れるので、関係の無い定義の変更では変わらない。
+    探すのは同じファイルと、そのファイルから #include で届くファイル（included_files）。
+    範囲の中の識別子と同じ名前の定義だけを入れるので、関係の無い定義の変更では変わらない。
     同じ名前の定義が複数あれば（#ifdef の両側など）すべて入れる。範囲そのものの中の定義は本体のハッシュに入っている。
     """
-    if comment_style(path) != "c":
+    if comment_style(path) not in C_LIKE:
         return ""
-    style = "c"
-    idents = set(IDENT_RE.findall(" ".join(tokens("\n".join(lines[start - 1 : end]), style))))
-    files = [(path, lines)]
-    for inc in include_paths(path, lines):
-        found = read(commit, inc)
-        if found is not None and inc != path:
-            files.append((inc, found))
-    rows = []
-    for name, (fpath, flines) in sorted((n, f) for f in files for n in definitions(f[1], f[0]) if n in idents):
-        for s, e in definitions(flines, fpath)[name]:
-            if fpath == path and s + 1 >= start and e + 1 <= end:
-                continue
-            # #define の行は 1 つのトークンになるので、コメントは先に除く（コメントだけの変更で変えない）
-            text = COMMENT_RE.sub(" ", "\n".join(flines[s : e + 1]))
-            digest = token_hash(text.split("\n"), s + 1, fpath)
-            rows.append(f"{name}\t{digest}")
+    cache = {} if cache is None else cache
+    here = cached_rows(cache, commit, path, lines) or []
+    idents = set(IDENT_RE.findall(" ".join(t for row in here[start - 1 : end] for t in row)))
+    rows = set()
+    for fpath, frows, defs in included_files(path, lines, read, commit, tree, cache):
+        for name in idents & defs.keys():
+            for s, e in defs[name]:
+                if fpath == path and s + 1 >= start and e + 1 <= end:
+                    continue
+                rows.add(f"{name}\t{rows_hash(frows[s : e + 1])}")
     if not rows:
         return ""
     return hashlib.sha256("\n".join(sorted(rows)).encode("utf-8")).hexdigest()
+
+
+LEGACY_FORMS = ("tokens", "ids")
 
 
 def evidence_hash(
@@ -515,7 +821,9 @@ def evidence_hash(
     commit: str,
     symbols: dict[str, dict] | None = None,
     with_definitions: bool = False,
-    legacy: bool = False,
+    legacy: str = "",
+    tree: Callable[[str], Iterable[str]] | None = None,
+    cache: dict | None = None,
 ) -> tuple[str, list[dict]]:
     """単位の根拠のハッシュ（コード側）。read(commit, path) は解析対象のある断面のファイルの行（無ければ None）。
 
@@ -525,43 +833,59 @@ def evidence_hash(
     見つけられなかったときに、宣言の行ではなく記号で探す（宣言の行が同じ範囲が複数ある・宣言の行そのものが
     変わったとき。#24）。中身が同じ範囲が見つかれば、記号は使わない（索引が古くても誤らない）。
     with_definitions: 範囲が参照するマクロと型の定義のハッシュも入れる（definition_digest。#125）。
-    legacy: 前の作り方（事実の ID を入れる）。前に記録した確認と比べるためだけに使う（evidence_changed）。
+    tree: 断面のファイルの一覧（-I で取り込むヘッダを探すのに使う）。
+    legacy: 前の作り方（LEGACY_FORMS）。"tokens" はコメントの一部が残るトークン（#158 より前）、"ids" はさらに
+        事実の ID を入れたもの（#152 より前）。前に記録した確認と比べるためだけに使う（evidence_changed）。
+        参照する定義の探し方は前に戻さないので、定義を参照する単位は一度だけ要再確認になる。
+    cache: 断面ごとのファイルのトークンと定義。同じ断面の単位をまとめて測るときに渡して使い回す。
     """
     rows, trace = [], []
-    current: dict[
-        str, tuple[list[str] | None, list[str] | None]
-    ] = {}  # いまのファイルと行ごとのトークン（1 回だけ作る）
+    cache = {} if cache is None else cache
+    # 前の作り方のいまのファイルの行ごとのトークン（1 回だけ作る）
+    old_style: dict[str, list[list[str]] | None] = {}
     for f in sorted(facts, key=lambda f: f["id"]):
         for ref in sorted(f.get("refs", []), key=lambda r: (r["path"], r["start"], r["end"])):
             path = ref["path"]
-            old_file = read(f.get("source_commit", ""), path) or []
-            old = old_file[ref["start"] - 1 : ref["end"]]
-            if path not in current:
-                lines = read(commit, path)
-                current[path] = (lines, line_tokens(lines, path) if lines is not None else None)
-            new, new_lines = current[path]
-            state, s, e = locate(old, ref["start"], new, path, new_lines)
-            if state not in ("same", "moved") and symbols is not None:
-                state, s, e = locate_by_symbol(old, ref["start"], new, path, ref, symbols) or (state, s, e)
-            if state == GONE:
-                digest = GONE
+            source, first = f.get("source_commit", ""), ref["start"]
+            old_file = read(source, path) or []
+            old = old_file[first - 1 : ref["end"]]
+            new = read(commit, path)
+            old_rows = None
+            if legacy:
+                if path not in old_style:
+                    old_style[path] = token_rows(new, path, True) if new is not None else None
+                new_rows = old_style[path]
             else:
-                digest = token_hash(new[s - 1 : e], s, path)  # type: ignore[index]
+                new_rows = cached_rows(cache, commit, path, new)
+                old_rows = (cached_rows(cache, source, path, old_file) or [])[first - 1 : ref["end"]]
+
+            def measure(s: int, e: int) -> str:
+                if legacy:
+                    return token_hash(new[s - 1 : e], s, path, True)  # type: ignore[index]  # noqa: B023
+                return rows_hash(new_rows[s - 1 : e])  # type: ignore[index]  # noqa: B023
+
+            state, s, e = locate(old, first, new, path, new_rows, bool(legacy), old_rows)
+            if state not in ("same", "moved") and symbols is not None:
+                want = token_hash(old, first, path, True) if legacy else rows_hash(old_rows or [])
+                same = lambda a, b: measure(a, b) == want  # noqa: B023,E731
+                found = locate_by_symbol(old, first, new, path, ref, symbols, same)
+                state, s, e = found or (state, s, e)
+            digest = GONE if state == GONE else measure(s, e)
             # 事実の ID は入れない（主張の文から作るので、言い回しだけで変わる。本文の版は item_versions が見る。#152）
             row = f"{ref['path']}\t{digest}\t{f.get('presence', '')}"
             if with_definitions and state != GONE:
-                defs = definition_digest(path, new, s, e, read, commit)  # type: ignore[arg-type]
+                defs = definition_digest(path, new, s, e, read, commit, tree, cache)  # type: ignore[arg-type]
                 row += f"\tdefs:{defs}" if defs else ""
-            rows.append(f"{f['id']}\t{row}" if legacy else row)
+            rows.append(f"{f['id']}\t{row}" if legacy == "ids" else row)
             trace.append({"fact": f["id"], "path": ref["path"], "state": state, "start": s, "end": e})
-    if not legacy:
+    if legacy != "ids":
         rows = sorted(set(rows))  # 主張の分け方や並びでも変えない
     return "sha256:" + hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest(), trace
 
 
 def evidence_changed(recorded: str, now: dict) -> bool:
-    """記録した根拠のハッシュがいまと違うか。前の作り方（ID 入り）の記録も、同じなら通す（#152）。"""
-    return recorded not in (now["evidence_hash"], now.get("evidence_hash_legacy"))
+    """記録した根拠のハッシュがいまと違うか。前の作り方（LEGACY_FORMS）の記録も、同じなら通す（#152・#158）。"""
+    return recorded != now["evidence_hash"] and recorded not in now.get("evidence_hash_legacy", ())
 
 
 # ---- 監査（#38） ----------------------------------------------------------------------------------
@@ -655,8 +979,42 @@ def audit_report(date: str, added: list[dict], latest: dict[str, dict], units: l
 
 # ---- 変更からの対応付け（#26） ------------------------------------------------------------------------
 
-BINARY_RE = re.compile(r"^Binary files (\S+) and (\S+) differ$")
+BINARY_RE = re.compile(r"^Binary files (.+) differ$")
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def diff_path(text: str, prefix: str = "") -> str:
+    """差分の見出しのパス。git の C 形式の引用符（"a/\\346\\227..."）を外し、a/・b/ を除く（/dev/null は空）。#166"""
+    if text.startswith('"'):
+        end = next((k for k in range(1, len(text)) if text[k] == '"' and not odd_backslashes(text, k)), len(text))
+        text = c_unquote(text[1:end])
+    else:
+        text = text.split("\t", 1)[0]  # 空白のある名前の後ろと、diff -u の時刻の前にはタブが付く
+    return "" if text == "/dev/null" else text.removeprefix(prefix)
+
+
+def odd_backslashes(text: str, k: int) -> bool:
+    return (k - len(text[:k].rstrip("\\"))) % 2 == 1
+
+
+def c_unquote(text: str) -> str:
+    simple = {"n": 10, "t": 9, "r": 13, "a": 7, "b": 8, "f": 12, "v": 11, '"': 34, "\\": 92}
+    raw = bytearray()
+    for m in re.finditer(r"\\([0-7]{3})|\\(.)|([^\\]+)", text, re.S):
+        if m.group(1):
+            raw.append(int(m.group(1), 8) & 0xFF)
+        elif m.group(2):
+            raw.append(simple.get(m.group(2), ord(m.group(2)) & 0xFF))
+        else:
+            raw += m.group(3).encode("utf-8")
+    return raw.decode("utf-8", errors="replace")
+
+
+def binary_paths(pair: str) -> tuple[str, str]:
+    """「<前> and <後>」の前と後のパス。名前に and が入っていても、前と後が同じ名前か /dev/null になる所で分ける。"""
+    cuts = [m.start() for m in re.finditer(" and ", pair)]
+    split = [(diff_path(pair[:c], "a/"), diff_path(pair[c + 5 :], "b/")) for c in cuts]
+    return next((p for p in split if p[0] == p[1] or "" in p), split[0] if split else ("", ""))
 
 
 def parse_diff(text: str) -> tuple[dict[str, set[int]], list[str]]:
@@ -679,7 +1037,7 @@ def parse_diff_full(text: str) -> tuple[dict[str, set[int]], list[str], list[tup
     rem_old = rem_new = 0
     cursor = 0
     removed = False
-    for line in text.splitlines():
+    for line in text.split("\n"):  # 改ページなどの字では行を分けない（#85）
         if rem_old > 0 or rem_new > 0:  # ハンクの本文
             if line.startswith("\\"):
                 continue  # \ No newline at end of file
@@ -700,24 +1058,23 @@ def parse_diff_full(text: str) -> tuple[dict[str, set[int]], list[str], list[tup
                 rem_new -= 1
                 removed = False
             continue
+        line = line.removesuffix("\r")
         if line.startswith("diff --git "):
             old_path = new_path = rename_from = ""
         elif line.startswith("rename from "):
-            rename_from = line[len("rename from ") :].strip()
+            rename_from = diff_path(line[len("rename from ") :])
         elif line.startswith("rename to ") and rename_from:
-            renames.append((rename_from, line[len("rename to ") :].strip()))
+            renames.append((rename_from, diff_path(line[len("rename to ") :])))
             rename_from = ""
         elif line.startswith("--- "):
-            old_path = line[4:].strip()
-            old_path = "" if old_path == "/dev/null" else old_path.removeprefix("a/")
+            old_path = diff_path(line[4:], "a/")
         elif line.startswith("+++ "):
-            new_path = line[4:].strip()
-            new_path = "" if new_path == "/dev/null" else new_path.removeprefix("b/")
+            new_path = diff_path(line[4:], "b/")
             if not old_path and new_path:
                 added.append(new_path)
         elif m := BINARY_RE.match(line):
             # 行の差分が無い（--text を付けない差分の UTF-16 など。#93）: ファイル全体を新しいものとして確認に回す
-            new_path = "" if m.group(2) == "/dev/null" else m.group(2).removeprefix("b/")
+            new_path = binary_paths(m.group(1))[1]
             if new_path:
                 added.append(new_path)
         else:
@@ -777,11 +1134,12 @@ def map_changes(
     for f in sorted(facts, key=lambda x: x["id"]):
         for ref in f.get("refs", []):
             lines = changed.get(ref["path"], set())
-            if any(ref["start"] <= n <= ref["end"] for n in lines):
+            direct = any(ref["start"] <= n <= ref["end"] for n in lines)
+            if direct:
                 hit(f, "直接", f"{ref['path']}:{ref['start']}-{ref['end']}")
-            elif ref["path"] in moved:
+            if ref["path"] in moved:  # 名前の変更と行の変更は、両方あれば両方出す（#166）
                 hit(f, "移動", f"{ref['path']}:{ref['start']}-{ref['end']} → {moved[ref['path']]}")
-            elif ref["path"] in near:
+            elif not direct and ref["path"] in near:
                 hit(f, "被参照", f"{ref['path']}:{ref['start']}-{ref['end']}")
     known = {r["path"] for f in facts for r in f.get("refs", [])}
     units = [
@@ -827,18 +1185,19 @@ def update_worklist(
             known.add(src["path"])
             if overlaps(src):
                 reasons[spec["unit"]].add(f"範囲が変わった: {src['path']}:{src['start']}-{src['end']}")
-            elif src["path"] in moved:
+            if src["path"] in moved:
                 reasons[spec["unit"]].add(f"名前が変わった: {src['path']} → {moved[src['path']]}")
     for f in facts:
         for ref in f.get("refs", []):
             known.add(ref["path"])
             if not f.get("unit"):
                 continue
-            if overlaps(ref):
+            direct = overlaps(ref)
+            if direct:
                 reasons[f["unit"]].add(f"根拠が変わった: {ref['path']}:{ref['start']}-{ref['end']}")
-            elif ref["path"] in moved:
+            if ref["path"] in moved:
                 reasons[f["unit"]].add(f"根拠の名前が変わった: {ref['path']} → {moved[ref['path']]}")
-            elif ref["path"] in near:
+            elif not direct and ref["path"] in near:
                 reasons[f["unit"]].add(f"根拠を参照するファイルが変わった: {ref['path']}")
     planned = {s["unit"] for s in specs}
     parents: dict[str, set[str]] = defaultdict(set)

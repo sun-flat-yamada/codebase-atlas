@@ -99,6 +99,10 @@ Playbook が提供する「分母の定義」。init.sh が `spec-extraction/01-
 11. **断面の中のヘッダを `<>` で取り込む。** テスト・サンプルが `#include <mimalloc.h>` と書く（`-I` で断面の `include/` を指す）。経路A のみに出る（mimalloc: 7 件）。
 12. **プリプロセッサを通さない。** 宣言の読み取りは `#if` の両側を読み、マクロで作る宣言（`DECLARE_FN(name)` の形）は名前として出ない。
     マクロで関数を作るライブラリは、`list-ep` と公開ヘッダを並べて読み、漏れた名前を実行記録の差分欄に書く。
+13. **テンプレート。** 関数テンプレート（`template <typename T> T clamp_it(T);`）は公開 API に数える。クラステンプレートとそのメンバーは、
+    ふつうのクラスと同じく数えない（EP の分母は関数）。合成の題材で確認（`selftest.sh`）。
+14. **`install(FILES …)` の CMake の変数。** `CMAKE_CURRENT_SOURCE_DIR`・`CMAKE_CURRENT_LIST_DIR`・`*_SOURCE_DIR` は展開する。
+    展開できない変数（`${HDRS}` のような一覧の変数も）のヘッダは標準エラーに出すので、出たら `PUBLIC_HEADERS` に実際のパスを書く（生成ヘッダなら ADR で処分する）。
 
 ### 作成時の検証記録（このファイルのコマンドを OSS で走らせた結果。プロジェクトの実行記録ではない）
 

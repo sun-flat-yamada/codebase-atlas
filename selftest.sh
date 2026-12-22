@@ -11387,6 +11387,16 @@ cc_has "bnd-diff が断面のヘッダを <> で取り込むものを経路A の
 cc_eq "bnd が <> の名前を数える（#if の両側を含む）" "$(bash "$_ccg" bnd "$CC" 2>>"$_cce")" 7
 cc_eq "COMPILE_COMMANDS が無いとき tu が unknown を返す" "$(bash "$_ccg" tu "$CC/src" 2>>"$_cce")" unknown
 cc_eq "PUBLIC_HEADERS で公開ヘッダを指定できる" "$(PUBLIC_HEADERS='^\./include/lib-extra\.h$' bash "$_ccg" ep "$CC" 2>>"$_cce")" 1
+# 関数テンプレートと、変数の混ざった install(FILES …)（#180）。決められない変数は、黙って落とさずに標準エラーで知らせる
+mkdir -p "$CC/tpl/inc"
+printf 'project(tpl CXX)\ninstall(FILES inc/t.hpp ${CMAKE_CURRENT_SOURCE_DIR}/inc/u.h ${PROJECT_BINARY_DIR}/gen.h ${HDRS} DESTINATION include)\n' > "$CC/tpl/CMakeLists.txt"
+printf 'template <typename T, typename = enable_t<(sizeof(T) > 2)>>\nT clamp_it(T a);\ntemplate <class T> class Box { Box(int) {} };\ntemplate <class T> using V = vec<T>;\ntemplate <class T> Box(T) -> Box<T>;\ntemplate <class T> std::function<T(int)> ret_fn(T v);\ntemplate <int N = 1 << 3> int shift_it(int);\n' > "$CC/tpl/inc/t.hpp"
+printf 'int plain_u(void);\n' > "$CC/tpl/inc/u.h"
+cc_eq "関数テンプレートと \${CMAKE_CURRENT_SOURCE_DIR} のヘッダを公開 API に数える" \
+  "$(bash "$_ccg" list-ep "$CC/tpl" 2>"$WORK/c-cpp-warn" | cut -f2 | tr '\n' ' ')" 'clamp_it ret_fn shift_it plain_u '
+cc_has "展開できない変数の公開ヘッダを知らせる" "$(cat "$WORK/c-cpp-warn")" 'PROJECT_BINARY_DIR.*gen\.h'
+cc_has "ヘッダの一覧の変数だけのときも知らせる" "$(cat "$WORK/c-cpp-warn")" '\{HDRS\}'
+rm -rf "$CC/tpl" "$WORK/c-cpp-warn"
 ln -s "$CC" "$WORK/c-cpp-link"
 cc_eq "シンボリックリンクで渡しても同じ数を返す" "$(bash "$_ccg" ep "$WORK/c-cpp-link" 2>>"$_cce")" 6
 [ -s "$_cce" ] && ng "★playbook[c-cpp]: 走査が標準エラーに出力した（$(head -c 300 "$_cce")）" || ok "playbook[c-cpp]: 走査が標準エラーを出さない"

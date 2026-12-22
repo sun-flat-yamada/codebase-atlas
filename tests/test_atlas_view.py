@@ -7,6 +7,7 @@ pp-trace の代わりに、決まった出力と終了コードを返す偽物�
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import shlex
@@ -104,6 +105,26 @@ class FakeCase(unittest.TestCase):
         self.assertNotIn("bad.c", {r["path"] for r in result["skipped"]})
         self.assertEqual(result["unbuilt"], ["lone.c"])  # 失敗した翻訳単位のファイルは「ビルドに入らない」とも言わない
 
+    def test_header_shared_with_a_failed_unit_is_unknown(self):
+        """失敗した翻訳単位も読んだヘッダは、成功した翻訳単位だけの結果で「通らない」と言わない（#168）。"""
+        plan = dict(self.PLAN, **{"bad.c": {"exit": 1, "enter": ["$S/h.h"], "ranges": []}})
+        result = self.run_build(plan)
+        self.assertEqual(result["unknown"]["files"], ["bad.c", "h.h"])
+        self.assertNotIn("h.h", {r["path"] for r in result["skipped"]})
+        self.assertNotIn("h.h", result["variance"])
+        out = self.root / "views"
+        atlas_view.write(out / "cfg", result, self.src, materialize=True)
+        self.assertEqual((out / "cfg" / "view" / "h.h").read_bytes(), (self.src / "h.h").read_bytes())
+        self.assertEqual(atlas_view.never_built(atlas_view.presence(out, ["cfg"])), [("a.c", 5, 5)])
+
+    def test_headers_a_failed_unit_did_not_reach_are_unknown(self):
+        """途中で止まった翻訳単位が読むはずだったヘッダも、#include をたどって UNKNOWN にする（#168）。"""
+        (self.src / "bad.c").write_text('#include "gen.h"\n#ifdef USE\n#include "mid.h"\n#endif\n', encoding="utf-8")
+        (self.src / "mid.h").write_text('#include "h.h"\n', encoding="utf-8")
+        result = self.run_build(dict(self.PLAN))
+        self.assertEqual(result["unknown"]["files"], ["bad.c", "h.h", "mid.h"])
+        self.assertNotIn("h.h", {r["path"] for r in result["skipped"]})
+
     def test_header_read_twice_in_one_unit(self):
         plan = dict(self.PLAN)
         # h.h を 2 回読み、2 回目だけ 2 行目が通らない: この翻訳単位でも 2 行目は通る
@@ -160,6 +181,15 @@ class PureTest(unittest.TestCase):
     def test_directive_lines_with_continuation(self):
         lines = ["#define A \\", "  1", "int x;", "  #  if B", "#endif"]
         self.assertEqual(atlas_view.directive_lines(lines), {1, 2, 4, 5})
+
+    def test_blank_lines_keep_the_bytes_and_split_only_on_newlines(self):
+        data = "a\x0cb\r\n接続\nc".encode("cp932")
+        self.assertEqual(atlas_view.blank_lines(data, {1}), "\n接続\nc".encode("cp932"))
+        self.assertEqual(atlas_view.blank_lines(data, {2, 3}), b"a\x0cb\r\n\n")
+        for codec, bom in (("utf-16-le", codecs.BOM_UTF16_LE), ("utf-16-be", codecs.BOM_UTF16_BE)):
+            wide = bom + "a\n\u0a0d\u0d0a\nb\n".encode(codec)
+            got = atlas_view.blank_lines(wide, {2})
+            self.assertEqual(got, bom + "a\n\nb\n".encode(codec))
 
     def test_to_ranges(self):
         self.assertEqual(atlas_view.to_ranges({5, 1, 2, 3, 7}), [[1, 3], [5, 5], [7, 7]])
