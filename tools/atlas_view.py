@@ -32,12 +32,14 @@ import re
 import shlex
 import subprocess
 import sys
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import atlas_tsconst  # noqa: E402
 import atlas_unit  # noqa: E402
+import atlas_units  # noqa: E402
 
 PP_TRACE_ENV = "ATLAS_PP_TRACE"
 SOURCE_EXTS = frozenset(".c .cc .cpp .cxx .c++ .m .mm .h .hh .hpp .hxx .h++ .inl .ipp .tcc".split())
@@ -148,8 +150,7 @@ def build(entries: list[dict], source: Path, jobs: int = 0, exclude: Path | None
 
     def lines_of(rel: str) -> list[str]:
         if rel not in line_cache:
-            data = (root / rel).read_bytes()
-            line_cache[rel] = data.decode("utf-8", "replace").splitlines()
+            line_cache[rel] = atlas_unit.inspect_source((root / rel).read_bytes()).lines  # 行の分け方をそろえる（#85）
         return line_cache[rel]
 
     for r in sorted(results, key=lambda x: x["tu"]):
@@ -179,7 +180,12 @@ def build(entries: list[dict], source: Path, jobs: int = 0, exclude: Path | None
                 if c >= entered.get(rel, 1):
                     counts[n] = counts.get(n, 0) + 1
     skipped, variance = [], {}
-    for rel in sorted(skip_count):
+    # 失敗した翻訳単位は途中で止まるので、読むはずだったファイルも #include をたどって足す（#if は見ない＝多めに見る）
+    if seen_failed:
+        seen_failed |= include_closure(root, seen_failed, lines_of)
+    # 失敗した翻訳単位も読んだファイルは、その翻訳単位で通ったかが分からない。成功した翻訳単位だけの結果で
+    # 「通らない」と言わず、UNKNOWN にする（GP-5。#168）
+    for rel in sorted(set(skip_count) - seen_failed):
         always = {n for n, c in skip_count[rel].items() if c >= seen_ok.get(rel, 1)}
         some = set(skip_count[rel]) - always
         skipped += [{"path": rel, "start": a, "end": b} for a, b in to_ranges(always)]
@@ -197,11 +203,27 @@ def build(entries: list[dict], source: Path, jobs: int = 0, exclude: Path | None
     return {
         "skipped": skipped,
         "variance": variance,
-        "unknown": {"tus": unknown, "files": sorted(seen_failed - built)},
+        "unknown": {"tus": unknown, "files": sorted(seen_failed)},
         "unbuilt": [p for p in all_sources if p not in built and p not in seen_failed],
         "built": sorted(built),
         "translation_units": len(results),
     }
+
+
+def include_closure(root: Path, starts: set[str], lines_of: Callable[[str], list[str]]) -> set[str]:
+    """starts から #include の字句で届く、断面の中のファイル（候補が複数の名前は、すべて入れる）。"""
+    files = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+    by_name: dict[str, list[str]] = {}
+    for f in files:
+        by_name.setdefault(f.rsplit("/", 1)[-1], []).append(f)
+    seen, work = set(starts & files), sorted(starts & files)
+    while work:
+        here = work.pop()
+        found, unclear = atlas_units.resolve_includes(here, lines_of(here), files, by_name)
+        found = found | {f for name in unclear for f in by_name.get(name.rsplit("/", 1)[-1], [])}
+        work += sorted(found - seen)
+        seen |= found
+    return seen
 
 
 def write(out: Path, result: dict, source: Path, materialize: bool) -> None:
@@ -226,10 +248,10 @@ def write(out: Path, result: dict, source: Path, materialize: bool) -> None:
         for rel, blank in sorted(by_path.items()):
             dest = out / "view" / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(blank_lines((source / rel).read_bytes(), blank))
+            dest.write_bytes(blank_lines((source / rel).read_bytes(), blank, rel))
 
 
-def blank_lines(data: bytes, blank: set[int]) -> bytes:
+def blank_lines(data: bytes, blank: set[int], rel: str | None = None) -> bytes:
     """blank の行（1 始まり）を空にした中身。行は改行だけで分け、残す行はバイト列のまま写す（#85・#168）。
 
     文字列に直して書くと、UTF-8 でない行が壊れ、断面と合わないビューになる。
@@ -241,7 +263,8 @@ def blank_lines(data: bytes, blank: set[int]) -> bytes:
         if data.startswith(bom):
             codec, unit = name, 4
     if not codec:
-        enc = atlas_unit.inspect_source(data).encoding.lower().replace("_", "-")
+        # encoding には読み方の印が付く（"bom:utf-16-le"・"map:utf-16"）
+        enc = atlas_unit.inspect_source(data, rel=rel).encoding.rpartition(":")[2].lower().replace("_", "-")
         if enc.startswith("utf-16"):
             codec, unit = "utf-16-be" if enc.endswith("be") or data.startswith(codecs.BOM_UTF16_BE) else "utf-16-le", 2
     newline = "\n".encode(codec) if codec else b"\n"

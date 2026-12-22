@@ -84,7 +84,9 @@ flowchart TB
    ヘッダの中の範囲も、そのヘッダのパスと行で出てくる。生成ヘッダ（CMake の生成ターゲット・Kconfig の `make prepare` で
    作るもの）は先に作っておく。
    - **確定できない翻訳単位は使わない（fail-closed）。** 終了コードが 0 でない翻訳単位（`#include` の解決に 1 件でも
-     失敗したものを含む）の結果は捨て、`unknown.json` に理由を書く。それらからしか見えなかったファイルは UNKNOWN（`GP-5`）で、
+     失敗したものを含む）の結果は捨て、`unknown.json` に理由を書く。それらが読んだファイルと、`#include` の字句で届くファイル（途中で止まって
+     読めなかったもの）は、成功した翻訳単位からも見える
+     共有ヘッダを含めて UNKNOWN（`GP-5`。失敗した翻訳単位で通る行を「通らない」と言わないため。#168）で、
      空白にもしないし「ビルドに入らない」ともしない。生成ヘッダが無いまま空白にすると、本当は動くコードが消えるため。
    - **ディレクティブの行は残す。** pp-trace の範囲は両端の `#elif`・`#else`・`#endif` の行を含むが、ディレクティブの行
      （`\` で続く行を含む）は通らない行に数えない。
@@ -175,19 +177,21 @@ python3 tools/atlas_view.py presence --out views --configs pro lite > 00-setup/p
 | Vite | `define: { ... }` のオブジェクトのリテラル | `values`（文字列の値はコードとして読む。`'"pro"'` は文字列 pro） |
 | webpack | `new DefinePlugin({ ... })` | `values` |
 | Bun | `package.json` の `scripts` のコマンドの `--define K=V` | `values` |
-| Angular | `angular.json` の `fileReplacements` と、差し替え先の `export const X = { ... }` | `imports`（`import { X } from` で結び付いたファイルだけに効く） |
+| Angular | `angular.json` の `fileReplacements` と、差し替え先の `export const X = { ... }` | `imports`（`import { X } from` と `import { X as Y } from` で結び付いたファイルだけに効く。`import * as N` の `N.X` は決めない＝UNKNOWN） |
 | 手で渡す | `--define K=V` | `values` |
 
 決め方の決まり:
 
 - 決めるのは**リテラルの比較と真偽だけ**（`||`・`??`・`&&`・`!`・`typeof`・`===`・`!==`・`==`・`!=`・大小比較）。
   値が式で書かれた定数は表の `unknown` に入れ、その定数に左右される条件は決めない。
-- 定数に左右されるのに決められない条件（`unknown` の定数・同じ名前のローカルの宣言・扱わない書き方・型の変換を伴う比較・
-  波括弧の無い枝）があるファイルは、その構成では `unknown.json` の `files` に入る（`GP-5`。fail-closed）。
+- 定数に左右されるのに決められない条件（`unknown` の定数・同じ名前のローカルの宣言や引数・扱わない書き方・型の変換を伴う比較・
+  次の行へ続く波括弧の無い枝）があるファイルは、その構成では `unknown.json` の `files` に入る（`GP-5`。fail-closed）。
   理由は `unknown.json` の `conditions` に行つきで残る。
 - 定数に関係しない条件（`user.admin` など実行時の値）は、どちらの枝も残す。`実行時の値 && 偽` のように定数だけで決まるものは決める。
 - 空白にするのは**波括弧の中の行だけ**で、`if` の行・`} else {` の行・閉じ括弧の行は残す（ディレクティブの行と同じ扱い）。
   三項演算子・JSX の `&&` による出し分けは空白にしない（言わないだけで、誤った主張はしない）。
+  `if (偽) f();` のように 1 行に収まる枝も、空白にする行が無いので言わない。
+- `.tsx`・`.jsx`・`.js`・`.mjs`・`.cjs` は JSX として字句にする（地の文のアポストロフィや閉じタグを文字列・正規表現と読まない。#179）。
 - 定数の名前が出てこないファイルは字句にしない。`node_modules`・`dist` などの生成物の置き場と `*.d.ts` は見ない。
 
 

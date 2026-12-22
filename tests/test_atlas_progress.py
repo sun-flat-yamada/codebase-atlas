@@ -252,8 +252,8 @@ class EvidenceHashTest(unittest.TestCase):
     def test_ids_do_not_enter_the_hash_and_old_records_still_match(self):
         self.assertEqual(self.digest("F-a-1"), self.digest("F-a-2"))
         self.assertNotEqual(self.digest("F-a-1"), self.digest("F-a-1", lines=["int f(void) {", "  return 2;", "}"]))
-        now = {"evidence_hash": self.digest("F-a-1"), "evidence_hash_legacy": self.digest("F-a-1", legacy=True)}
-        self.assertFalse(atlas_review.evidence_changed(self.digest("F-a-1", legacy=True), now))
+        now = {"evidence_hash": self.digest("F-a-1"), "evidence_hash_legacy": [self.digest("F-a-1", legacy="ids")]}
+        self.assertFalse(atlas_review.evidence_changed(self.digest("F-a-1", legacy="ids"), now))
         self.assertFalse(atlas_review.evidence_changed(now["evidence_hash"], now))
         self.assertTrue(atlas_review.evidence_changed("sha256:" + "0" * 64, now))
 

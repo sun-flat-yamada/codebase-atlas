@@ -162,6 +162,8 @@ class InputError(Exception):
 # 解析対象のリポジトリで git を動かすときの守り（#65）。解析対象の設定やフック（husky の core.hooksPath など）に
 # 書かれたコマンドを、調査ランナーのコミットや差分のたびに走らせない。
 GIT = ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false"]
+# 非 ASCII のパスを \346\227... と書かせない。差分の a/・b/ は利用者の設定によらず付ける（#166）
+GIT += ["-c", "core.quotepath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false"]
 # 差分を出すコマンドでは、解析対象の diff.external・diff.*.textconv を動かさない（差分の中身も変わってしまう。#160）。
 # filter.*.clean／smudge（git-lfs など）は止めない: 作業ツリーのファイルは利用者のもので、止めると、変えていない
 # ファイルが変更ありに見えたり、ブランチを切り替えたときに中身がポインタに置き換わったりする。断面の写しは
@@ -1935,11 +1937,21 @@ def unit_current(repo: Path, cfg: dict[str, str], commit: str) -> dict[str, dict
     read = source_reader(cfg)
     symbols = symbol_table()
     with_definitions = cfg.get("ATLAS_HASH_DEFINITIONS", "off") == "on"
+    source = Path(native_path(cfg["SOURCE_PATH"]))
+
+    def tree(at: str) -> list[str]:
+        return [rel for mode, _, rel in tree_entries(source, at) if mode in ("100644", "100755")]
+
     out = {}
+    cache: dict = {}
     for u in review_units(repo):
         fs, versions = unit_facts(repo, u["id"], facts, items)
-        digest = atlas_review.evidence_hash(fs, read, commit, symbols, with_definitions)[0]
-        old = atlas_review.evidence_hash(fs, read, commit, symbols, with_definitions, legacy=True)[0]
+
+        def measure(legacy: str = "") -> str:
+            args = (fs, read, commit, symbols, with_definitions)  # noqa: B023
+            return atlas_review.evidence_hash(*args, legacy=legacy, tree=tree, cache=cache)[0]
+
+        digest, old = measure(), [measure(form) for form in atlas_review.LEGACY_FORMS]
         out[u["id"]] = {"evidence_hash": digest, "evidence_hash_legacy": old, "item_versions": versions}
     return out
 

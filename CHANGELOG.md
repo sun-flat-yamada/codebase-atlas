@@ -191,6 +191,23 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Evidence, configuration view and Playbook fixes from the re-check of merged changes (#181):
+  - Evidence hashes (#158): comments on preprocessor lines, `#` comments without a space before them (Python, CMake, GN) and
+    ranges that start inside a block comment no longer change the hash; `//` inside macro strings does. Reviews recorded
+    with the old hashes stay valid.
+  - With `ATLAS_HASH_DEFINITIONS=on`, definitions are also found in multi-level and `-I` headers, in types with the brace on the
+    next line, `using`, and TypeScript `interface` / `type` (#177). Confirmed units that refer to a macro or type go stale once at
+    the next audit.
+  - A definition that became shorter at the end of a file is reported as changed, not gone (#167).
+  - `review map` reads paths with spaces, quotes and non-ASCII characters, and reports both reasons for a file that was renamed
+    and edited (#166).
+  - A header that a failed translation unit reads, or would have read through `#include`, is UNKNOWN even when another unit
+    read it, and blanking keeps the bytes of non-UTF-8 files, including UTF-16 with a BOM (#168).
+  - TypeScript views (#179): JSX text no longer breaks the tokenizer, renamed imports are followed, namespace imports,
+    constants shadowed by a parameter or local, and brace-less branches that span lines are UNKNOWN, and files without
+    dead lines are part of the materialized view.
+  - C / C++ Playbook (#180): function templates and headers installed through `${CMAKE_CURRENT_SOURCE_DIR}` count as public API;
+    headers behind variables that cannot be expanded are listed on stderr.
 - Gate and ledger fixes from the re-check of merged changes (#181):
   - A unit finished in an earlier run counts as unfinished once the code or view it reads has changed (#172): `units
     pending`, `resume`, the worklist and the finish gate now share one answer, and `plan measure` uses the latest state (#155).

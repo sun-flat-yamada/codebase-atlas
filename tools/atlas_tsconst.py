@@ -23,7 +23,8 @@ Angular の `environment.*.ts` の差し替え）で、構成ごとに通らな�
   定数に関係しない条件（実行時の値だけの条件）は、通る・通らないを言わない（どちらの枝も残す）。
 - **空白にするのは波括弧の中の行だけ。** `if` の行・`} else {` の行・閉じ括弧の行は残す
   （C・C++ のディレクティブの行と同じ）。
-  三項演算子・`&&` による JSX の出し分け・波括弧の無い枝は空白にしない（波括弧の無い枝が決まるときは UNKNOWN）。
+  三項演算子・`&&` による JSX の出し分け・波括弧の無い枝は空白にしない（通らない枝が `if` と別の行にかかるときと、
+  else を持つときは UNKNOWN。`if (X) f();` のように 1 行に収まる枝は、`if` の行として残すだけで UNKNOWN にしない）。
 """
 
 from __future__ import annotations
@@ -34,6 +35,9 @@ import re
 import shlex
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import atlas_unit  # noqa: E402
 
 TS_EXTS = frozenset(".ts .tsx .mts .cts .js .jsx .mjs .cjs".split())
 SKIP_DIRS = frozenset("node_modules .git dist build out .angular coverage".split())
@@ -59,15 +63,26 @@ class TsError(Exception):
 # ---- 字句 ----------------------------------------------------------------------------------------
 
 
-def tokenize(text: str) -> list[tuple[str, str, int]]:
+JSX_EXTS = frozenset(".tsx .jsx .js .mjs .cjs".split())  # .ts では <T>x は型の変換で、JSX は書けない
+# 総称の型の引数（<T,>・<T extends U>・<T = any>・<const T,>）は要素ではない。<T>( は下の is_generic で見分ける
+JSX_START_RE = re.compile(r"<(?:>|(?!const\s)[A-Za-z_$][\w$.:-]*(?!\s*[,=]|\s+extends\b)(?=[\s/>]))")
+GENERIC_RE = re.compile(r"<([A-Za-z_$][\w$]*)>\s*\(")
+JSX_NAME_RE = re.compile(r"[A-Za-z_$][\w$.:-]*")
+JSX_CLOSE_RE = re.compile(r"</\s*(?:[A-Za-z_$][\w$.:-]*)?\s*>")
+
+
+def tokenize(text: str, jsx: bool = False) -> list[tuple[str, str, int]]:
     """(種類, 文字列, 行) の列。種類は id・num・str・tmpl・re・p（記号）。コメントは捨てる。
 
     テンプレートリテラルの `${ ... }` の中も字句にする（`${` は `{` として括弧の対応に入る）。
     閉じない文字列・コメントは TsError（決められないファイルとして UNKNOWN にする）。
+    jsx: JSX の要素を読む。地の文と属性の文字列は捨て、`{ ... }` の中だけを字句にする（#179）。
     """
     out: list[tuple[str, str, int]] = []
     i, line, n = 0, 1, len(text)
     tmpl_depth: list[int] = []  # `${` を開いた時点の波括弧の深さ
+    # JSX の入れ子: ("tag", 0)＝開始タグの中・("body", 0)＝要素の中身・("expr", 深さ)＝ { ... } の中（深さは開いた時点）
+    elements: list[tuple[str, int]] = []
     depth = 0
 
     def prev_allows_regex() -> bool:
@@ -101,6 +116,67 @@ def tokenize(text: str) -> list[tuple[str, str, int]]:
         if c == "\n":
             line += 1
             i += 1
+            continue
+        where = elements[-1][0] if elements else ""
+        if where in ("tag", "body"):
+            if c == "{":
+                elements.append(("expr", depth))
+                depth += 1
+                out.append(("p", "{", line))
+                i += 1
+            elif where == "body":
+                if m := JSX_CLOSE_RE.match(text, i):
+                    line += m.group().count("\n")
+                    i = m.end()
+                    elements.pop()
+                    out.append(("str", "</jsx>", line))
+                elif c == "<":
+                    fragment = text.startswith("<>", i)
+                    m = JSX_NAME_RE.match(text, i + 1)
+                    if not fragment and not m:
+                        raise TsError(f"{line} 行目: JSX のタグが読めません")
+                    elements.append(("body" if fragment else "tag", 0))
+                    i = i + 2 if fragment else m.end()
+                else:
+                    i += 1  # 地の文（' や // も文字のまま）
+            elif text.startswith("/>", i):
+                elements.pop()
+                out.append(("str", "</jsx>", line))
+                i += 2
+            elif c == ">":
+                elements[-1] = ("body", 0)
+                i += 1
+            elif c in "'\"":
+                j = text.find(c, i + 1)  # JSX の属性の文字列には \ のエスケープが無く、改行も書ける
+                if j < 0:
+                    raise TsError(f"{line} 行目: 文字列が閉じていません")
+                line += text.count("\n", i, j)
+                i = j + 1
+            elif text.startswith("/*", i) and (j := text.find("*/", i + 2)) >= 0:
+                line += text.count("\n", i, j)
+                i = j + 2
+            elif text.startswith("//", i):
+                j = text.find("\n", i)
+                i = n if j < 0 else j
+            elif m := JSX_NAME_RE.match(text, i):
+                i = m.end()
+            elif c in " \t\r=":
+                i += 1
+            else:
+                raise TsError(f"{line} 行目: JSX のタグが読めません")
+            continue
+        if where == "expr" and c == "}" and depth - 1 == elements[-1][1]:
+            elements.pop()
+            depth -= 1
+            out.append(("p", "}", line))
+            i += 1
+            continue
+        generic = GENERIC_RE.match(text, i) if jsx and c == "<" else None
+        is_generic = generic and not re.search(rf"</\s*{re.escape(generic.group(1))}\s*>", text[i:])
+        if jsx and c == "<" and not is_generic and prev_allows_regex() and (m := JSX_START_RE.match(text, i)):
+            out.append(("str", "<jsx>", line))
+            elements.append(("body" if m.group() == "<>" else "tag", 0))
+            i = m.end()
             continue
         if c in " \t\r\f\v\ufeff":
             i += 1
@@ -204,6 +280,8 @@ def tokenize(text: str) -> list[tuple[str, str, int]]:
                 i = j
                 continue
             raise TsError(f"{line} 行目: 字句にできない文字 {c!r}")
+    if elements:
+        raise TsError(f"{line} 行目: JSX の要素が閉じていません")
     return out
 
 
@@ -507,6 +585,7 @@ class FileScope:
         self.bound: dict[str, dict] = {}  # import の名前 → 表の imports の項目
         self.near_miss: set[str] = set()  # 同じ名前を別の場所から import している
         self.local: set[str] = set()
+        self.shadowed = shadowing_names(tokens)  # import した名前や定数と同じ名前を、ファイルのどこかで宣言し直している
         imports = defines.get("imports", [])
         here = Path(rel).parent
         for k, (kind, val, _) in enumerate(tokens):
@@ -514,27 +593,36 @@ class FileScope:
                 if not (k > 0 and tokens[k - 1][1] == "declare"):
                     self.local.add(tokens[k + 1][1])
             if (kind, val) == ("id", "import") and k + 1 < len(tokens) and tokens[k + 1][1] not in (".", "("):
-                names, j = [], k + 1
+                names, j = [], k + 1  # (元の名前, このファイルでの名前)
                 while j < len(tokens) and tokens[j][1] != "from" and tokens[j][1] != ";":
                     t = tokens[j]
-                    if t[0] == "id" and t[1] not in ("type", "as", "import") and tokens[j + 1][1] != "as":
-                        names.append(t[1])
+                    if t[1] == "*" and [x[1] for x in tokens[j + 1 : j + 2]] == ["as"] and j + 2 < len(tokens):
+                        names.append(("*", tokens[j + 2][1]))  # import * as ns
+                        j += 2
+                    elif t[0] == "id" and [x[1] for x in tokens[j + 1 : j + 2]] == ["as"] and j + 2 < len(tokens):
+                        names.append((t[1], tokens[j + 2][1]))
+                        j += 2
+                    elif t[0] == "id" and t[1] not in ("type", "import"):
+                        names.append((t[1], t[1]))
                     j += 1
                 if j + 1 < len(tokens) and tokens[j][1] == "from" and tokens[j + 1][0] == "str":
                     spec = tokens[j + 1][1]
                     target = strip_ext(normalize(here / spec)) if spec.startswith(".") else None
-                    for name in names:
+                    for origin, name in names:
                         self.local.add(name)
                         for entry in imports:
-                            if entry["name"] != name:
+                            if origin not in (entry["name"], "*"):
                                 continue
-                            if target == entry["from"] or (target and target + "/index" == entry["from"]):
+                            exact = target == entry["from"] or (target and target + "/index" == entry["from"])
+                            if exact and origin != "*":
                                 self.bound[name] = entry
-                            elif spec.rsplit("/", 1)[-1] == entry["from"].rsplit("/", 1)[-1]:
-                                self.near_miss.add(name)
+                            elif exact or spec.rsplit("/", 1)[-1] == entry["from"].rsplit("/", 1)[-1]:
+                                self.near_miss.add(name)  # import * は、どの名前を使うかまでは追わない
 
     def lookup(self, path: list[str]) -> Val:
         root, key = path[0], ".".join(path)
+        if root in self.shadowed and (root in self.bound or root in self.roots):
+            return ("u", f"{root} と同じ名前のローカルの宣言がある")
         if root in self.bound:
             entry = self.bound[root]
             rest = ".".join(path[1:])
@@ -577,6 +665,52 @@ class FileScope:
             if prefixes & (set(self.values) | self.unknown):
                 return True
         return False
+
+
+def shadowing_names(tokens: list[tuple[str, str, int]]) -> set[str]:
+    """変数・関数・クラスの宣言と、関数の引数の名前（分割代入を含む）。範囲は見ず、ファイルのどこかにあれば数える。
+
+    引数の一覧は、`=>`・`{`・`:`（戻り値の型）の前の ( ) とみる。確かでないものは多めに数える（UNKNOWN に倒す）。
+    """
+    pairs = match_brackets(tokens)
+    out: set[str] = set()
+
+    def bound_in(a: int, b: int) -> None:
+        """a〜b の字句のうち、名前を付ける位置にある名前。"""
+        for k in range(a, b):
+            kind, val, _ = tokens[k]
+            after = tokens[k + 1][1] if k + 1 < len(tokens) else ""
+            if kind == "id" and after in (",", ")", ":", "=", "?", "}", "]") and tokens[k - 1][1] not in (".", "?."):
+                out.add(val)
+
+    for k, (kind, val, _) in enumerate(tokens):
+        after = tokens[k + 1][1] if k + 1 < len(tokens) else ""
+        if kind == "id" and after == "=>":
+            out.add(val)
+        if kind == "id" and val in DECL_WORDS and k + 1 < len(tokens) and (k == 0 or tokens[k - 1][1] != "declare"):
+            if tokens[k + 1][0] == "id":
+                out.add(after)
+            if val not in ("const", "let", "var"):
+                continue
+            j = k + 1
+            if after in ("{", "["):
+                bound_in(j, pairs[j] + 1)
+            while j < len(tokens):  # const a = 1, b = 2 の 2 つ目以降
+                here = tokens[j]
+                if here[0] == "p" and here[1] in (";", ")", "]", "}") or (here[0] == "id" and here[1] in DECL_WORDS):
+                    break
+                if here[1] == "," and j + 1 < len(tokens):
+                    if tokens[j + 1][0] == "id":
+                        out.add(tokens[j + 1][1])
+                    elif tokens[j + 1][1] in ("{", "["):
+                        bound_in(j + 1, pairs[j + 1] + 1)
+                j = pairs.get(j, j) + 1
+        if (kind, val) == ("p", "("):
+            follow = tokens[pairs[k] + 1][1] if pairs[k] + 1 < len(tokens) else ""
+            before = tokens[k - 1][1] if k else ""
+            if follow in ("=>", ":") or (follow == "{" and before not in ("if", "while", "for", "switch", "with")):
+                bound_in(k + 1, pairs[k])
+    return out
 
 
 def normalize(p: Path) -> str:
@@ -774,7 +908,7 @@ def evaluate(cond: list[tuple[str, str, int]], scope: FileScope) -> Val:
 
 def analyse_file(rel: str, text: str, defines: dict) -> tuple[set[int], list[dict]]:
     """1 つのファイルの通らない行と、決められなかった条件。字句にできないファイルは TsError。"""
-    tokens = tokenize(text)
+    tokens = tokenize(text, Path(rel).suffix.lower() in JSX_EXTS)
     pairs = match_brackets(tokens)
     scope = FileScope(rel, tokens, defines)
     skipped: set[int] = set()
@@ -811,7 +945,7 @@ def analyse_file(rel: str, text: str, defines: dict) -> tuple[set[int], list[dic
             else:
                 take = truthy(v[1])
                 if not braced:
-                    multi = body < len(tokens) and tokens[body][2] != tokens[at][2]
+                    multi = statement_end_line(tokens, body) != tokens[at][2]
                     if not take and multi or (take and has_else(tokens, body)):
                         undecided.append({"path": rel, "line": tokens[at][2], "reason": "波括弧の無い枝"})
                     break
@@ -833,6 +967,25 @@ def analyse_file(rel: str, text: str, defines: dict) -> tuple[set[int], list[dic
                     undecided.append({"path": rel, "line": tokens[after][2], "reason": "波括弧の無い枝"})
             break
     return skipped, undecided
+
+
+def statement_end_line(tokens: list[tuple[str, str, int]], start: int) -> int:
+    """波括弧の無い枝の終わりの行（; か、外側の閉じ括弧か、; を省いた文の行の終わりまで）。"""
+    depth, prev = 0, None
+    nested = start < len(tokens) and tokens[start][1] in ("if", "for", "while", "do", "switch", "try")
+    for kind, v, line in tokens[start:]:
+        if prev and not nested and depth == 0 and line > prev[2] + prev[1].count("\n"):
+            goes_on = prev[0] == "p" and prev[1] not in (")", "]", "}", "++", "--")
+            joins = kind == "tmpl" or v in ("in", "instanceof", "as") or (kind == "p" and v not in ("{", "}", "!", "~"))
+            if not goes_on and not (joins and v not in ("++", "--")):
+                return prev[2] + prev[1].count("\n")
+        prev = (kind, v, line)
+        if kind != "p":
+            continue
+        depth += (v in ("(", "[", "{")) - (v in (")", "]", "}"))
+        if depth < 0 or (v == ";" and depth == 0):
+            return line
+    return tokens[-1][2]
 
 
 def has_else(tokens: list[tuple[str, str, int]], start: int) -> bool:
@@ -864,14 +1017,15 @@ def source_files(root: Path, exclude: Path | None) -> list[str]:
     out = []
     for p in sorted(root.rglob("*")):
         rel = p.relative_to(root)
-        if not p.is_file() or p.suffix.lower() not in TS_EXTS or p.name.endswith(".d.ts"):
-            continue
-        if any(part in SKIP_DIRS for part in rel.parts[:-1]):
-            continue
-        if exclude is not None and p.resolve().is_relative_to(exclude):
-            continue
-        out.append(rel.as_posix())
+        if p.suffix.lower() in TS_EXTS and not p.name.endswith(".d.ts") and in_scope(p, root, exclude):
+            out.append(rel.as_posix())
     return out
+
+
+def in_scope(p: Path, root: Path, exclude: Path | None) -> bool:
+    if not p.is_file() or any(part in SKIP_DIRS for part in p.relative_to(root).parts[:-1]):
+        return False
+    return exclude is None or not p.resolve().is_relative_to(exclude)
 
 
 def build(source: Path, defines: dict, exclude: Path | None = None) -> dict:
@@ -882,8 +1036,9 @@ def build(source: Path, defines: dict, exclude: Path | None = None) -> dict:
     words |= {e["name"] for e in defines.get("imports", [])}
     skipped, failed, conditions = [], [], []
     files = source_files(root, outside)
+    types = [p.relative_to(root).as_posix() for p in sorted(root.rglob("*.d.ts")) if in_scope(p, root, outside)]
     for rel in files:
-        text = (root / rel).read_bytes().decode("utf-8", "replace")
+        text = "\n".join(atlas_unit.inspect_source((root / rel).read_bytes()).lines)
         if not any(re.search(rf"(?<![\w$]){re.escape(w)}(?![\w$])", text) for w in words):
             continue  # 定数の名前が出てこないファイルは字句にしない（JSX の地の文で止まらないように）
         try:
@@ -901,6 +1056,7 @@ def build(source: Path, defines: dict, exclude: Path | None = None) -> dict:
         "variance": {},
         "unknown": {"tus": failed, "files": sorted(f["tu"] for f in failed), "conditions": conditions},
         "unbuilt": [],
+        "built": sorted({*files, *types}),  # 構成ビューに写すファイル（通らない行の無いものも。#179）
         "translation_units": len(files),
     }
 

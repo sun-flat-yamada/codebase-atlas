@@ -228,6 +228,11 @@ class BuildTest(Case):
             atlas_view.write(out / name, self.build(name), self.src, materialize=(name == "pro"))
         view = (out / "pro" / "view" / "src" / "main.ts").read_text(encoding="utf-8").splitlines()
         self.assertEqual(view[6:9], ["  } else {", "", "  }"])  # 行番号は変えない
+        copied = {
+            p.relative_to(out / "pro" / "view").as_posix() for p in (out / "pro" / "view").rglob("*") if p.is_file()
+        }
+        self.assertEqual(copied, set(self.build("pro")["built"]))  # 通らない行の無いファイルも写す（#179）
+        self.assertGreater(len(copied), 1)
         table = atlas_view.presence(out, ["pro", "lite"])
         self.assertEqual(
             table["files"]["src/main.ts"],
@@ -274,6 +279,78 @@ class UndecidedTest(unittest.TestCase):
         _, undecided = self.run_one("if (FLAG)\n  a();\n")
         self.assertEqual(undecided[0]["reason"], "波括弧の無い枝")
         self.assertEqual(self.run_one("if (FLAG) a();\n"), (set(), []))  # 1 行の枝: 空白にする行が無い
+        _, undecided = self.run_one("if (FLAG) a(\n  1,\n);\n")  # if の行から始まって次の行へ続く枝（#179）
+        self.assertEqual(undecided[0]["reason"], "波括弧の無い枝")
+
+    def test_one_line_branches_without_semicolons(self):
+        """; を書かないコードでも、1 行の枝でファイルごと UNKNOWN にしない（#179）。"""
+        for line in ("if (FLAG) go()", "if (FLAG) return", "if (FLAG) x = `a`"):
+            with self.subTest(line=line):
+                got = self.run_one(f"{line}\nif (FLAG) {{\n  dead()\n}}\n")
+                self.assertEqual(got, ({3}, []))
+        for body in ("a\n    .b()", "x =\n  1", "go(\n  1)", "`a\nb`", "if (y)\n  z()"):
+            with self.subTest(body=body):
+                self.assertEqual(len(self.run_one(f"if (FLAG) {body}\nnext()\n")[1]), 1)
+
+    def test_generics_in_tsx_are_not_elements(self):
+        for line in (
+            "type F = <T>(x: T) => T;",
+            "interface P { on: <T>(v: T) => void }",
+            "const f = <const T,>(x: T) => x;",
+            "const g = <T = any,>(x: T) => x;",
+            "const h = <b>(hello)</b>;",
+            "const k = <A // it's a note\n  b />;",
+        ):
+            with self.subTest(line=line):
+                n = line.count("\n")
+                got = atlas_tsconst.analyse_file("x.tsx", f"{line}\nif (FLAG) {{\n  f(1);\n}}\n", self.DEFINES)
+                self.assertEqual(got, ({3 + n}, []))
+
+    def test_jsx_text_is_not_code(self):
+        """JSX の閉じタグ・地の文のアポストロフィ・属性で字句が壊れない（#179）。"""
+        for body in (
+            "return <div>hi</div>;",
+            "return <div>Don't click // now</div>;",
+            'return <A b="it\'s" c={x > 1 ? "a" : `${y}`} {...p}><br/>{/* } */ z}</A>;',
+            "return <><X.Y a-b='1'>{list.map((i) => <li key={i}>{i}'s</li>)}</X.Y></>;",
+        ):
+            with self.subTest(body=body):
+                text = f"if (FLAG) {{\n  {body}\n}} else {{\n  b();\n}}\n"
+                self.assertEqual(atlas_tsconst.analyse_file("x.tsx", text, self.DEFINES), ({2}, []))
+        inner = "const a = <div>{(() => {\n  if (FLAG) {\n    x();\n  }\n})()}</div>;\n"
+        self.assertEqual(atlas_tsconst.analyse_file("x.tsx", inner, self.DEFINES), ({3}, []))
+        compare = "if (FLAG) {\n  a < b; c = d / e / f;\n}\n"
+        self.assertEqual(atlas_tsconst.analyse_file("x.jsx", compare, self.DEFINES), ({2}, []))
+        generic = "const f = <T,>(x: T) => x;\nif (FLAG) {\n  f(1);\n}\n"
+        self.assertEqual(atlas_tsconst.analyse_file("x.tsx", generic, self.DEFINES), ({3}, []))
+        with self.assertRaises(atlas_tsconst.TsError):
+            atlas_tsconst.analyse_file("x.tsx", "const a = <div>;\n", self.DEFINES)
+
+    def test_renamed_and_namespace_imports(self):
+        entry = {"name": "environment", "from": "src/env/environment", "values": {"production": True}, "unknown": []}
+        table = {"values": {}, "unknown": [], "imports": [entry]}
+        body = "if (!env.production) {\n  a();\n}\n"
+        text = "import { environment as env } from '../env/environment';\n" + body
+        self.assertEqual(atlas_tsconst.analyse_file("src/app/x.ts", text, table), ({3}, []))
+        for shadow in (
+            "function boot(env: Env) {}",
+            "const f = (env) => env;",
+            "const g = env => env;",
+            "const env = load();",
+            "let a = 1, env = 2;",
+            "const { env } = this;",
+            "class A { boot({ env }: B): void {} }",
+            "try { x(); } catch (env) { y(); }",
+        ):
+            with self.subTest(shadow=shadow):
+                got = atlas_tsconst.analyse_file("src/app/x.ts", text + shadow + "\n", table)
+                self.assertEqual((got[0], len(got[1])), (set(), 1))
+        used = text + "const u = http(env.url, a ? env.x : 1); if (ok) { z(); }\n"
+        self.assertEqual(atlas_tsconst.analyse_file("src/app/x.ts", used, table), ({3}, []))
+        text = "import * as env from '../env/environment';\nif (env.environment.production) {\n  a();\n}\n"
+        self.assertEqual(len(atlas_tsconst.analyse_file("src/app/x.ts", text, table)[1]), 1)  # 追わない: UNKNOWN
+        for broken in ("import { environment", "import environment", "import { environment as", "import * as"):
+            atlas_tsconst.analyse_file("x.ts", broken.replace("{", ""), table)  # 途中で終わっても落ちない
 
     def test_unsupported_expression_with_a_define(self):
         _, undecided = self.run_one("if (MODE.startsWith('a')) {\n  a();\n}\n")

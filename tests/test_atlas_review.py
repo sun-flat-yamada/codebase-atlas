@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import time
@@ -326,6 +327,13 @@ class SymbolEvidenceTest(unittest.TestCase):
         self.assertEqual((trace[0]["state"], trace[0]["start"], trace[0]["end"]), ("changed", 6, 8))
         self.assertNotEqual(digest, self.run_hash(self.OLD, self.TABLE)[0])
 
+    def test_a_shorter_definition_at_the_end_is_changed_not_gone(self):
+        """ファイルの末尾の定義が短くなっても、記号があれば「変わった」（#167）。"""
+        new = [*self.OLD[:4], "static int helper(void) {", "}"]
+        moved = [dict(self.TABLE[1], **{"def": {"path": "h.c", "line": 5}})]
+        _, trace = self.run_hash(new, moved)
+        self.assertEqual((trace[0]["state"], trace[0]["start"], trace[0]["end"]), ("changed", 5, 6))
+
     def test_removed_symbol_is_gone(self):
         new = self.OLD[:4] + ["#else", "static int helper2(void) {", "  return 3;", "}", "#endif"]
         _, trace = self.run_hash(new, self.TABLE[:1])
@@ -349,11 +357,89 @@ class TokenStyleTest(unittest.TestCase):
         self.assertEqual(self.h(["int x; // one"], "a.cc"), self.h(["int x; /* two */"], "a.cc"))
 
     def test_double_slash_is_code_in_python(self):
-        self.assertEqual(atlas_review.comment_style("tools/x.py"), "hash")
+        self.assertEqual(atlas_review.comment_style("tools/x.py"), "pound")
         self.assertNotEqual(self.h(["x = a // b"], "x.py"), self.h(["x = a // c"], "x.py"))
         self.assertEqual(self.h(["x = 1  # one"], "x.py"), self.h(["x = 1  # two"], "x.py"))
         self.assertNotEqual(self.h(["echo ${#a}"], "run.sh"), self.h(["echo ${#b}"], "run.sh"))
-        self.assertEqual(atlas_review.comment_style("src/CMakeLists.txt"), "hash")
+        self.assertEqual(atlas_review.comment_style("src/CMakeLists.txt"), "cmake")
+
+    def test_comments_on_directives_and_without_a_space(self):
+        """コメントだけの変更でハッシュを変えない。文字列や引数の中の印は消さない（#158）。"""
+        for path, one, two, same in (
+            ("a.c", "#define X 1 // old", "#define X 1 /* new */", True),
+            ("a.c", '#define U "http://a" // x', '#define U "http://b" // x', False),
+            ("a.py", "x = 1#old", "x = 1#new", True),
+            ("a.py", 'x = "a#b"#old', 'x = "a#c"#old', False),
+            ("CMakeLists.txt", "set(A 1)#old", "set(A 1)#new", True),
+            ("run.sh", "echo ${x#a}", "echo ${x#b}", False),  # シェルの # はコメントとは限らない
+            ("a.yaml", "k: a#b", "k: a#c", False),
+        ):
+            with self.subTest(one=one):
+                self.assertEqual(self.h([one], path) == self.h([two], path), same)
+        self.assertNotEqual(self.h(['"""', "a#b", '"""'], "a.py"), self.h(['"""', "a#c", '"""'], "a.py"))
+
+    def test_lines_inside_a_block_comment_are_empty(self):
+        lines = ["/* start", "middle", "end */ int g;", "int f() {}", "#define A /* x", " y */ 2", "int h;"]
+        got = atlas_review.line_tokens(lines, "a.c")
+        self.assertEqual(got, ["", "", "int g ;", "int f ( ) { }", "#define A", "2", "int h ;"])
+
+    def test_multi_line_strings_keep_their_content(self):
+        """複数行の文字列・正規表現・生の文字列の中の印は、コメントではない（#158）。"""
+        for path, text in (
+            ("CMakeLists.txt", 'set(X "\n  https://e/x#one\n")'),
+            ("a.cmake", "set(X [[\nurl#one\n]])"),
+            ("a.nix", "x = ''\n  nix run .#one\n'';"),
+            ("a.tf", "x = <<E\nurl#one\nE"),
+            ("a.ts", "return this.#u.replace(/https?:\\/\\//, 'one')"),
+            ("a.ts", "class A {\n  #accept = `image/*`;\n  f() { return one }\n  /** doc */\n}"),
+            ("a.ts", "const u = `https://a/one`;"),
+            ("a.go", "var u = `\nhttps://a/one\n`"),
+            ("a.kt", 'val u = """\nhttps://a/one\n"""'),
+            ("a.cpp", 'auto s = R"x(\n#foo //one\n)x";'),
+            ("a.rs", "#[derive(One)] // hi\nstruct one;"),
+        ):
+            with self.subTest(text=text):
+                self.assertNotEqual(
+                    self.h(text.split("\n"), path), self.h(text.replace("one", "two").split("\n"), path)
+                )
+        self.assertEqual(self.h(["#[[ a", "b ]] set(A 1)"], "a.cmake"), self.h(["", "set(A 1) # c"], "a.cmake"))
+        self.assertEqual(self.h(["#[derive(A)] // hi"], "a.rs"), self.h(["#[derive(A)]"], "a.rs"))
+        start = time.monotonic()
+        atlas_review.tokens('#define S "' + '\\"' * 40000, "c")
+        self.assertLess(time.monotonic() - start, 5)
+
+    def test_ranges_that_start_inside_a_comment_or_string(self):
+        """範囲がコメントや文字列の途中から始まっても、行のずれを追い、文字列の中身の変化は見つける（#158）。"""
+        files = (
+            ("a.c", ["/* one", " old text", "*/", "int f();"], 2, 4, "same"),
+            ("a.c", ["int x; /* the", "one */", "int y;"], 1, 1, "same"),
+            ("a.py", ['s = """doc', "  one", '"""', "x = 1"], 2, 4, "changed"),
+        )
+        for path, lines, start, end, after in files:
+            with self.subTest(lines=lines):
+
+                def digest(now: list[str], path=path, lines=lines, start=start, end=end) -> tuple[str, str]:
+                    fact = {"id": "F-a-1", "source_commit": "o", "refs": [{"path": path, "start": start, "end": end}]}
+                    value, trace = atlas_review.evidence_hash([fact], lambda c, _p: lines if c == "o" else now, "n")
+                    return value, trace[0]["state"]
+
+                base = digest(lines)[0]
+                self.assertEqual(digest(["", *lines]), (base, "moved"))
+                edited = digest([x.replace("one", "two").replace("old", "new") for x in lines])
+                self.assertEqual(edited[0] == base, after == "same")
+
+    def test_records_made_with_the_old_tokens_still_match(self):
+        lines = ["#define X 1 // note", "int f(void) { return X; }"]
+        facts = [{"id": "F-a-1", "source_commit": "o", "refs": [{"path": "a.c", "start": 1, "end": 2}]}]
+        old = atlas_review.evidence_hash(facts, lambda c, p: lines, "n", legacy="ids")[0]
+        digest = hashlib.sha256("\x1f".join(atlas_review.tokens("\n".join(lines), "c", True)).encode()).hexdigest()
+        row = f"F-a-1\ta.c\t{digest}\t"
+        self.assertEqual(old, "sha256:" + hashlib.sha256(row.encode()).hexdigest())
+        without_id = atlas_review.evidence_hash(facts, lambda c, p: lines, "n", legacy="tokens")[0]
+        self.assertEqual(without_id, "sha256:" + hashlib.sha256(row[len("F-a-1\t") :].encode()).hexdigest())
+        now = {"evidence_hash": "x", "evidence_hash_legacy": [old, without_id]}
+        self.assertFalse(atlas_review.evidence_changed(old, now) or atlas_review.evidence_changed(without_id, now))
+        self.assertIn("#define X 1 // note", atlas_review.tokens(lines[0], "c", True))
 
     def test_unknown_formats_drop_nothing(self):
         self.assertEqual(atlas_review.comment_style("data/a.json"), "plain")
@@ -471,10 +557,107 @@ class DefinitionHashTest(unittest.TestCase):
             atlas_review.include_paths("src/a/x.c", ['#include "../inc/y.h"', "#include <z.h>", '#include "w.h"']),
             ["src/inc/y.h", "src/a/w.h"],
         )
+        for path, text, names in (
+            ("a.h", "struct a\n{\n  int x;\n};\nstruct fwd;\nstruct a make(void) {\n}\nstruct a v = { 1 };", ["a"]),
+            (
+                "a.h",
+                "typedef int my_int;\ntypedef int (*cb_t)(void *p);\ntypedef struct s_ { int y; } s_t, *s_p;",
+                None,
+            ),
+            ("a.hpp", "enum class E : int { A };\nusing V = std::vector<int>;\nusing namespace std;", ["E", "V"]),
+            ("a.hpp", "template <class T> class API Box final : public ns::Base<T> {\n};\nclass Fwd;", ["Box"]),
+            ("a.hpp", "struct __attribute__((packed)) P { int a; };\nstruct alignas(8) Q { int a; };", ["P", "Q"]),
+            (
+                "a.ts",
+                "export interface I<T> extends J {\n  a: T;\n}\ntype U =\n  | A\n  | B\nconst type = 1;",
+                ["I", "U"],
+            ),
+        ):
+            with self.subTest(text=text):
+                got = atlas_review.definitions(text.split("\n"), path)
+                self.assertEqual(sorted(got), sorted(names or ["my_int", "cb_t", "s_", "s_t", "s_p"]))
+        for path, text, names in (
+            (
+                "a.h",
+                "typedef void (WINAPI *CB)(int);\ntypedef int (*arr[3])(void);\ntypedef int F(int *p);",
+                "CB arr F",
+            ),
+            ("a.ts", 'type A = Pick<\n  Foo,\n  "a"\n>;\ninterface P<T = any> {\n}\nclass C<T = {}> {\n}', "A P C"),
+            (
+                "a.hpp",
+                "template <typename T,\n  typename U>\nstruct S {\n};\ntemplate <class T,\n class U> struct V {\n};",
+                "S V",
+            ),
+            ("a.cs", "class B<T> where T : C {\n}", "B"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(sorted(atlas_review.definitions(text.split("\n"), path)), sorted(names.split()))
+        alias = atlas_review.definitions(["type A = Pick<", "  Foo,", '  "a"', ">", "let x"], "a.ts")
+        self.assertEqual(dict(alias), {"A": [(0, 3)]})
+        got = atlas_review.definitions(["type U =", "  | A", "  | B", "const x = 1;"], "a.ts")
+        self.assertEqual(dict(got), {"U": [(0, 2)]})
         self.assertEqual(atlas_review.definition_digest("build.py", ["LIMIT = 1"], 1, 1, lambda *_: None, "c"), "")
+
+    def test_headers_on_the_include_path_and_behind_other_headers(self):
+        """-I で取り込むヘッダと、その先のヘッダの定義も数える（#177）。"""
+        files = {
+            "src/net.c": ['#include "lib/api.h"', "int f(void) {", "  return LIMIT + sizeof(node_t);", "}"],
+            "include/lib/api.h": ['#include "types.h"', '#define URL "https://a"'],
+            "include/lib/types.h": ["#define LIMIT 1", "typedef struct node", "{", "  int a;", "} node_t;"],
+        }
+
+        def digest(**change: list[str]) -> str:
+            now = {**files, **{k.replace("__", "/") + ".h": v for k, v in change.items()}}
+            return atlas_review.definition_digest(
+                "src/net.c", now["src/net.c"], 2, 4, lambda _c, p: now.get(p), "c", lambda _c: list(now)
+            )
+
+        base, types = digest(), files["include/lib/types.h"]
+        self.assertTrue(base)
+        self.assertNotEqual(base, digest(include__lib__types=["#define LIMIT 2", *types[1:]]))
+        self.assertNotEqual(base, digest(include__lib__types=[*types[:3], "  long a;", types[4]]))
+        self.assertEqual(base, digest(include__lib__api=[files["include/lib/api.h"][0], '#define URL "https://b"']))
+
+    def test_urls_in_macros_are_not_comments(self):
+        src = ['#define URL "https://a.example"', "const char *f(void) { return URL; }"]
+        other = [src[0].replace("a.example", "b.example"), src[1]]
+        a, b = (atlas_review.definition_digest("a.c", s, 2, 2, lambda *_: None, "c") for s in (src, other))
+        self.assertNotEqual(a, b)
 
 
 class MapTest(ReviewCase):
+    def test_quoted_and_spaced_paths(self):
+        """git の C 形式の引用符・空白のあるパス・バイナリ・名前の変更と行の変更の重なり（#166）。"""
+        text = (
+            'diff --git "a/\\346\\227\\245.c" "b/\\346\\227\\245 \\"x\\".c"\n'
+            'similarity index 90%\nrename from "\\346\\227\\245.c"\nrename to "\\346\\227\\245 \\"x\\".c"\n'
+            '--- "a/\\346\\227\\245.c"\n+++ "b/\\346\\227\\245 \\"x\\".c"\n@@ -2 +2 @@\n-a\x0cb\n+c\n'
+            "diff --git a/my dir/f.c b/my dir/f.c\n--- a/my dir/f.c\t\n+++ b/my dir/f.c\t\n@@ -5 +5 @@\n-a\n+c\n"
+            "Binary files a/x and y.bin and b/x and y.bin differ\nBinary files /dev/null and b/n w.bin differ\n"
+        )
+        changed, added, renames = atlas_review.parse_diff_full(text)
+        self.assertEqual(changed, {"日.c": {2}, "my dir/f.c": {5}})
+        self.assertEqual(added, ["n w.bin", "x and y.bin"])
+        self.assertEqual(renames, [("日.c", '日 "x".c')])
+
+    def test_rename_with_edits_reports_both(self):
+        facts, items = atlas_run.read_ledger(self.repo), atlas_run.read_items(self.repo)
+        renames = [("src/net.c", "src/conn.c")]
+        result = atlas_review.map_changes({"src/net.c": {4}}, [], facts, items, {}, None, renames)
+        self.assertEqual(result["units"][0]["via"], ["直接", "移動"])
+        got = atlas_review.update_worklist({"src/net.c": {4}}, [], renames, facts, [])
+        self.assertEqual(len(got["units"][0]["reasons"]), 2)
+
+    def test_non_ascii_paths_from_git(self):
+        old = sh(self.source, "git", "rev-parse", "HEAD")
+        (self.source / "src" / "日本 語.c").write_text("int a;\n", encoding="utf-8")
+        sh(self.source, "git", "config", "diff.noprefix", "true")
+        sh(self.source, "git", "add", "-A")
+        sh(self.source, "git", "commit", "-q", "-m", "ja")
+        rc, out, err = self.rv("map", "--base", old, "--head", "HEAD", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["not_in_bundle"], ["src/日本 語.c"])
+
     def test_diff_lines_map_to_units(self):
         diff = self.tmp / "change.diff"
         diff.write_text(DIFF, encoding="utf-8")
