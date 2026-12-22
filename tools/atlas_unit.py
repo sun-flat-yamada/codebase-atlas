@@ -383,9 +383,12 @@ def build_prefix(repo: Path, spec: dict) -> str:
     return "\n\n".join(parts) + "\n"
 
 
-def boundary_cut(lines: list[str], limit: int) -> int:
-    """lines[:k] の k を返す。limit 行以内で、行頭（字下げなし）から始まる宣言の手前で切る。無ければ limit。"""
-    for k in range(min(limit, len(lines)), 0, -1):
+def boundary_cut(lines: list[str], limit: int, floor: int = 0) -> int:
+    """lines[:k] の k を返す。limit 行以内で、行頭（字下げなし）から始まる宣言の手前で切る。無ければ limit。
+
+    floor を渡すと、そこまでしか戻らない（空行の少ない長い関数で、根拠のほとんどを捨てないため）。
+    """
+    for k in range(min(limit, len(lines)), floor, -1):
         nxt = lines[k] if k < len(lines) else ""
         prev = lines[k - 1]
         if (nxt[:1] not in (" ", "\t", "") and prev.strip() in ("", "}", "};", "end")) or not prev.strip():
@@ -396,9 +399,10 @@ def boundary_cut(lines: list[str], limit: int) -> int:
 SKIPPED_MARK = "⟪この構成では通らない行⟫"
 
 
-def excerpt(root: Path, src: dict, skipped: list[dict] | None = None) -> list[str]:
-    """行番号つきの抜粋。構成ビューで空白にした行（skipped）は、空行と見分けられるように印を付ける。
+def excerpt(root: Path, src: dict, skipped: list[dict] | None = None, numbered: bool = True) -> list[str]:
+    """行番号つきの抜粋（numbered=False なら中身だけ）。
 
+    構成ビューで空白にした行（skipped）は、空行と見分けられるように印を付ける。
     印が無いと、生成役は空白の行を「#else の中身が空」と読み、元の木を読む検証役に退けられる（#34 S0）。
     """
     lines = read_lines(root, src["path"])
@@ -413,7 +417,7 @@ def excerpt(root: Path, src: dict, skipped: list[dict] | None = None) -> list[st
             return SKIPPED_MARK
         return lines[n - 1]
 
-    return [f"{n:>6}| {show(n)}" for n in range(start, end + 1)]
+    return [f"{n:>6}| {show(n)}" if numbered else show(n) for n in range(start, end + 1)]
 
 
 def build_body(spec: dict, source_root: Path, dep_summaries: dict[str, dict]) -> tuple[str, dict]:
@@ -458,7 +462,9 @@ def build_body(spec: dict, source_root: Path, dep_summaries: dict[str, dict]) ->
                 if used > room:
                     break
                 limit += 1
-            kept = body[: boundary_cut(body, limit)] if limit > 0 else []
+            # 境目は行番号を付ける前の行で探す（付けた後の行はどれも字下げに見えて、いつも上限で切れる。#196）
+            raw = excerpt(source_root, src, skipped, numbered=False)
+            kept = body[: boundary_cut(raw, limit, floor=limit // 2)] if limit > 0 else []
             meta["truncated"] = True
         end = int(src["start"]) + len(kept) - 1
         meta["sources"].append(
