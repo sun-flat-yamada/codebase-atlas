@@ -383,11 +383,20 @@ def build_prefix(repo: Path, spec: dict) -> str:
     return "\n\n".join(parts) + "\n"
 
 
-def boundary_cut(lines: list[str], limit: int, floor: int = 0) -> int:
+NOT_A_START_RE = re.compile(r"[ \t}{#]|[A-Za-z_]\w*[ \t]*:[ \t]*$|$")  # 字下げ・括弧・ディレクティブ・ラベル・空行
+
+
+def boundary_cut(lines: list[str], limit: int, floor: int | None = None) -> int:
     """lines[:k] の k を返す。limit 行以内で、行頭（字下げなし）から始まる宣言の手前で切る。無ければ limit。
 
-    floor を渡すと、そこまでしか戻らない（空行の少ない長い関数で、根拠のほとんどを捨てないため）。
+    floor を渡すと、そこまでしか戻らない（長い関数で、根拠のほとんどを捨てないため）。そのときは、関数の中の空行では
+    なく、次の宣言の始まりが分かる所を先に探す（#196）。
     """
+    if floor is not None:
+        for k in range(min(limit, len(lines) - 1), floor, -1):
+            if not NOT_A_START_RE.match(lines[k]) and lines[k - 1].strip() in ("", "}", "};", "end"):
+                return k
+    floor = floor or 0
     for k in range(min(limit, len(lines)), floor, -1):
         nxt = lines[k] if k < len(lines) else ""
         prev = lines[k - 1]

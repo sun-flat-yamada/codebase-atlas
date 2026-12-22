@@ -1814,12 +1814,24 @@ def read_ops(repo: Path) -> tuple[list[dict], list[str]]:
     return atlas_ops.parse(path.read_text(encoding="utf-8")) if path.is_file() else ([], [])
 
 
+def ops_date_problems(repo: Path) -> list[str]:
+    """いまの版のうち、期限を計算できない事実（行の番号つき。#210）。"""
+    records = read_ops(repo)[0]
+    live = {id(f) for f in atlas_ops.fold(records).values()}
+    return [
+        f"{atlas_ops.OPS_FILE}:{n}: {r.get('id', '')}: {why}（ops verify で日付を直すか、ops retire で取り下げる）"
+        for n, r in enumerate(records, 1)
+        if id(r) in live
+        for why in atlas_ops.date_problems(r)
+    ]
+
+
 def ops_facts(repo: Path) -> dict[str, dict]:
-    current = atlas_ops.fold(read_ops(repo)[0])
-    for fid, f in current.items():  # 期限を計算する前に、どの事実が悪いかを言って止まる（#210）
-        for why in atlas_ops.date_problems(f):
-            raise InputError(f"{atlas_ops.OPS_FILE}: {fid}: {why}")
-    return current
+    """人・運用由来の事実のいまの版。期限を計算できない版があれば、どの行かを言って止まる。"""
+    bad = ops_date_problems(repo)
+    if bad:
+        raise InputError("\n  ".join(bad))
+    return atlas_ops.fold(read_ops(repo)[0])
 
 
 def read_items(repo: Path) -> list[dict]:
@@ -1941,6 +1953,9 @@ def human_problems(repo: Path) -> list[str]:
     facts, items = read_ledger(repo), read_items(repo)
     if not facts and not items:
         return []
+    bad = ops_date_problems(repo)
+    if bad:  # 章は期限の計算が要るので作れない。ほかのゲートの結果まで落とさない
+        return [f"human-knowledge/ を台帳と比べられません: {bad[0]}"]
     return atlas_human.human_problems(human_on_disk(repo), rendered_human(repo), facts, items)
 
 
@@ -1955,13 +1970,14 @@ def ops_problems(repo: Path) -> list[str]:
     units = {u["id"] for u in review_units(repo)}
     code = {f["id"] for f in read_ledger(repo)}
     # 形はすべての版で、結び先（単位・食い違う相手）はいまの版だけで確かめる。追記だけの台帳なので、過去の版の
-    # 結び先を調べると、作り直しで ID が変わったあと、新しい版や取り下げでも直せなくなる（#175）
-    current = {id(f) for f in atlas_ops.fold(records).values()}
+    # 結び先を調べると、作り直しで ID が変わったあと、新しい版や取り下げでも直せなくなる（#175）。暦の日付も同じ（#210）
+    facts = atlas_ops.fold(records)
+    current = {id(f) for f in facts.values()}
     for n, r in enumerate(records, 1):
-        live = (units, code) if id(r) in current else (None, None)
+        live = (units, code, True) if id(r) in current else (None, None, False)
         problems += atlas_ops.fact_problems(r, f"{atlas_ops.OPS_FILE}:{n}", *live)
     asked = set(queue_items(queue_events(repo, "decision", own_dir(repo))))
-    for f in ops_facts(repo).values():
+    for f in facts.values():
         if f.get("contradicts"):
             qid = queue_id("decision", atlas_ops.contradiction_subject(f), f.get("unit", ""))
             if qid not in asked:
@@ -1991,6 +2007,10 @@ def append_ops(repo: Path, cfg: dict[str, str], record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8", newline="\n") as f:
         f.write(dumps_line(record) + "\n")
+    bad = ops_date_problems(repo)
+    if bad:  # 直した事実のほかにも悪い日付があれば、章はそれを直したときに作り直す
+        print("human-knowledge/ はまだ作り直していません:\n  " + "\n  ".join(bad), file=sys.stderr)
+        return
     rebuild_human(repo)
 
 
@@ -2040,7 +2060,7 @@ def cmd_ops_verify(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
     require_ops_branch(repo)
-    current = ops_facts(repo).get(args.id)
+    current = atlas_ops.fold(read_ops(repo)[0]).get(args.id)  # 悪い日付の版も、ここで直せるようにする（#210）
     if current is None:
         raise InputError(f"人・運用由来の事実がありません: {args.id}")
     record = {
@@ -2061,7 +2081,7 @@ def cmd_ops_retire(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
     require_ops_branch(repo)
-    if args.id not in ops_facts(repo):
+    if args.id not in atlas_ops.fold(read_ops(repo)[0]):
         raise InputError(f"人・運用由来の事実がありません: {args.id}")
     record = {"id": args.id, "retired": True, "by": ops_actor(args.by), "reason": args.reason, "recorded_at": now_iso()}
     problems = atlas_ops.fact_problems(record, "ops retire")
@@ -2471,6 +2491,8 @@ def check_new_statements(repo: Path, current: dict[str, dict], statements: list[
     for n, s in enumerate(statements, 1):
         where = "record" if len(statements) == 1 else f"record {n} 行目"
         problems += atlas_review.statement_problems(s, where, set(current))
+        if atlas_review.reviewed_time(s) == atlas_review.NO_TIME:  # 追記だけの台帳なので、書く前に止める
+            problems.append(f"{where}: reviewed_at が暦の時刻になりません: {s['reviewed_at']}")
     ordered = [("台帳", s) for s in review_statements(repo)] + [("record", s) for s in statements]
     problems += [p for p in atlas_review.transition_problems(ordered) if p.startswith("record")]
     if problems:
@@ -2640,10 +2662,18 @@ def cmd_review_audit(args: argparse.Namespace) -> int:
     commit = args.commit or source_snapshot(Path(native_path(cfg["SOURCE_PATH"])))
     today_ = _dt.date.fromisoformat(args.today) if args.today else _dt.date.today()
     units = review_units(repo)
-    latest = atlas_review.fold(review_statements(repo))
+    statements = review_statements(repo)
+    latest = atlas_review.fold(statements)
     ops = ops_facts(repo)
     added = atlas_review.audit(
-        units, latest, unit_current(repo, cfg, commit), today_, now_iso(), commit, atlas_ops.expired_units(ops, today_)
+        units,
+        latest,
+        unit_current(repo, cfg, commit),
+        today_,
+        now_iso(),
+        commit,
+        atlas_ops.expired_units(ops, today_),
+        {s["statement_id"]: n for n, s in enumerate(statements)},
     )
     append_statements(repo, added)
     late = [
