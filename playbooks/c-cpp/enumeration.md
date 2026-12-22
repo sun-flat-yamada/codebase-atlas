@@ -114,8 +114,11 @@ Playbook が提供する「分母の定義」。init.sh が `spec-extraction/01-
     `list-members` が一覧（`path:行`・`クラス::名前`・`func`/`field`）を出すので、対象のクラスを選んで `API_CLASSES` に書く
     （入れ子は `Outer::Inner`、全部なら `*`）。`list-surface` が `クラス::名前` を `api` に数える。未設定のときは、数えていない個数を標準エラーに出す。
     コンストラクタ・デストラクタ・演算子・`= delete`・`using`・`friend`・静的なデータは数えない。継承した公開メンバは、宣言のあるクラスの側で数える。
+    名前空間は名前に付けない（`a::Opt` と `b::Opt` は同じ `Opt` にまとまる）。マクロで組み立てるクラスの頭は読めないことがあるので、
+    `list-members` の一覧を見て、選んだクラスのメンバの数がヘッダと合うかを確かめる。
 18. **設定項目は構造体のメンバにもある。** 設定を列挙型でなく構造体で持つライブラリ（RocksDB の `DBOptions` など）では、
     `OPTION_STRUCTS` に構造体の名前を書くと、`list-surface` が公開のデータメンバを `構造体::名前` で `option` に数える。
+    C の `typedef struct tag { … } name;` は、`name` で書く。
     長い注釈が前に付くことが多い（計画は宣言の前の注釈を 40 行まで単位に渡す）。
 
 ### 作成時の検証記録（このファイルのコマンドを OSS で走らせた結果。プロジェクトの実行記録ではない）
@@ -124,7 +127,7 @@ Playbook が提供する「分母の定義」。init.sh が `spec-extraction/01-
 |---|---|---|---|---|---|
 | mimalloc（a959ed1）Release | 16 / 18 | 18 / 14 | 259 / 253（`EXPORT_MACRO=mi_decl_export`） | 97 / 90 | unity build（`src/static.c`）。clang の AST（C）で公開ヘッダの関数 255 ＝ 経路A − C++ の演算子 4 |
 | mimalloc（a959ed1）Debug＋`MI_SECURE` | 16 / 18 | 80 / 46 | 259 / 253 | 97 / 90 | ファイルごとの翻訳単位。ライブラリの 32 ファイルを共有と静的で 2 回ずつ |
-| RocksDB（886be24）Release、公開メンバ | — | — / 405 | クラスの公開メンバ 4,205（関数 2,685・データ 1,520）。選んだ 13 組（クラス・種類）を clang の AST と突き合わせて一致 | — | 上の 2 行と列の意味が違う（`list-members` の確認）。`install(DIRECTORY …)` は読まず、`include/` に落ちて数えた |
+| RocksDB（886be24）Release、公開メンバ | — | — / 405 | クラスの公開メンバ 4,212（関数 2,685・データ 1,527）。選んだ 13 組（クラス・種類）を clang の AST と突き合わせて一致 | — | 上の 2 行と列の意味が違う（`list-members` の確認）。`install(DIRECTORY …)` は読まず、`include/` に落ちて数えた |
 
 ### 逆引き索引の分母（`SOURCE_EXCLUDE`）
 

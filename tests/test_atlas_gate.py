@@ -21,7 +21,7 @@ from test_atlas_run import run, sh  # noqa: E402
 from test_atlas_unit import NET_C, UnitPipelineCase, output  # noqa: E402
 
 FAKE = """
-import json, os, sys
+import json, os, re, sys
 argv = sys.argv[1:]
 stdin = sys.stdin.read()
 with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as log:
@@ -33,6 +33,8 @@ result = {"type": "result", "subtype": "success", "is_error": False, "result": "
           "usage": {"input_tokens": 5}, "session_id": "s"}
 if out is not None:
     result["structured_output"] = json.loads(out)
+    if '"checked"' in schema:  # 主張ごとの採否: 書いていなければ、項目の全部の主張を確かめたことにする
+        result["structured_output"].setdefault("checked", re.findall(r"\\[\\[(F-[^\\]]+)\\]\\]", stdin))
 print(json.dumps(result))
 """
 
