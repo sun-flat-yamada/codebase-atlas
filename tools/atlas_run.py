@@ -1938,6 +1938,10 @@ def human_on_disk(repo: Path) -> dict[str, str]:
 
 def rebuild_human(repo: Path) -> None:
     """human-knowledge/ の章を台帳から作り直す（notes/ は残す）。事実も項目も無ければ何もしない。"""
+    bad = ops_date_problems(repo)
+    if bad:  # 記録を足した後に呼ばれるので、落とさない（記録し直すと二重になる）。日付を直したときに作り直す
+        print("human-knowledge/ はまだ作り直していません:\n  " + "\n  ".join(bad), file=sys.stderr)
+        return
     facts, items = read_ledger(repo), read_items(repo)
     if not facts and not items:
         return
@@ -2007,10 +2011,6 @@ def append_ops(repo: Path, cfg: dict[str, str], record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8", newline="\n") as f:
         f.write(dumps_line(record) + "\n")
-    bad = ops_date_problems(repo)
-    if bad:  # 直した事実のほかにも悪い日付があれば、章はそれを直したときに作り直す
-        print("human-knowledge/ はまだ作り直していません:\n  " + "\n  ".join(bad), file=sys.stderr)
-        return
     rebuild_human(repo)
 
 

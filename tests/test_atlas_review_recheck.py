@@ -151,6 +151,16 @@ class DateTest(UnitPipelineCase):
         with self.assertRaisesRegex(atlas_run.InputError, f"{atlas_ops.OPS_FILE}:2: {f['id']}"):
             atlas_run.ops_facts(self.repo)
 
+    def test_a_bad_date_does_not_stop_a_review_half_way(self):
+        self.assertEqual(self.ask(self.spec())[0], 0)
+        self.bad("悪い日付")
+        args = ("--unit", "UNIT-net-review", "--status", "confirmed", "--reviewer", "user:me")
+        rc, _, err = run(
+            "review", "record", "--repo", str(self.repo), *args
+        )  # 追記してから落ちると、やり直しで二重になる
+        self.assertEqual(rc, 0, err)
+        self.assertIn("暦の日付", err)
+
     def test_a_bad_date_can_be_repaired(self):
         a, b = self.bad("悪い日付 1", "悪い日付 2")
         cmd = ("--id", a["id"], "--by", "user:a", "--verified-on", "2026-12-01")
