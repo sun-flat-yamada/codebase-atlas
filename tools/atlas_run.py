@@ -1688,11 +1688,15 @@ def render_ai_entry(repo: Path) -> str:
         "# AI 用ナレッジの入口（codebase-atlas。atlas_run.py が作る。手で直さない）",
         "",
         f"- 断面: {', '.join(commits) or '（まだありません）'}。これより新しいコードとは食い違うことがある。",
-        f"- 項目: {sum(parts.values())}。一覧は index.json（id・種類・presence・パス）。本体は items/<区画>/ にある。",
+        f"- 項目: {sum(parts.values())}。一覧は index.json（id・種類・表題・調べたファイル・構成・パス）。"
+        "本体は items/<区画>/ にある。",
+        "- コードのファイルから探すときは index.json の source_files を、言葉で探すときは title を引く。",
         *scope_lines(repo),
         "- 確認状態は ../review/states.json。withheld（否認）の項目は使わない。",
         "- 未確認・要再確認の項目は、根拠（path:行）のコードで裏を取ってから使い、使った単位を PR の説明に書く。",
-        "- presence（構成の条件）がある項目は、その構成でだけ成り立つ。〔高影響〕は検証範囲の外では言い切らない。",
+        "- presence は確かめるのに読んだ構成。根拠の行が同じに通る構成は index.json の applies（all はすべて。"
+        "無ければ presence の構成だけ）。そのほかの構成では、コードで確かめてから使う。",
+        "- 〔高影響〕は検証範囲の外では言い切らない。",
         *(
             ["- 区画ごとの Agent Skills は skills/<名前>/SKILL.md（作業に合う区画だけを読む）。"]
             if skills_on(repo)
@@ -1716,6 +1720,7 @@ def rebuild_index(repo: Path) -> None:
     ai_root = repo / "ai-knowledge"
     (ai_root / "AGENTS.md").write_text(render_ai_entry(repo), encoding="utf-8", newline="\n")
     index = []
+    applies_of = {i["path"]: i.get("applies", "") for i in read_items(repo)}
     for p in sorted(ai_root.rglob("*")):
         if not p.is_file() or p.name in ("index.json", ".gitkeep", "AGENTS.md"):
             continue
@@ -1724,9 +1729,15 @@ def rebuild_index(repo: Path) -> None:
         entry: dict[str, object] = {"path": p.relative_to(ai_root).as_posix(), "sha256": sha256_file(p)}
         if p.suffix == ".md":
             meta, _ = front_matter(p.read_text(encoding="utf-8"))
-            for key in ("id", "type", "presence"):
+            for key in ("id", "type", "title", "presence"):
                 if meta.get(key):
                     entry[key] = meta[key]
+            if applies_of.get(p.relative_to(repo).as_posix()):
+                entry["applies"] = applies_of[p.relative_to(repo).as_posix()]
+            # 台帳を開かずに、ファイルの名前から項目を探せるように（#229）
+            files = sorted({x.rsplit(":", 1)[0] for x in as_list(meta.get("source-paths"))})
+            if files:
+                entry["source_files"] = files
         index.append(entry)
     write_json(ai_root / "index.json", index)
     write_skills(repo)
@@ -1824,6 +1835,20 @@ def read_ops(repo: Path) -> tuple[list[dict], list[str]]:
     return atlas_ops.parse(path.read_text(encoding="utf-8")) if path.is_file() else ([], [])
 
 
+def with_applies(repo: Path, facts: list[dict]) -> list[dict]:
+    """1 つの構成のビューで確かめた事実に、根拠の行が同じに通る構成（applies）を添える（#228）。台帳は変えない。"""
+    table = load_presence(repo)
+    if table is None:
+        return facts
+    configs = lock_configs(repo)
+    return [{**f, "applies": applies(table, f, f.get("refs", []), configs)} for f in facts]
+
+
+def applies(table: dict, x: dict, refs: list[dict], configs: list[str]) -> str:
+    view = str(x.get("presence", "") or "")
+    return atlas_view.same_code_in(table, view, refs, configs) if NAME_RE.match(view) else ""
+
+
 def ops_date_problems(repo: Path) -> list[str]:
     """いまの版のうち、期限を計算できない事実（行の番号つき。#210）。"""
     records = read_ops(repo)[0]
@@ -1847,6 +1872,8 @@ def ops_facts(repo: Path) -> dict[str, dict]:
 def read_items(repo: Path) -> list[dict]:
     """AI 用の項目（ai-knowledge/items/<区画>/<ID>.md）を、人間用の投影に要る欄だけ読む。"""
     items = []
+    table, configs = load_presence(repo), lock_configs(repo)
+    refs_of = {f["id"]: f.get("refs", []) for f in read_ledger(repo)} if table is not None else {}
     for path in sorted((repo / "ai-knowledge" / "items").glob("*/*.md")):
         text = path.read_text(encoding="utf-8")
         meta, end = front_matter(text)
@@ -1868,6 +1895,9 @@ def read_items(repo: Path) -> list[dict]:
                 "sha256": atlas_unit.sha256_text(text),
             }
         )
+        if table is not None:
+            refs = [r for f in items[-1]["derived_from"] for r in refs_of.get(f, [])]
+            items[-1]["applies"] = applies(table, items[-1], refs, configs)
     return items
 
 
@@ -1887,7 +1917,7 @@ def rendered_human(repo: Path) -> dict[str, str]:
         except atlas_plan.PlanError:
             model = None
     _, part_edges = read_graph_summary(repo)
-    facts = with_verify_state(repo, read_ledger(repo))
+    facts = with_applies(repo, with_verify_state(repo, read_ledger(repo)))
     states = json.loads(rendered_review_states(repo)[REVIEW_STATES_JSON])["items"]  # 確認状態を添える（#113）
     return atlas_human.render(
         facts,
@@ -2935,6 +2965,8 @@ def cmd_human_render(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     working_run(repo, load_state(repo))
     rebuild_human(repo)
+    if own_dir(repo) == repo:
+        rebuild_index(repo)  # presence.json を作り直すと、一覧の applies も変わる（#228）
     print(f"wrote {atlas_human.HUMAN_DIR}/（{len(human_on_disk(repo))} 章）")
     return 0
 

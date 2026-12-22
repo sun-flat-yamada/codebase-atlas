@@ -197,7 +197,8 @@ class EntryArgsTest(unittest.TestCase):
         self.assertEqual(self.argv("-Xclang", "-DQ"), ["-Xclang", "-DQ"])
         self.assertEqual(self.argv("-Xclang", "-o", "-DX"), ["-Xclang", "-o", "-DX"])
         entry = {"directory": str(self.root), "file": "a.c", "arguments": ["cc", "-Xclang", "-zz", "-c", "a.c"]}
-        self.assertEqual(atlas_view.split_flags(entry), (["-Xclang", "-zz"], ()))  # 知らないものは trace で UNKNOWN になる
+        # 知らないものは外さず、trace で UNKNOWN になる
+        self.assertEqual(atlas_view.split_flags(entry), (["-Xclang", "-zz"], ()))
 
     def test_plugins_and_debug_settings_are_left_out(self):
         plugin = ("-Xclang", "-load", "-Xclang", "p.so", "-Xclang", "-add-plugin", "-Xclang", "find-bad")

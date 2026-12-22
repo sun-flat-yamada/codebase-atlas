@@ -82,6 +82,8 @@ def concept(item: dict, state: str, latest: dict[str, dict], generated_at: str) 
     fm.append(f"{X}state: {q(state)}")
     if item.get("presence"):
         fm.append(f"{X}presence: {q(item['presence'])}")
+    if item.get("applies"):
+        fm.append(f"{X}applies: {q(item['applies'])}")
     if item.get("units"):
         fm.append(f"{X}units: {q(sorted(item['units']))}")
     if item.get("derived_from"):

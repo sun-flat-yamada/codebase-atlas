@@ -83,15 +83,15 @@ def render(project: str, items: list[dict], states: dict[str, str], prefix: str 
             "",
             "- 各項目の本体は ai-knowledge/items/ にある（下の表のパス）。根拠は本体の path:行。",
             "- 未確認・要再確認の項目は、根拠のコードで裏を取ってから使い、使った項目を PR の説明に書く。",
-            "- presence（構成の条件）がある項目は、その構成でだけ成り立つ。",
+            "- 構成の欄は、項目の根拠の行が同じに通る構成（all はすべて）。ほかの構成のことは言えない。",
             "- 否認された項目はここに載せていない。",
             "",
-            "| 項目 | 表題 | 確認状態 | presence | 本体 |",
+            "| 項目 | 表題 | 確認状態 | 構成 | 本体 |",
             "|---|---|---|---|---|",
         ]
         for it, title in zip(mine, titles, strict=True):
             state = atlas_review.LABEL.get(states.get(it["id"], "unreviewed"), "未確認")
-            presence = one_line(it.get("presence", "")) or "—"
+            presence = one_line(it.get("applies") or it.get("presence", "")) or "—"
             cells = [it["id"], title, state, presence, f"../../items/{part}/{it['id']}.md"]
             lines.append("| " + " | ".join(atlas_unit.table_cell(c) for c in cells) + " |")
         out[f"{SKILLS_DIR}/{name}/SKILL.md"] = "\n".join(lines) + "\n"

@@ -147,7 +147,7 @@ flowchart TB
     view.json                       # {"kind": "c" か "ts"}
     scope.json                      # --include で絞ったときだけ: 範囲の glob と、動かした翻訳単位の数
     view/...                        # 構成ビュー（--materialize のときだけ。原典と同じ相対パス・同じ行数）
-  presence.json                     # {"files": { "<相対パス>": [{"lines": [a, b], "configs": [...]}] }, "unknown": { "<相対パス>": [構成] }, "unbuilt": { "<相対パス>": [ビルドに入らない構成] }（あるときだけ）, "kinds": { "<構成>": "c" か "ts" }（unbuilt があるときだけ）, "scope": [glob]（絞ったときだけ）}
+  presence.json                     # {"files": { "<相対パス>": [{"lines": [a, b], "configs": [...]}] }, "unknown": { "<相対パス>": [構成] }, "unbuilt": { "<相対パス>": [ビルドに入らない構成] }（あるときだけ）, "kinds": { "<構成>": "c" か "ts" }, "scope": [glob]（絞ったときだけ）}
 ```
 
 `presence.json` と `configurations.lock.json` は小さいので調査の置き場（`00-setup/`）に入れる。構成ビュー本体は作り直せる
@@ -162,6 +162,9 @@ presence: "cfg-standard || cfg-enterprise"      # 成り立つ構成の集合（
 presence-source: views/presence.json             # 判定の出所（手で書かない）
 ```
 
+- `plan units` の単位は 1 つの構成のビューを読むので、`presence` は「確かめるのに読んだ構成」になる。人間用の章・Skills・
+  `index.json` では、`presence.json` から決めた「根拠の行が同じに通る構成」（`applies`。`all` か構成の並び）を見せる（#228）。
+  台帳の `presence` は変えない。`applies` が言うのは行の通り方が同じことだけで、マクロの値の違いまでは見ない。
 - 全構成で成り立つものは `presence: all` と書く（省略しない。省略を「全構成」と読ませると、付け忘れが見えなくなる）。
 - 判定できなかった範囲（マクロが外部から渡され値が分からない等）は `🔍 UNKNOWN`（`GP-5`）にし、条件を推測で書かない。
 

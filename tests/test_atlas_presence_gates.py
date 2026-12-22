@@ -39,6 +39,72 @@ class PureTest(unittest.TestCase):
         self.assertEqual(atlas_view.never_built(TABLE), [("src/net.c", 8, 8), ("src/old.c", 1, 9)])
 
 
+class SameCodeTest(unittest.TestCase):
+    """#228: 1 つの構成で確かめた根拠が、どの構成でも同じに通るか。"""
+
+    TABLE = {
+        "files": {"a.c": [{"lines": [4, 5], "configs": ["x", "y"]}, {"lines": [8, 8], "configs": []}]},
+        "unknown": {"u.c": ["y"]},
+        "unbuilt": {"w.c": ["z"]},
+        "kinds": {"x": "c", "y": "c", "z": "c", "web": "ts"},
+    }
+
+    def same(self, view: str, *refs: tuple, table: dict | None = None) -> str:
+        found = [{"path": p, "start": a, "end": b} for p, a, b in refs]
+        return atlas_view.same_code_in(table or self.TABLE, view, found, ["x", "y", "z"])
+
+    def test_lines_that_do_not_vary_hold_everywhere(self):
+        self.assertEqual(self.same("x", ("a.c", 1, 3)), "all")
+        self.assertEqual(self.same("x", ("a.c", 6, 9)), "all")  # どの構成でも通らない行は、構成の違いではない
+
+    def test_lines_that_vary_name_the_configurations(self):
+        self.assertEqual(self.same("x", ("a.c", 1, 6)), "x || y")
+        self.assertEqual(self.same("z", ("a.c", 1, 6)), "z")
+        self.assertEqual(self.same("x", ("b.c", 1, 2), ("a.c", 5, 5)), "x || y")
+
+    def test_undecided_and_absent_files_are_not_claimed(self):
+        self.assertEqual(self.same("x", ("u.c", 1, 2)), "x || z")
+        self.assertEqual(self.same("y", ("u.c", 1, 2)), "")
+        self.assertEqual(self.same("x", ("w.c", 1, 2)), "x || y")
+        self.assertEqual(self.same("x", ("b.c", 1, 2), table={**self.TABLE, "scope": ["a.c"]}), "")
+        self.assertEqual(self.same("other", ("a.c", 1, 2)), "")
+
+    def test_a_table_without_kinds_uses_the_confirmed_configurations(self):
+        table = {k: v for k, v in self.TABLE.items() if k != "kinds"}
+        self.assertEqual(self.same("x", ("a.c", 1, 3), table=table), "all")
+
+
+class ProjectionTest(ReviewCase):
+    """#228・#229: 人と AI に見せる構成の条件と、一覧から探すための欄。"""
+
+    def test_index_and_chapters_show_where_the_lines_hold(self):
+        ledger = self.repo / "facts" / "ledger.jsonl"
+        fact = {**atlas_run.read_ledger(self.repo)[0], "presence": "cfg-a"}
+        ledger.write_text(json.dumps(fact, ensure_ascii=False) + "\n", encoding="utf-8")
+        [item] = (self.repo / "ai-knowledge" / "items").glob("*/*.md")
+        item.write_text(item.read_text("utf-8").replace("cfg-a || cfg-b", "cfg-a"), encoding="utf-8")
+        table = {"files": {}, "unknown": {}, "kinds": {"cfg-a": "c", "cfg-b": "c"}}
+        path = self.repo / atlas_run.PRESENCE_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        def rebuilt(table: dict) -> tuple[dict, str]:
+            path.write_text(json.dumps(table), encoding="utf-8")
+            atlas_run.rebuild_index(self.repo)
+            [entry] = json.loads((self.repo / "ai-knowledge" / "index.json").read_text("utf-8"))
+            return entry, atlas_run.rendered_human(self.repo)["human-knowledge/02-partitions/net.md"]
+
+        entry, chapter = rebuilt(table)
+        self.assertEqual((entry["presence"], entry["applies"]), ("cfg-a", "all"))
+        self.assertEqual(entry["source_files"], ["src/net.c"])
+        self.assertTrue(entry["title"])
+        self.assertNotIn("〔cfg-a〕", chapter)
+        ref = fact["refs"][0]
+        table["files"] = {"src/net.c": [{"lines": [ref["start"], ref["start"]], "configs": ["cfg-a"]}]}
+        entry, chapter = rebuilt(table)
+        self.assertEqual(entry["applies"], "cfg-a")
+        self.assertIn("〔cfg-a〕", chapter)
+
+
 class GateTest(ReviewCase):
     def write_table(self) -> None:
         path = self.repo / atlas_run.PRESENCE_FILE
