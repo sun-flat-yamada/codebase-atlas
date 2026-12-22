@@ -34,6 +34,9 @@ mojo の「一部」のうち、同期の呼び出し（`ExclusiveSyncWaitForRep
 切断の通知（`ProcessNotifyErrorTask`）は、`multiplex_router.cc` の中で一度も根拠にされていない。
 RocksDB の遅延の比（`SetupDelay`）と挿入の失敗（`HandleMemTableInsertFailure`）も同じである。
 
+「どの構成でも同じに通る」の数は、3 つの構成のビューがすべてあると分かっている前提で数えた。mojo の `presence.json` は前の版で
+作ったので、どの構成を重ねたかが書かれておらず、道具はそのままでは「すべて」と見せない（`atlas_view.py presence` で作り直すと見せる）。
+
 ## 3. 見つけた問題と直したこと
 
 | Issue | 視点 | 見つけたこと | 直したこと |
