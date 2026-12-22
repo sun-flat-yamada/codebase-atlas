@@ -111,7 +111,7 @@ DENOMINATOR_KINDS = {"configurations": "config", "partitions": "partition", "uni
 ADR_HEAD_RE = re.compile(r"^## ADR-(\d+):")
 # 項目の行: 箇条書きの先頭にあるか、直後に : がある（文の中の「分母から外す」は項目の行ではない）
 ADR_DROP_LINE_RE = re.compile(r"^\s*[-*+]\s+(?:\*\*)?分母から外す(?=[\s*（(:：]|$)|分母から外す\**\s*[:：]")
-ADR_DROP_RE = re.compile(r"(config|partition|unit|never-built|file|surface):([^\s,、，]+)")
+ADR_DROP_RE = re.compile(r"(config|partition|unit|never-built|file|surface|scope):([^\s,、，]+)")
 PRESENCE_FILE = "00-setup/presence.json"  # 構成ごとの通る行の表（atlas_view.py presence の出力。#35・#140）
 GATE_LIST_MAX = 20  # 1 つの検査で並べる指摘の上限（残りは件数だけ）
 PLAYBOOK_COUNTS = ("ep", "bnd", "mod")
@@ -812,6 +812,7 @@ DECISIONS_TEMPLATE = """# 調査の判断の記録（ADR）
    `- **分母から外す**: config:<構成> partition:<区画> unit:<単位>`（種類:名前 を空白か読点で区切る）。
    どの構成でも通らない範囲（G-NEVER-BUILT）を外すときは never-built:<パスか glob>。
    単位に入れないソースのファイル（G-COVER）を外すときは file:<パスか glob>。
+   plan units の --include で範囲を絞り、絞った外を調べないと決めたとき（G-COVER）は scope:include。
    公開 API・設定項目などの名前（G-SURFACE）を外すときは surface:<種類>/<名前か glob>、
    宣言のファイルごと外すときは surface:<種類>@<パスか glob>。
 
@@ -1321,6 +1322,19 @@ def assemble(repo: Path, branch: str) -> list[str]:
 AI_ENTRY_MAX_PARTS = 100  # 入口に並べる区画の上限（入口を小さく保つ。超えた分は数だけ書く）
 
 
+def scope_lines(repo: Path) -> list[str]:
+    """調べた範囲（計画の --include で絞ったとき）。書かないと、項目が無いことを「機能が無い」と読まれる（#34）。"""
+    path = repo / atlas_units.REPORT
+    report = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    beyond = report.get("outside_include", 0)
+    if not beyond:
+        return []
+    return [
+        f"- 調べた範囲: ソースのファイル {report.get('files', 0)} 件だけ（{atlas_units.REPORT} の include）。"
+        f"ほかの {beyond} 件は調べていない。項目が無いことは、機能が無いことを示さない。"
+    ]
+
+
 def render_ai_entry(repo: Path) -> str:
     """ai-knowledge/AGENTS.md（束の入口）。目次と使い方だけを書き、項目の中身は写さない（G-AIK-SIZE）。"""
     commits = sorted({f.get("source_commit", "")[:12] for f in read_ledger(repo)} - {""})
@@ -1330,6 +1344,7 @@ def render_ai_entry(repo: Path) -> str:
         "",
         f"- 断面: {', '.join(commits) or '（まだありません）'}。これより新しいコードとは食い違うことがある。",
         f"- 項目: {sum(parts.values())}。一覧は index.json（id・種類・presence・パス）。本体は items/<区画>/ にある。",
+        *scope_lines(repo),
         "- 確認状態は ../review/states.json。withheld（否認）の項目は使わない。",
         "- 未確認・要再確認の項目は、根拠（path:行）のコードで裏を取ってから使い、使った単位を PR の説明に書く。",
         "- presence（構成の条件）がある項目は、その構成でだけ成り立つ。〔高影響〕は検証範囲の外では言い切らない。",
@@ -4153,13 +4168,13 @@ def cmd_plan_units(args: argparse.Namespace) -> int:
         raise InputError("構成が複数あります。読む構成ビューを --view で、優先する順に指定してください")
     exclude = atlas_graph.compile_exclude(cfg.get("SOURCE_EXCLUDE", ""))
     globs = args.include or list(atlas_units.DEFAULT_GLOBS)
-    files = [
+    present = [
         f
         for f in sorted(p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file())
-        if atlas_units.matches(f, globs)
-        and not atlas_units.matches(f, args.exclude)
-        and not atlas_graph.is_excluded(f, exclude)
+        if not atlas_units.matches(f, args.exclude) and not atlas_graph.is_excluded(f, exclude)
     ]
+    files = [f for f in present if atlas_units.matches(f, globs)]
+    beyond = sum(atlas_units.matches(f, list(atlas_units.DEFAULT_GLOBS)) for f in set(present) - set(files))
     if not files:
         raise InputError(f"単位にするファイルがありません（--include: {' '.join(globs)}）")
     bad = [f for f in files if not UNIT_RE.match(f"mod/{f}")]
@@ -4218,13 +4233,21 @@ def cmd_plan_units(args: argparse.Namespace) -> int:
     for path, spec in wanted.items():
         write_json(path, spec)
     report["kept_by_hand"] = sorted(kept)
+    report["outside_include"] = beyond  # 絞った外のソースのファイル。AI 用の入口に「調べていない」と書く（#34）
     report.update(include=globs, exclude=args.exclude)  # 完了のゲート（G-COVER）が同じ範囲を数える（#155）
     write_json(repo / atlas_units.REPORT, report)
+    if own_dir(repo) == repo:
+        rebuild_index(repo)  # 入口の「調べた範囲」を合わせる
     print(
         f"units {len(wanted)}（ファイル {len(files)}・分けたファイル {len(report['split_files'])}・"
         f"単位にしないファイル {len(report['left_out'])}・外した依存の辺 {len(report['cut_dependencies'])}）"
         f" 詳しくは {atlas_units.REPORT}"
     )
+    if beyond:
+        print(
+            f"note: --include の外のソースのファイルが {beyond} 件あります。調べないと決めたら、"
+            f"{DECISIONS_FILE} の ADR の「分母から外す」に scope:include と書く（完了のゲート G-COVER が求める）"
+        )
     if kept:
         print(f"note: 人が書いた定義を残しました: {', '.join(kept[:5])}（{len(kept)} 件。置き換えるなら --force）")
     for unit in gone:
@@ -4764,7 +4787,8 @@ def coverage_problems(repo: Path, cfg: dict[str, str], commit: str) -> list[str]
     """G-COVER: 断面のソースのファイルが、どれかの単位の根拠か、外した理由の記録にあるか（ATLAS_PLAN_COVERAGE=on）。
 
     数えるファイルは plan units と同じ（既定の拡張子か --include。SOURCE_EXCLUDE と --exclude を除く）。外した理由は、
-    plan units の報告（left_out）か、ADR の「分母から外す」の file:<パスか glob>。設定に行の無い古い導入では調べない。
+    plan units の報告（left_out）か、ADR の「分母から外す」の file:<パスか glob>。
+    --include で絞った外は scope:include。設定に行の無い古い導入では調べない。
     """
     if cfg.get("ATLAS_PLAN_COVERAGE", "off") != "on" or not commit:
         return []
@@ -4785,18 +4809,31 @@ def coverage_problems(repo: Path, cfg: dict[str, str], commit: str) -> list[str]
     decisions = repo / DECISIONS_FILE
     drops, _ = adr_drops(decisions.read_text(encoding="utf-8") if decisions.is_file() else "")
     dropped = [d.split(":", 1)[1] for d in drops if d.startswith("file:")]
-    left = [
+    missing = [
         f
         for mode, _, f in tree_entries(Path(native_path(cfg["SOURCE_PATH"])), commit)
         if mode in ("100644", "100755")
         and f not in covered
         and f not in report.get("left_out", {})
-        and atlas_units.matches(f, globs)
         and not atlas_units.matches(f, report.get("exclude", []))
         and not atlas_graph.is_excluded(f, outside)
         and not any(f == g or fnmatch.fnmatchcase(f, g) for g in dropped)  # app/[id]/x.ts のような名前もある
     ]
-    return capped(
+    left = [f for f in missing if atlas_units.matches(f, globs)]
+    # --include で絞ると数える範囲ごと小さくなる。絞ったこと自体を、決めた記録（ADR）なしに通さない
+    # （#34 の RocksDB の S0 で、約 1,300 ファイルのうち 39 だけの計画が、記録なしで通る形だった）
+    beyond = [f for f in missing if not atlas_units.matches(f, globs)]
+    beyond = [f for f in beyond if atlas_units.matches(f, list(atlas_units.DEFAULT_GLOBS))]
+    narrowed = (
+        [
+            f"plan units の --include の外に、調べていないソースのファイルが {len(beyond)} 件あります"
+            f"（G-COVER。例: {beyond[0]}）"
+            f"（範囲を絞ると決めたなら、{DECISIONS_FILE} の ADR の「分母から外す」に scope:include と書く）"
+        ]
+        if beyond and "scope:include" not in drops
+        else []
+    )
+    return narrowed + capped(
         [
             f"どの単位にも入らないファイルがあります（G-COVER）: {f}"
             f"（単位を足すか、{DECISIONS_FILE} の ADR で「分母から外す」に file:{f} と書く）"

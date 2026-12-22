@@ -13,6 +13,8 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   reasons are recorded in `units.jsonl`. The unit is still redone when the verifier did not list every kept claim as
   checked, when fewer than two thirds of the claims would remain, when the summary is wrong too, or when a name of the
   surface denominator would be lost. Installs without the setting keep `redo`.
+- `G-COVER` asks for an ADR (`scope:include`) when `plan units --include` leaves source files out, and the AI entry
+  (`ai-knowledge/AGENTS.md`) says how many files were not investigated (#34).
 - c-cpp Playbook: public member functions of C++ classes and fields of option structs can be counted in the surface
   denominator (#34, found on RocksDB). `API_CLASSES` and `OPTION_STRUCTS` choose the classes; `list-members` lists the
   candidates; `list-surface` says on stderr how many member functions are not counted when `API_CLASSES` is unset.
