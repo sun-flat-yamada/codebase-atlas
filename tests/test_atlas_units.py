@@ -285,6 +285,89 @@ class VerifierConfigTest(GateCase):
         self.assertEqual(self.verify(spec, "--redo")[0], 0)
         self.assertEqual(len(self.calls()), n + 3)
 
+    def three_claims(self, last: str = "") -> list[str]:
+        """主張が 3 つの単位を作り、項目に出た事実の ID を主張の順で返す。"""
+        out = output(text="一つ目")
+        base = out["claims"][0]
+        out["claims"] = [{**base, "text": t} for t in ("一つ目", "二つ目")]
+        out["claims"].append(
+            {**base, "text": last, "impact": "absence", "scope": "src/"} if last else {**base, "text": "三つ目"}
+        )
+        os.environ["FAKE_OUTPUT"] = json.dumps(out)
+        self.assertEqual(self.ask(self.spec())[0], 0)
+        facts = [json.loads(x) for x in (self.repo / "facts" / "ledger.jsonl").read_text("utf-8").splitlines()]
+        return [next(f["id"] for f in facts if f["claim"] == c["text"]) for c in out["claims"]]
+
+    def fail(self, facts: list[str], checked: list[str]) -> None:  # type: ignore[override]
+        problems = [{"fact": f"[[{f}]]", "reason": "根拠と合わない"} for f in facts]
+        os.environ["FAKE_VERDICT"] = json.dumps({"verdict": "fail", "problems": problems, "checked": checked})
+
+    def verify_records(self) -> list[dict]:
+        records = self.unit_records() or self.records()  # setup の走行では records() の側
+        return [r for r in records if r.get("phase") == "verify"]
+
+    def test_only_the_rejected_claim_is_dropped(self):
+        ids = self.three_claims()
+        self.fail([ids[1]], ids)
+        rc, out, err = self.verify(self.spec())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["dropped"], [ids[1]])
+        ledger = (self.repo / "facts" / "ledger.jsonl").read_text("utf-8")
+        self.assertIn(ids[0], ledger)
+        self.assertNotIn(ids[1], ledger)
+        item = next((self.repo / "ai-knowledge" / "items").rglob("*.md")).read_text("utf-8")
+        self.assertNotIn("二つ目", item)
+        self.assertIn("gp16: true", item)
+        record = self.verify_records()[-1]
+        self.assertEqual((record["status"], record["dropped"][0]["claim"]), ("verified", "二つ目"))
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
+        self.assertIn("すべての主張を確かめます", self.calls()[-1]["stdin"])
+
+    def test_a_unit_is_redone_when_dropping_is_not_safe(self):
+        cases = {
+            "確かめていない主張": lambda ids: ([ids[1]], ids[:2]),
+            "多すぎます": lambda ids: (ids[:2], ids),
+            "主張でない所": lambda ids: ([ids[1], "summary"], ids),
+            "項目に無い主張": lambda ids: (["F-net-x"], ids),
+        }
+        cfg = self.repo / atlas_run.CONFIG_FILE  # 4 回続けて差し戻すので、保留にさせない
+        self.commit(atlas_run.CONFIG_FILE, cfg.read_text("utf-8").replace("ATLAS_MAX_TRIES=3", "ATLAS_MAX_TRIES=9"))
+        ids = self.three_claims()
+        for why, make in cases.items():
+            with self.subTest(why):
+                self.fail(*make(ids))
+                before = (self.repo / "facts" / "ledger.jsonl").read_text("utf-8")
+                self.assertEqual(self.verify(self.spec(), "--redo")[0], atlas_run.EXIT_INVALID)
+                self.assertIn(why, self.verify_records()[-1]["not_dropped"])
+                self.assertEqual((self.repo / "facts" / "ledger.jsonl").read_text("utf-8"), before)
+
+    def test_the_second_check_can_drop_a_high_impact_claim(self):
+        ids = self.three_claims(last="この関数はどこからも呼ばれない")
+        fake = self.tmp / "fake_claude.py"  # 1 回目は合格、2 回目（高影響だけ）は差し戻し
+        fake.write_text(
+            fake.read_text("utf-8").replace(
+                '"FAKE_VERDICT" if', '("FAKE_SECOND" if "今回の確かめ方" in stdin else "FAKE_VERDICT") if'
+            ),
+            encoding="utf-8",
+        )
+        self.fail([ids[2]], [ids[2]])
+        os.environ["FAKE_SECOND"] = os.environ["FAKE_VERDICT"]
+        self.addCleanup(os.environ.pop, "FAKE_SECOND")
+        os.environ["FAKE_VERDICT"] = json.dumps({"verdict": "pass", "problems": [], "checked": ids})
+        self.assertEqual(self.verify(self.spec())[0], 0)
+        self.assertEqual([r["status"] for r in self.verify_records()], ["checked", "verified"])
+        ledger = (self.repo / "facts" / "ledger.jsonl").read_text("utf-8")
+        self.assertNotIn(ids[2], ledger)
+        self.assertIn(ids[0], ledger)
+
+    def test_an_install_without_the_setting_redoes_the_unit(self):
+        cfg = self.repo / atlas_run.CONFIG_FILE
+        self.commit(atlas_run.CONFIG_FILE, cfg.read_text("utf-8").replace("ATLAS_VERIFY_REJECT=drop\n", ""))
+        ids = self.three_claims()
+        self.fail([ids[1]], ids)
+        self.assertEqual(self.verify(self.spec())[0], atlas_run.EXIT_INVALID)
+        self.assertNotIn('"checked"', " ".join(self.calls()[-1]["argv"]))
+
     def test_contradicting_verdict_is_not_taken_as_a_result(self):
         self.assertEqual(atlas_run.read_verdict({**REJECT, "verdict": "pass"})[0], "paused")
         self.assertEqual(atlas_run.read_verdict({"verdict": "fail", "problems": []})[0], "paused")
