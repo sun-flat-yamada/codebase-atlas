@@ -76,7 +76,7 @@ def yaml_documents(text: str) -> list[tuple[str, dict]]:
     """clangd-indexer の YAML（--format=yaml）を読む。読むのは字下げ 2 の写像だけ（この形式に足りる分）。"""
     docs: list[tuple[str, dict]] = []
     stack: list[tuple[int, dict]] = []
-    for raw in text.splitlines():
+    for raw in text.split("\n"):
         if raw.startswith("---"):
             root: dict = {}
             docs.append((raw[3:].strip(), root))
@@ -149,7 +149,7 @@ def _order(sym: dict) -> tuple[str, int, str]:
 def load_symbols(path: Path) -> dict[str, dict]:
     """symbols の出力（JSON Lines）を ID ごとに読む。"""
     table = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").split("\n"):
         if line.strip():
             s = json.loads(line)
             table[s["id"]] = s

@@ -243,6 +243,19 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Investigation runner fixes from the re-check of the changes made between 2026-12-18 and 2026-12-21:
+  - Results are committed even when the `.gitignore` of the target matches them (#213). `codebase-atlas/.gitignore` now
+    starts with `!*`; older installs are repaired by the next `start`, and `init` stops when the whole folder is ignored.
+  - A failed or paused `ask --unit-file` keeps uncommitted edits under `codebase-atlas/` (#206).
+  - When Claude Code cannot produce output that fits the schema (`error_max_structured_output_retries`), only that unit is
+    retried and then held. The run no longer stops as if the provider had refused it (#211).
+  - Adding an item after a review was recorded no longer fails `review check` and `milestone` (#212). `review/states.json`
+    exists from `init`, and `milestone` and `finish` refresh it.
+  - The output of a lower unit comes from the latest run by start time, not by folder name (#198).
+  - JSON Lines records and the output of Claude Code are split on newlines only, so U+2028 in a text no longer breaks them (#199).
+  - `G-COVER` also counts files in the languages that hand-written units read, not only C and C++ (#214).
+    An existing hand-written plan can now report files that no unit reads.
+  - `shard merge` checks every conflict before it writes, so a conflict leaves the working tree clean (#218).
 - When two runs started in the same second, the final gate could compare the denominator with the older one and miss
   a name that disappeared (#151). Ties are now settled by the order in which the runs entered the history.
 - `G-COVER` does not count a file as covered when only a `surface` unit reads excerpts of it (#151).

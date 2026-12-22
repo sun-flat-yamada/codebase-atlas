@@ -123,7 +123,7 @@ def score(answer: dict, got: dict, k: int) -> dict:
 def read_results(path: Path) -> list[dict]:
     if not path.is_file():
         return []
-    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").split("\n") if x.strip()]
 
 
 def run_arm(arm: dict, payload: dict, timeout: float) -> tuple[dict | None, str, float]:

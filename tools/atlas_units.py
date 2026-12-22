@@ -72,6 +72,39 @@ def matches(path: str, globs: Iterable[str]) -> bool:
     return any(fnmatch.fnmatchcase(path if "/" in g else name, g) for g in globs)
 
 
+# G-COVER が「単位の読むソースと同じ言語」を決めるときの、言語ごとの拡張子（文書・設定・データは入れない）。
+LANGUAGES = (
+    (".java",),
+    (".kt", ".kts"),
+    (".scala",),
+    (".groovy",),
+    (".cs",),
+    (".vb",),
+    (".fs",),
+    (".ts", ".tsx", ".mts", ".cts"),
+    (".js", ".jsx", ".mjs", ".cjs"),
+    (".vue",),
+    (".svelte",),
+    (".py",),
+    (".go",),
+    (".rs",),
+    (".rb",),
+    (".php",),
+    (".swift",),
+    (".m", ".mm"),
+    (".dart",),
+    (".pl", ".pm"),
+    (".cbl", ".cob", ".cpy"),
+    (".sql", ".pls", ".pkb", ".pks"),
+)
+
+
+def language_globs(paths: Iterable[str]) -> list[str]:
+    """paths のソースと同じ言語のファイルの glob（C・C++ は DEFAULT_GLOBS が受け持つ）。"""
+    exts = {posixpath.splitext(p)[1].lower() for p in paths}
+    return [f"*{e}" for group in LANGUAGES if exts & set(group) for e in group]
+
+
 def is_source(path: str, globs: Iterable[str]) -> bool:
     """範囲を絞ったときに「調べていないソース」と数えるファイルか。既定の拡張子か、--include と同じ拡張子。"""
     if matches(path, DEFAULT_GLOBS):

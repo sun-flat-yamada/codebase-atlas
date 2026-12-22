@@ -571,7 +571,7 @@ def read_samples(repo: Path) -> list[dict]:
     if not path.is_file():
         return []
     rows = []
-    for line in path.read_text(encoding="utf-8").splitlines()[1:]:
+    for line in path.read_text(encoding="utf-8").split("\n")[1:]:
         if line.strip():
             s, m, f, score = line.split("\t")
             rows.append({"stratum": s, "method": m, "file": f, "score": float(score)})

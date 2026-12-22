@@ -329,7 +329,7 @@ flowchart LR
 | `review record` | 人の確認を 1 件追記する。根拠のハッシュ・項目の版・`statement_id` はスクリプトが測る。形と遷移に合わなければ書かない |
 | `review audit` | 定期監査。生成器の名前（`generator:atlas_review`）で、未確認か要再確認だけを追記し、`review/audit/<日付>.md` に報告を書く |
 | `review check` | 台帳の検証。本線の上では、本線の履歴のコミットも 1 つずつ前と比べる（#159）。調査用のゲートも節目ごとに同じ検査をかける |
-| `review states` | 台帳から表示（`review/states.json`・`review/states.md`）を作り直す |
+| `review states` | 台帳から表示（`review/states.json`・`review/states.md`）を作り直す。導入のときに置き、項目を書くたびと `milestone`・`finish` の前にも作り直す（#212） |
 | `review map` | 変更の差分から、確認をお願いする単位を決定的に出す（`--comment` で PR に貼るコメントの形。#115） |
 | `review from-comments` | PR のコメントの `/atlas-review <単位> <状態> ...` 行を、書いた人の名前（`github:<login>`）・`via` は `pr:#<番号>` で追記する（#115）。PR のレビューの本文も読む。マージした head が積まれる前に書かれた行は記録しない（`--head`・`--merged-at`。#174） |
 | `review stats` | 人の確認を、どこで確認したか（PR・キャンペーン・個別）ごとに状態で数える（確認・否認の率。#115） |

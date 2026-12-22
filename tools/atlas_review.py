@@ -170,7 +170,7 @@ def transition_problems(statements: list[tuple[str, dict]]) -> list[str]:
 
 def parse_lines(text: str, label: str) -> tuple[list[tuple[str, dict]], list[str]]:
     out, problems = [], []
-    for n, line in enumerate(text.splitlines(), 1):
+    for n, line in enumerate(text.split("\n"), 1):
         if not line.strip():
             continue
         where = f"{label}:{n}"

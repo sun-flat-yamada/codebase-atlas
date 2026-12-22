@@ -203,7 +203,7 @@ def parse_code_graph(path: Path, source_root: str | None = None) -> CodeGraphDoc
     in_comment = False
     root_prefix = normalize_path(source_root).rstrip("/") + "/" if source_root else None
 
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for raw in path.read_text(encoding="utf-8").split("\n"):
         line = raw.strip()
         # HTML コメントの中の例示行を拾わない
         if in_comment:
@@ -597,7 +597,7 @@ def read_gate_config(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     if not path.is_file():
         return values
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").split("\n"):
         m = re.match(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)=(.*)$", line)
         if not m:
             continue
