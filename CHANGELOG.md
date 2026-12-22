@@ -245,12 +245,15 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 - Investigation runner fixes from the re-check of the changes made between 2026-12-18 and 2026-12-21:
   - Results are committed even when the `.gitignore` of the target matches them (#213). `codebase-atlas/.gitignore` now
-    starts with `!*`; older installs are repaired by the next `start`, and `init` stops when the whole folder is ignored.
-  - A failed or paused `ask --unit-file` keeps uncommitted edits under `codebase-atlas/` (#206).
+    starts with `!*`; `upgrade-tool` and the next `start` repair older installs on the mainline (files such as `.env` stay ignored
+    and are named), and `init` stops when the whole folder is ignored.
+  - A failed or paused `ask --unit-file` keeps uncommitted edits under `codebase-atlas/`, and `resume` puts them in `git stash` instead
+    of deleting them (#206).
   - When Claude Code cannot produce output that fits the schema (`error_max_structured_output_retries`), only that unit is
-    retried and then held. The run no longer stops as if the provider had refused it (#211).
+    retried and then held. The run no longer stops as if the provider had refused it (#211). `verify` pauses, and holds the unit after
+    `ATLAS_MAX_TRIES` answers without a usable verdict.
   - Adding an item after a review was recorded no longer fails `review check` and `milestone` (#212). `review/states.json`
-    exists from `init`, and `milestone` and `finish` refresh it.
+    exists from `init`, and `milestone` and `finish` refresh it. When only such generated files conflict, they are made again.
   - The output of a lower unit comes from the latest run by start time, not by folder name (#198).
   - JSON Lines records and the output of Claude Code are split on newlines only, so U+2028 in a text no longer breaks them (#199).
   - `G-COVER` also counts files in the languages that hand-written units read, not only C and C++ (#214).

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import unittest
 from pathlib import Path
@@ -70,7 +71,11 @@ class JsonLinesTest(UnitPipelineCase):
         # read_text().splitlines() は U+2028・改ページなどでも分ける。JSON Lines の記録が壊れて見える（#85・#199）
         for path in sorted(TOOLS.glob("atlas_*.py")):
             text = path.read_text(encoding="utf-8")
-            found = re.findall(r"read_text\([^)]*\)\.splitlines|json\.loads\(\w+\) for \w+ in \w+\.splitlines", text)
+            found = re.findall(
+                r"read_text\([^)]*\)\.splitlines|json\.loads\(\w+\) for \w+ in \w+\.splitlines"
+                r"|for .*\.splitlines\(.*\):(?:\n.*){0,6}json\.loads",
+                text,
+            )
             self.assertEqual(found, [], path.name)
 
 
@@ -85,6 +90,17 @@ class FailedCallTest(UnitPipelineCase):
         self.assertEqual(note.read_text("utf-8"), "途中のメモ\n")
         self.assertIn("書きかけ", decisions.read_text("utf-8"))
         self.assertEqual(self.records()[-1]["status"], "invalid")
+        # 止まった後に案内する resume でも、保留のコミットでも、人の編集は消えない・混ざらない
+        sh(self.repo, "git", "add", atlas_run.DECISIONS_FILE)
+        self.assertEqual(self.ask(self.spec())[0], atlas_run.EXIT_INVALID)
+        self.assertEqual(self.records()[-1]["status"], "held")
+        self.assertNotIn("書きかけ", sh(self.repo, "git", "show", f"HEAD:./{atlas_run.DECISIONS_FILE}"))
+        rc, _, err = self.r("resume", "--now")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("git stash pop", err)
+        sh(self.repo, "git", "stash", "pop", "-q")
+        self.assertEqual(note.read_text("utf-8"), "途中のメモ\n")
+        self.assertIn("書きかけ", decisions.read_text("utf-8"))
 
     def test_structured_output_failure_belongs_to_the_unit(self):
         bad = {"is_error": True, "subtype": "error_max_structured_output_retries", "errors": ["claims: 必須"]}
@@ -100,6 +116,21 @@ class FailedCallTest(UnitPipelineCase):
         self.assertEqual(self.ask(self.spec())[0], atlas_run.EXIT_INVALID)
         self.assertEqual(self.ask(self.spec())[0], atlas_run.EXIT_INVALID)
         self.assertEqual(self.records()[-1]["status"], "held")  # 同じ誤りが続いたら保留。走行は止めない
+        self.assertEqual(atlas_run.load_state(self.repo)["runs"][self.branch()]["status"], "active")
+
+    def test_a_verifier_without_a_verdict_does_not_stop_the_run_forever(self):
+        spec = self.spec()
+        self.assertEqual(self.ask(spec)[0], 0)
+        bad = {"is_error": True, "subtype": "error_max_structured_output_retries", "errors": ["x"]}
+        fake = self.tmp / "fake_claude.py"
+        fake.write_text(
+            f"import json\nprint(json.dumps({{'type': 'result', **{bad!r}}}))\nraise SystemExit(1)\n", "utf-8"
+        )
+        for _ in range(2):
+            self.assertEqual(self.r("verify", "--unit-file", str(spec))[0], atlas_run.EXIT_PAUSED)
+            self.assertEqual(self.r("resume", "--now")[0], 0)
+        rc, _, err = self.r("verify", "--unit-file", str(spec))
+        self.assertEqual((rc, self.records()[-1]["status"]), (atlas_run.EXIT_INVALID, "held"), err)
         self.assertEqual(atlas_run.load_state(self.repo)["runs"][self.branch()]["status"], "active")
 
     def test_other_failures_keep_their_reason(self):
@@ -133,6 +164,27 @@ class ReviewStatesTest(UnitPipelineCase):
         states = json.loads((self.repo / atlas_run.REVIEW_STATES_JSON).read_text("utf-8"))
         self.assertEqual(states["units"]["UNIT-more"], "unreviewed")
 
+    def test_a_review_on_the_mainline_does_not_conflict_with_the_run(self):
+        self.assertEqual(self.ask(self.spec())[0], 0)
+        self.assertEqual(self.r("milestone")[0], 0)
+        run_branch = self.branch()
+        sh(self.repo, "git", "switch", "-q", "atlas/legacy")
+        args = ("--unit", "UNIT-net-review", "--status", "confirmed", "--reviewer", "user:me")
+        self.assertEqual(run("review", "record", "--repo", str(self.repo), *args)[0], 0)
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "review")
+        sh(self.repo, "git", "switch", "-q", run_branch)
+        self.assertEqual(self.ask(self.spec("mod/net2"))[0], 0)
+        path = self.repo / atlas_run.UNITS_FILE
+        self.commit(atlas_run.UNITS_FILE, path.read_text("utf-8") + json.dumps({"id": "UNIT-more"}) + "\n")
+        rc, _, err = self.r("milestone")
+        self.assertEqual(rc, 0, err)
+        sh(self.repo, "git", "switch", "-q", "atlas/legacy")
+        states = json.loads((self.repo / atlas_run.REVIEW_STATES_JSON).read_text("utf-8"))["units"]
+        self.assertEqual((states["UNIT-net-review"], states["UNIT-more"]), ("confirmed", "unreviewed"))
+        self.assertEqual(self.r("check-mainline")[0], 0)
+        self.assertEqual(run("review", "check", "--repo", str(self.repo))[0], 0)
+
 
 class IgnoredTest(UnitPipelineCase):
     def init(self) -> None:
@@ -155,12 +207,39 @@ class IgnoredTest(UnitPipelineCase):
         (self.repo / ".DS_Store").write_text("x", encoding="utf-8")
         self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
 
-    def test_an_old_install_is_repaired_by_the_next_run(self):
+    def old_install(self) -> None:
         self.commit(".gitignore", "/.atlas-shards/\n/queue/README.md\n__pycache__/\n")
+        sh(self.repo, "git", "rm", "-r", "-q", "--cached", "tool")
+        sh(self.repo, "git", "commit", "-q", "-m", "前の版では、無視されてツールの写しが入らなかった")
+        shutil.copytree(self.repo / "tool", self.tmp / "tool")
         self.assertEqual(self.r("finish")[0], 0)
+        shutil.copytree(self.tmp / "tool", self.repo / "tool")  # 前の版の導入と同じく、手元にはある
         (self.repo / "facts" / "ledger.jsonl").write_text("", encoding="utf-8")  # 無視されて、コミットから漏れていた
+        (self.source / ".git" / "info" / "exclude").write_text(".env\nmy notes/\n", encoding="utf-8")
+        (self.repo / ".env").write_text("X=1\n", encoding="utf-8")
+        (self.repo / "my notes").mkdir()
+        (self.repo / "my notes" / "a.txt").write_text("x\n", encoding="utf-8")
+
+    def repaired(self) -> None:
+        self.assertLessEqual({"facts/ledger.jsonl", "tool/tools/atlas_run.py"}, self.tracked())
+        self.assertFalse({".env", "my notes/a.txt"} & self.tracked())
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
+        self.assertEqual(self.r("check-mainline")[0], 0)
+
+    def test_upgrade_tool_repairs_an_old_install(self):
+        self.old_install()
+        rc, out, err = run("upgrade-tool", str(self.source))
+        self.assertEqual(rc, 0, err)
+        self.assertIn(".env", out)  # 入れなかったものは名前を挙げる
+        self.repaired()
+
+    def test_an_old_install_is_repaired_by_the_next_run(self):
+        self.old_install()
         self.assertEqual(self.r("start", "plan")[0], 0)
-        self.assertIn("facts/ledger.jsonl", self.tracked())
+        self.repaired()
+        self.assertEqual(self.r("abandon", "--reason", "x")[0], 0)  # 本線に戻っても、手元の写しは消えない
+        self.assertTrue((self.repo / "tool" / "tools" / "atlas_run.py").is_file())
+        self.repaired()
         lines = (self.repo / ".gitignore").read_text("utf-8").split("\n")
         self.assertEqual((lines[0], lines.count("__pycache__/")), ("!*", 1))
         self.assertIn("/.atlas-shards/", lines)
@@ -191,7 +270,36 @@ class LanguageCoverageTest(UnitPipelineCase):
         self.assertIn("app/B.java", found[0])
 
     def test_language_groups(self):
-        self.assertEqual(atlas_units.language_globs(["a/b.tsx", "x.md"]), ["*.ts", "*.tsx", "*.mts", "*.cts"])
+        self.assertEqual(atlas_units.language_exts(["a/b.tsx", "x.md"]), {".ts", ".tsx", ".mts", ".cts"})
+        # 同梱の Playbook が扱うソースは、同じ言語として数える（C・C++ は DEFAULT_GLOBS）
+        shipped = {
+            "angular-typescript": [".ts"],
+            "aspnet-webforms": [".aspx", ".ascx", ".asmx"],
+            "c-cpp": [],
+            "cobol-cics-batch": [".CBL", ".cob", ".cobol", ".cpy"],
+            "csharp-winforms-adonet": [".cs"],
+            "java-jaxrs-jpa": [".java"],
+            "java-struts-ormxml": [".java"],
+            "java-struts1-ejb2": [".java"],
+            "oracle-plsql": [".pls", ".prc", ".fnc", ".trg", ".pks", ".pkb", ".sql"],
+            "php-procedural-mysql": [".php", ".phtml"],
+            "vb6": [".bas", ".cls", ".frm", ".ctl"],
+            "vbnet-winforms-adonet": [".vb"],
+        }
+        there = {p.name for p in (TOOLS.parent / "playbooks").iterdir() if p.is_dir() and p.name != "_template"}
+        self.assertEqual(there, set(shipped))  # Playbook を足したら、ここと LANGUAGES に拡張子を足す
+        for name, exts in shipped.items():
+            for ext in exts:
+                self.assertLessEqual({e.lower() for e in exts}, atlas_units.language_exts([f"x{ext}"]), name)
+
+    def test_upper_case_extensions(self):
+        for rel in ("src/A.CBL", "src/B.CBL"):
+            self.commit(rel, "x\n", where=self.source)
+        commit = sh(self.source, "git", "rev-parse", "HEAD")
+        sources = [{"path": p, "start": 1, "end": 1} for p in ("src/A.CBL", "src/main.c", "src/net.c")]
+        self.commit("01-plan/units/mod__a.json", json.dumps({"unit": "mod/a", "type": "module", "sources": sources}))
+        [found] = atlas_run.coverage_problems(self.repo, atlas_run.load_config(self.repo), commit)
+        self.assertIn("src/B.CBL", found)
 
 
 class AssembleTest(UnitPipelineCase):

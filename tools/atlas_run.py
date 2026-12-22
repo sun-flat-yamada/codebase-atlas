@@ -622,7 +622,7 @@ def mainline_violations(repo: Path, cfg: dict[str, str]) -> list[str]:
             if any(f.startswith(f"{ATLAS_DIR}/{p}") for f in files for p in REVIEW_PROJECTIONS):
                 projected = projected or sha
         bad = [f for f in files if not any(f.startswith(p) for p in ok)]
-        if bad:
+        if bad and not repairs_ignore(repo, sha, parents[0]):
             hint = "。設定は解析用ブランチで変えて取り込みます" if f"{ATLAS_DIR}/{CONFIG_FILE}" in bad else ""
             problems.append(f"{sha[:7]} 本線への直接のコミット（{', '.join(bad[:5])}）: {subject}{hint}")
     if projected:
@@ -882,6 +882,7 @@ def begin_run(repo: Path, cfg: dict[str, str], kind: str, model: str) -> str:
         n += 1
         branch = f"{first}-{n}"
     playbooks = playbook_cfgs(cfg)  # 名前の誤りは、ブランチを切る前に見つける（#186）
+    repair_ignore(repo, cfg)
     git(repo, "switch", "-c", branch)
     record = {
         "branch": branch,
@@ -901,8 +902,6 @@ def begin_run(repo: Path, cfg: dict[str, str], kind: str, model: str) -> str:
     elif playbooks:
         record["playbooks"] = [playbook_record(c) for c in playbooks]  # 数は足し合わせない（#186）
     write_json(repo / "runs" / run_id(branch) / "run.json", record)
-    if reset_ignore(repo):  # 前の版で導入した置き場。無視されていた成果とツールの写しも、ここで版管理に入れる
-        git(repo, "add", "-A", "--", ".")
     git(repo, "add", "runs")
     git(repo, "commit", "-q", "-m", f"atlas: start {branch}")
     state["runs"][branch] = {"status": "active", "kind": kind, "started_at": record["started_at"], "milestones": 0}
@@ -921,6 +920,45 @@ def reset_ignore(repo: Path) -> bool:
     more = [x for x in IGNORE_JUNK if x not in lines]
     path.write_text("\n".join([IGNORE_RESET, *more, ""]) + text, encoding="utf-8", newline="\n")
     return True
+
+
+def repair_ignore(repo: Path, cfg: dict[str, str]) -> None:
+    """前の版で導入した置き場で、解析対象の .gitignore に隠れていた成果とツールの写しを、本線の版管理に入れる（#213）。
+
+    本線でする。解析用ブランチでだけ入れると、走行を取りやめて本線に戻ったときに、手元のファイルが消える。
+    人がわざと無視していたもの（.env など）は入れず、名前を挙げて無視したままにする。
+    """
+    if not reset_ignore(repo):
+        return
+    known = {*SKELETON_DIRS, "shards", TOOL_DIR, ".gitattributes", "README.md", CONFIG_FILE}
+    found = [x for x in git(repo, "ls-files", "--others", "--exclude-standard", "-z").split("\0") if x]
+    left = []
+    for rel in found:
+        top = rel.split("/", 1)[0]
+        if top not in known or posixpath.basename(rel).startswith(".env"):
+            left.append(rel)
+        elif top != TOOL_DIR and scan_text(cfg, (repo / rel).read_bytes().decode("utf-8", "replace")):
+            left.append(rel)
+    if left:
+        with (repo / ".gitignore").open("a", encoding="utf-8", newline="\n") as f:
+            f.write("".join("/" + re.sub(r"([\\*?\[ ])", r"\\\1", rel) + "\n" for rel in left))
+        print(f"note: 版管理に入れずに無視したままにします（要るなら .gitignore から外す）: {', '.join(left)}")
+    git(repo, "add", "-A", "--", ".")
+    git(repo, "commit", "-q", "-m", "atlas: keep results out of the reach of the target's .gitignore", "--", ".")
+    print(f"note: {ATLAS_DIR}/.gitignore を直し、無視されていた {len(found) - len(left)} ファイルを本線に入れました")
+
+
+def repairs_ignore(repo: Path, sha: str, parent: str) -> bool:
+    """repair_ignore のコミットか。件名は誰でも書けるので中身で決める: 打ち消しの行を初めて足し、ほかは追加だけ。"""
+
+    def has_reset(commit: str) -> bool:
+        return IGNORE_RESET in git(repo, "show", f"{commit}:./.gitignore", check=False).splitlines()
+
+    if has_reset(parent) or not has_reset(sha):
+        return False
+    rows = git(repo, "diff-tree", "--no-commit-id", "--name-status", "-r", "-z", sha).split("\0")
+    names = zip(rows[::2], rows[1::2], strict=False)  # 状態とパスが交互に並ぶ
+    return all(n.startswith(f"{ATLAS_DIR}/") and (s == "A" or n == f"{ATLAS_DIR}/.gitignore") for s, n in names)
 
 
 def tool_files(root: Path) -> list[Path]:
@@ -1083,6 +1121,7 @@ def cmd_upgrade_tool(args: argparse.Namespace) -> int:
     before = tool_label(repo / TOOL_DIR / "VERSION")
     playbooks = playbook_cfgs(cfg)
     require_playbooks(playbooks)  # 名前の誤りは、いまの写しを消す前に見つける
+    repair_ignore(repo, cfg)
     install_tool(repo, playbooks)
     label = tool_label(repo / TOOL_DIR / "VERSION")
     if git(repo, "status", "--porcelain", "--", TOOL_DIR):
@@ -1340,10 +1379,26 @@ def merge_into_mainline(repo: Path, cfg: dict[str, str], branch: str, what: str)
         capture_output=True,
         text=True,
     )
-    if proc.returncode != 0:
+    if proc.returncode != 0 and not settle_projections(repo):
         git(repo, "merge", "--abort", check=False)
         git(repo, "switch", "-q", branch)
         raise InputError(f"本線へ取り込めませんでした（衝突）: {proc.stdout.strip()} {proc.stderr.strip()}")
+
+
+def settle_projections(repo: Path) -> bool:
+    """衝突したのが、台帳から作る表示（確認状態・人間用の章・Skills）だけなら、作り直して併合を終える（#212）。"""
+    conflicts = git(repo, "diff", "--name-only", "--relative", "--diff-filter=U", "-z").split("\0")
+    conflicts = [x for x in conflicts if x]
+    whole = [x for x in git(repo.parent, "diff", "--name-only", "--diff-filter=U", "-z").split("\0") if x]
+    made = (REVIEW_STATES_JSON, REVIEW_STATES_MD, *REVIEW_PROJECTIONS)
+    if not conflicts or len(conflicts) != len(whole) or not all(x.startswith(made) for x in conflicts):
+        return False
+    if any(x.startswith(atlas_human.NOTES_DIR) for x in conflicts):  # 人が書いたメモは作り直せない
+        return False
+    write_review_states(repo)
+    git(repo, "add", "-A", "--", ".")
+    git(repo, "commit", "-q", "--no-edit")
+    return True
 
 
 def read_if_file(path: Path) -> str | None:
@@ -3976,6 +4031,20 @@ def hold_reason(records: list[dict], current: dict, cfg: dict[str, str]) -> str:
     return ""
 
 
+VERIFIER_OUTPUT = "verifier-output: "  # 検証役の出力が使えなかったときの理由の頭
+
+
+def verifier_failures(records: list[dict]) -> int:
+    """検証役の出力が使えずに止まった回数（最後に生成した後か、判定が出た後から数える）。"""
+    n = 0
+    for r in records:
+        if r["status"] in ("done", "verified", "rejected", "held"):
+            n = 0
+        elif r["status"] == "paused" and str(r.get("error", "")).startswith(VERIFIER_OUTPUT):
+            n += 1
+    return n
+
+
 def hold_unit(repo: Path, branch: str, unit: str, reason: str) -> None:
     """保留にした単位を、未検証のキューに積む（走行は止めない）。"""
     base = own_dir(repo)
@@ -3998,8 +4067,9 @@ def hold_unit(repo: Path, branch: str, unit: str, reason: str) -> None:
     }
     append_event(base, "verification", event)
     path = base / QUEUE_FILES["verification"]
-    git(repo, "add", str(path.relative_to(repo)))
-    git(repo, "commit", "-q", "-m", f"atlas: hold unit {unit}")
+    rel = str(path.relative_to(repo))
+    git(repo, "add", "--", rel)
+    git(repo, "commit", "-q", "-m", f"atlas: hold unit {unit}", "--", rel)  # 人が stage した編集を巻き込まない（#206）
 
 
 def cmd_check_unit(args: argparse.Namespace) -> int:
@@ -4181,9 +4251,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         )
         result, retries = parse_stream(proc.stdout)
         status, error, resets_at = classify(result, retries, proc.returncode)
-        if (
-            status == "invalid"
-        ):  # 検証役の不調で、単位の失敗にしない（read_verdict と同じ）
+        if status == "invalid":  # 検証役の不調で、単位の失敗にしない（read_verdict と同じ）
             status, error = "paused", f"verifier-output: {error}"
         if status == "done":
             verdict = (result or {}).get("structured_output")
@@ -4294,6 +4362,18 @@ def cmd_verify(args: argparse.Namespace) -> int:
             git(repo, "commit", "-q", "-m", f"atlas: verify {unit} rejected, held")
             hold_unit(repo, branch, unit, gen_hold["error"])
             print(f"HELD 単位 {unit} を保留にしました: {error}", file=sys.stderr)
+            return EXIT_INVALID
+    if status == "paused" and error.startswith(VERIFIER_OUTPUT):
+        tries = verifier_failures(records) + 1
+        if tries >= int(cfg.get("ATLAS_MAX_TRIES", "3")):  # 何度続けても同じ所で走行が止まらないように（#211）
+            append_unit(repo, branch, record)
+            gen_hold = {**record, "phase": "generate", "status": "held", "error": f"{tries} 回とも {error}"}
+            path = append_unit(repo, branch, gen_hold)
+            rel = str(path.relative_to(repo))
+            git(repo, "add", "--", rel)
+            git(repo, "commit", "-q", "-m", f"atlas: verify {unit} gave no verdict, held", "--", rel)
+            hold_unit(repo, branch, unit, gen_hold["error"])
+            print(f"HELD 単位 {unit} を保留にしました: {gen_hold['error']}", file=sys.stderr)
             return EXIT_INVALID
     path = append_unit(repo, branch, record)
     if status == "verified":
@@ -5232,7 +5312,12 @@ def coverage_problems(repo: Path, cfg: dict[str, str], commit: str) -> list[str]
     report_path = repo / atlas_units.REPORT
     report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
     # 単位を手で書いた計画には --include が無い。単位が読むソースと同じ言語のファイルも数える（#214）
-    globs = report.get("include") or [*atlas_units.DEFAULT_GLOBS, *atlas_units.language_globs(covered)]
+    globs = report.get("include") or atlas_units.DEFAULT_GLOBS
+    exts = set() if report.get("include") else atlas_units.language_exts(covered)
+
+    def counted(path: str) -> bool:
+        return atlas_units.matches(path, globs) or atlas_units.ext_of(path) in exts
+
     outside = atlas_graph.compile_exclude(cfg.get("SOURCE_EXCLUDE", ""))
     decisions = repo / DECISIONS_FILE
     drops, _ = adr_drops(decisions.read_text(encoding="utf-8") if decisions.is_file() else "")
@@ -5247,10 +5332,10 @@ def coverage_problems(repo: Path, cfg: dict[str, str], commit: str) -> list[str]
         and not atlas_graph.is_excluded(f, outside)
         and not any(f == g or fnmatch.fnmatchcase(f, g) for g in dropped)  # app/[id]/x.ts のような名前もある
     ]
-    left = [f for f in missing if atlas_units.matches(f, globs)]
+    left = [f for f in missing if counted(f)]
     # --include で絞ると数える範囲ごと小さくなる。絞ったこと自体を、決めた記録（ADR）なしに通さない
     # （#34 の RocksDB の S0 で、約 1,300 ファイルのうち 39 だけの計画が、記録なしで通る形だった）
-    beyond = [f for f in missing if not atlas_units.matches(f, globs)]
+    beyond = [f for f in missing if not counted(f)]
     beyond = [f for f in beyond if atlas_units.is_source(f, globs)]
     narrowed = (
         [
@@ -5665,8 +5750,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
             )
         git(repo, "switch", "-q", branch)
     elif git(repo, "status", "--porcelain", "--", "."):
-        print("note: 書きかけの変更を捨てて続けます", file=sys.stderr)
-        discard_partial(repo)
+        # 書きかけか、人の編集かは見分けられないので、消さずに退避する（#206）
+        git(repo, "stash", "push", "-q", "-u", "-m", f"atlas: resume {branch}", "--", ".")
+        print("note: 未コミットの変更を退避して続けます（戻すには git stash pop）", file=sys.stderr)
     run_gate(repo, cfg, "resume")  # 壊れていないことを確かめてから次の単位へ
     run.update(status="active", resumed_at=now_iso())
     for key in ("resets_at", "reason"):
