@@ -6,6 +6,7 @@
 unknown.json・unbuilt.txt）で、ファイルの写し（構成ビュー本体）は --materialize を付けたときだけ作る。
 
     python3 tools/atlas_view.py build --compile-commands <dir|json> --source <断面の写し> --config <構成名> --out <dir>
+        [--include <glob>]...    # 調査する範囲だけの正本を作る（読まない翻訳単位は動かさない）
     python3 tools/atlas_view.py presence --out <dir> --configs <構成名>... > presence.json
     python3 tools/atlas_view.py ts-build --defines <表.json> --source <断面の写し> --config <構成名> --out <dir>
 
@@ -18,6 +19,10 @@ TypeScript のビルド時定数（#145）は `ts-build` で同じ形の正本�
   失敗したものを含む）の結果は捨て、`unknown.json` に理由を書く。
   それらからしか見えなかったファイルも UNKNOWN（`GP-5`）。
 - **ヘッダは、それを読む翻訳単位すべてで通らない行だけを空白にする。** 翻訳単位で食い違う行は `include-variance.json`。
+- **構文木は作らせない。** 前処理の判定に要らないので、中身を読み飛ばす包み（scan_wrapper）越しに読ませる。
+  失敗したら、包まずに動かし直した結果を使う。
+- **`--include` の範囲の結果は、全部を動かしたときと同じ。** 範囲のファイルを読みうる翻訳単位を、字句の `#include` から
+  多めに選んで動かす。範囲の外のファイルのことは何も言わない（`scope.json`・`presence.json` の `scope`）。
 - 生成ヘッダが無いと `#include` の解決に失敗する。先に作っておく（CMake の生成ターゲット・Kconfig の `make prepare`。
   docs/analysis-devcontainer.md）。
 """
@@ -26,13 +31,15 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import functools
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable
+import tempfile
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -48,6 +55,7 @@ DROP_WITH_VALUE = frozenset("-o -MF -MT -MQ -Xclang".split())
 DROP_FLAGS = frozenset("-c -M -MM -MD -MMD -MG -MP -S -E".split())
 RANGE_RE = re.compile(r'^\s*Range: \["(.+):(\d+):\d+", "(.+):(\d+):\d+"\]')
 LOC_RE = re.compile(r'^\s*Loc: "(.+):\d+:\d+"')
+GENERATED_EXTS = SOURCE_EXTS | frozenset(".inc .def .gen .td".split())  # ビルドの置き場でたどるもの
 DIRECTIVE_RE = re.compile(r"^\s*#")
 
 
@@ -76,11 +84,43 @@ def entry_argv(entry: dict) -> list[str]:
     return out
 
 
-def run_tu(entry: dict) -> dict:
-    """1 つの翻訳単位で pp-trace を動かし、通らなかった範囲と、読んだファイルを返す。"""
-    pp = shlex.split(os.environ.get(PP_TRACE_ENV, "pp-trace"))
+def run_tu(entry: dict, work: Path | None = None) -> dict:
+    """1 つの翻訳単位で pp-trace を動かし、通らなかった範囲と、読んだファイルを返す。
+
+    work（一時フォルダ）があれば、構文木を作らせない包み越しに読む。失敗したら、包まずに動かし直した結果を正とする。
+    """
     src = os.path.normpath(os.path.join(entry["directory"], entry["file"]))
-    argv = [*pp, "--callbacks=FileChanged,SourceRangeSkipped", src, "--", *entry_argv(entry)]
+    wrapper = scan_wrapper(src, work) if work is not None else None
+    if wrapper is not None:
+        result = trace(entry, src, str(wrapper), ["-w"])
+        if result["exit"] == 0 and src in result["entered"]:
+            return result
+    return trace(entry, src, src, [])
+
+
+def scan_wrapper(src: str, work: Path) -> Path | None:
+    """src を、知らない属性の引数として読ませるファイル。引数は括弧の対応だけを見て読み飛ばされ、前処理だけが走る。
+
+    pp-trace は構文木まで作り、C++ では時間の大半がそこに掛かる（#34 の RocksDB で 1 翻訳単位 3.6 秒が 0.2 秒になる）。
+    包むと主ファイルが変わるので、それを見るマクロを使うファイルは包まない。
+    """
+    try:
+        data = Path(src).read_bytes()
+    except OSError:
+        return None
+    path = Path(src).as_posix()
+    if '"' in path or "\n" in path or b"__INCLUDE_LEVEL__" in data or b"__BASE_FILE__" in data:
+        return None
+    fd, name = tempfile.mkstemp(suffix=Path(src).suffix, dir=work)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(f'[[atlas::scan(\n#include "{path}"\n)]];\n')
+    return Path(name)
+
+
+def trace(entry: dict, src: str, main_file: str, extra: list[str]) -> dict:
+    """pp-trace を 1 回動かして出力を読む。main_file は src か、src を読む包み。"""
+    pp = shlex.split(os.environ.get(PP_TRACE_ENV, "pp-trace"))
+    argv = [*pp, "--callbacks=FileChanged,SourceRangeSkipped", main_file, "--", *entry_argv(entry), *extra]
     try:
         proc = subprocess.run(argv, cwd=entry["directory"], capture_output=True, text=True, errors="replace")
     except FileNotFoundError as e:
@@ -99,7 +139,8 @@ def run_tu(entry: dict) -> dict:
         elif line.strip() == "Reason: EnterFile" and loc and not loc.startswith("<"):
             path = os.path.normpath(loc)
             entered[path] = entered.get(path, 0) + 1
-    entered.setdefault(src, 1)
+    if main_file == src:
+        entered.setdefault(src, 1)
     reason = ""
     if proc.returncode != 0:
         errors = [x for x in proc.stderr.splitlines() if "error" in x]
@@ -130,6 +171,7 @@ def to_ranges(lines: set[int]) -> list[list[int]]:
     return out
 
 
+@functools.cache  # 標準ヘッダの範囲が翻訳単位ごとに数千あり、毎回たどると判定より遅い
 def rel_to(root: Path, path: str) -> str | None:
     try:
         return Path(path).resolve().relative_to(root).as_posix()
@@ -137,12 +179,191 @@ def rel_to(root: Path, path: str) -> str | None:
         return None  # 断面の外（システムのヘッダ・生成物の置き場）
 
 
-def build(entries: list[dict], source: Path, jobs: int = 0, exclude: Path | None = None) -> dict:
-    """翻訳単位ごとの結果を重ね、構成の正本（skipped・variance・unknown・unbuilt）を作る。"""
+INCLUDE_ARG_RE = re.compile(
+    r"^[ \t]*(?:/\*.*?\*/[ \t]*)*(?:#|%:)[ \t]*(include_next|include|import)\b[ \t]*(?:/\*.*?\*/[ \t]*)*"
+    r'(?:"([^"\n]+)"|<([^>\n]+)>|(\S.*))',
+    re.MULTILINE,
+)
+CONDITION_RE = re.compile(r"^\s*(?:/\*.*?\*/\s*)*(?:#|%:)\s*(\w+)\s*(.*)")
+FORCED_INCLUDES = ("-include", "-imacros", "--include", "--imacros", "/FI", "-FI")
+
+
+def source_text(path: Path) -> str:
+    """#include と #if を字句で見るための中身（\\ で続く行はつなぐ）。読めなければ空。"""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return ""
+    text = "\n".join(atlas_unit.inspect_source(data).lines) if b"\0" in data[:4096] else data.decode("latin-1")
+    return re.sub(r"\\\r?\n", " ", text).replace("\r\n", "\n")
+
+
+def has_conditions(text: str) -> bool:
+    """二重に読まないための囲み（#ifndef X・#define X）のほかに、条件の枝があるか。無ければ、読まれた行はすべて通る。"""
+    found = [(m.group(1), m.group(2).split()) for x in text.split("\n") if (m := CONDITION_RE.match(x))]
+    branches = [i for i, (d, _) in enumerate(found) if d.startswith(("if", "el"))]
+    if not branches:
+        return False
+    first, rest = found[0], found[0][1]
+    name = rest[0] if first[0] == "ifndef" and rest else ""
+    if first[0] == "if":
+        m = re.fullmatch(r"!\s*defined\s*\(?\s*(\w+)\s*\)?.*", " ".join(rest))
+        name = m.group(1) if m and "&" not in " ".join(rest) and "|" not in " ".join(rest) else ""
+    guard = branches == [0] and name and found[1][0] == "define" and found[1][1][:1] == [name]
+    return not (guard and found[-1][0] == "endif")
+
+
+class Readers:
+    """範囲のファイルを読みうる翻訳単位を、字句の #include から多めに選ぶ（#if は見ない）。
+
+    決められない #include（マクロで名前を作るもの）を持つファイルは、何でも読みうるとする。
+    ビルドの置き場にある生成ヘッダもたどる。名前は大文字と小文字を区別せず、パスの後ろが合うファイルをすべて候補にする。
+    """
+
+    def __init__(self, entries: list[dict], root: Path, files: Iterable[str]) -> None:
+        self.root = root
+        self.mains = [os.path.normpath(os.path.join(e["directory"], e["file"])) for e in entries]
+        paths = [str(root / f) for f in files]
+        for d in sorted({os.path.normpath(e["directory"]) for e in entries}):
+            if not Path(d).resolve().is_relative_to(root):  # 中にあるものは files に入っている
+                paths += [
+                    str(p) for p in sorted(Path(d).rglob("*")) if p.suffix.lower() in GENERATED_EXTS and p.is_file()
+                ]
+        self.real = {os.path.realpath(p) for p in paths}
+        self.by_name: dict[str, list[str]] = {}
+        for p in sorted(self.real):
+            self.by_name.setdefault(os.path.basename(p).lower(), []).append(p)
+        self.readers: dict[str, set[str]] = {}  # ファイル → それを #include するファイル
+        self.vague: set[str] = set()  # 何を読むか決められないファイル
+        seen: set[str] = set()
+        work = []
+        for e, main_file in zip(entries, self.mains, strict=True):
+            here = os.path.realpath(main_file)
+            work.append(here)
+            for name in self.forced(entry_argv(e), here):
+                self.link(here, self.candidates(name), work)
+        while work:
+            here = work.pop()
+            if here in seen:
+                continue
+            seen.add(here)
+            for m in INCLUDE_ARG_RE.finditer(source_text(Path(here))):
+                name = m.group(2) or m.group(3)
+                if not name:
+                    self.vague.add(here)
+                    continue
+                near = os.path.realpath(os.path.join(os.path.dirname(here), name))
+                quoted = m.group(2) and m.group(1) != "include_next"  # "…" はまず同じ場所を見る
+                self.link(here, [near] if quoted and near in self.real else self.candidates(name), work)
+
+    def forced(self, argv: list[str], here: str) -> list[str]:
+        """コマンドで先に読ませるファイル（-include）。応答ファイル（@…）は中身を見ないので、決められないとする。"""
+        out, args = [], [a for a in argv if a != "-Xclang"]
+        for i, arg in enumerate(args):
+            if arg in FORCED_INCLUDES:
+                out += args[i + 1 : i + 2]
+            elif arg.startswith("@"):
+                self.vague.add(here)
+            else:
+                out += [
+                    arg[len(f) :].lstrip("=")
+                    for f in FORCED_INCLUDES
+                    if arg.startswith(f) and arg != f and "pch" not in arg
+                ]
+        return out
+
+    def candidates(self, name: str) -> list[str]:
+        tail = os.path.normpath(name.strip().replace("\\", "/")).replace(os.sep, "/").lower()
+        while tail.startswith("../"):
+            tail = tail[3:]
+        same = self.by_name.get(tail.rsplit("/", 1)[-1], [])
+        hits = [p for p in same if p.replace(os.sep, "/").lower().endswith("/" + tail.lstrip("/"))]
+        return hits or same  # パスの後ろが合わないもの（-I の付け替え・リンク）は、名前だけで
+
+    def link(self, here: str, targets: list[str], work: list[str]) -> None:
+        for t in targets:
+            self.readers.setdefault(t, set()).add(here)
+            work.append(t)
+
+    def of(self, starts: Iterable[str]) -> list[int]:
+        """starts（断面からの相対パス）のどれかを読みうる翻訳単位の番号。#include の段が少ないものから。"""
+        level = sorted({os.path.realpath(self.root / s) for s in starts} | (self.vague if starts else set()))
+        order: dict[str, int] = {p: 0 for p in level}
+        depth = 0
+        while level:
+            depth += 1
+            level = sorted({r for p in level for r in self.readers.get(p, ()) if r not in order})
+            order.update(dict.fromkeys(level, depth))
+        hits = [(order[p], i) for i, m in enumerate(self.mains) if (p := os.path.realpath(m)) in order]
+        return [i for _, i in sorted(hits)]
+
+
+def run_scope(entries: list[dict], root: Path, want: set[str], files: list[str], run: Callable) -> list[dict]:
+    """範囲 want の結果が、全部の翻訳単位を動かしたときと同じになるだけの翻訳単位を動かす。
+
+    条件の枝があるファイルは、それを読みうる翻訳単位を全部動かす（通る行が翻訳単位で違いうる）。枝の無いファイルは、
+    読まれたことが 1 回分かればよいので、近い翻訳単位から順に、見つかるまで動かす。
+    """
+    readers = Readers(entries, root, files)
+    plain = {f for f in want if not has_conditions(source_text(root / f))}
+    mains = {rel_to(root, m) for m in readers.mains}
+    done = dict.fromkeys(readers.of(sorted((want - plain) | (want & mains))))
+    results = run([entries[i] for i in done])
+
+    def settled() -> set[str]:
+        seen: set[str] = set()
+        for r in results:
+            if r["exit"] == 0:
+                cut = {
+                    rel_to(root, path) for path, _, _ in r["skipped"]
+                }  # 囲みの名前が重なって丸ごと飛ばされたものは数えない
+                seen |= {rel for f in r["entered"] if (rel := rel_to(root, f))} - cut
+        return seen
+
+    left, size = plain - settled(), 8
+    while left:
+        ask = [i for i in readers.of(sorted(left)) if i not in done][:size]
+        if not ask:
+            break
+        done.update(dict.fromkeys(ask))
+        results += run([entries[i] for i in ask])
+        left, size = left - settled(), size * 2
+    return results
+
+
+def build(
+    entries: list[dict],
+    source: Path,
+    jobs: int = 0,
+    exclude: Path | None = None,
+    include: list[str] | None = None,
+) -> dict:
+    """翻訳単位ごとの結果を重ね、構成の正本（skipped・variance・unknown・unbuilt）を作る。
+
+    include（glob）があれば、合うファイルだけの正本を作る。範囲の中の結果は、全部を動かしたときと同じになる。
+    """
     root = source.resolve()
     outside = exclude.resolve() if exclude is not None else None
-    with ThreadPoolExecutor(max_workers=jobs or os.cpu_count() or 1) as pool:
-        results = list(pool.map(run_tu, entries))
+    files = sorted(
+        p.relative_to(root).as_posix()
+        for p in root.rglob("*")
+        if p.is_file()
+        and ".git" not in p.relative_to(root).parts
+        and not (outside is not None and p.resolve().is_relative_to(outside))  # 出力先を断面の中に置いたとき
+    )
+    all_sources = [f for f in files if Path(f).suffix.lower() in SOURCE_EXTS]
+    want = {f for f in all_sources if atlas_units.matches(f, include)} if include else set(all_sources)
+    if include and not want:
+        raise ViewError(f"--include に合うソースのファイルがありません: {' '.join(include)}")
+    with (
+        tempfile.TemporaryDirectory(prefix="atlas-view-") as work,
+        ThreadPoolExecutor(max_workers=jobs or os.cpu_count() or 1) as pool,
+    ):
+
+        def run(some: list[dict]) -> list[dict]:
+            return list(pool.map(lambda e: run_tu(e, Path(work)), some))
+
+        results = run_scope(entries, root, want, files, run) if include else run(entries)
     seen_ok: dict[str, int] = {}  # 成功した翻訳単位のうち、そのファイルを読んだ数
     skip_count: dict[str, dict[int, int]] = {}  # ファイル → 行 → 通らなかった翻訳単位の数
     unknown, seen_failed = [], set()
@@ -152,6 +373,10 @@ def build(entries: list[dict], source: Path, jobs: int = 0, exclude: Path | None
         if rel not in line_cache:
             line_cache[rel] = atlas_unit.inspect_source((root / rel).read_bytes()).lines  # 行の分け方をそろえる（#85）
         return line_cache[rel]
+
+    @functools.cache
+    def directives_of(rel: str) -> set[int]:
+        return directive_lines(lines_of(rel))
 
     for r in sorted(results, key=lambda x: x["tu"]):
         entered = {rel: n for f, n in r["entered"].items() if (rel := rel_to(root, f))}
@@ -168,7 +393,7 @@ def build(entries: list[dict], source: Path, jobs: int = 0, exclude: Path | None
             rel = rel_to(root, path)
             if rel is None:
                 continue
-            keep = directive_lines(lines_of(rel))
+            keep = directives_of(rel)
             row = hits.setdefault(rel, {})
             for n in range(start, end + 1):
                 if n not in keep:
@@ -192,15 +417,12 @@ def build(entries: list[dict], source: Path, jobs: int = 0, exclude: Path | None
         if some:
             variance[rel] = to_ranges(some)
     built = set(seen_ok)
-    all_sources = sorted(
-        p.relative_to(root).as_posix()
-        for p in root.rglob("*")
-        if p.is_file()
-        and p.suffix.lower() in SOURCE_EXTS
-        and ".git" not in p.relative_to(root).parts
-        and not (outside is not None and p.resolve().is_relative_to(outside))  # 出力先を断面の中に置いたとき
-    )
-    return {
+    if include:  # 範囲の外は、読む翻訳単位を全部は動かしていないので何も言わない
+        skipped = [r for r in skipped if r["path"] in want]
+        variance = {rel: rows for rel, rows in variance.items() if rel in want}
+        built, seen_failed = built & want, seen_failed & want
+        all_sources = [p for p in all_sources if p in want]
+    out = {
         "skipped": skipped,
         "variance": variance,
         "unknown": {"tus": unknown, "files": sorted(seen_failed)},
@@ -208,6 +430,13 @@ def build(entries: list[dict], source: Path, jobs: int = 0, exclude: Path | None
         "built": sorted(built),
         "translation_units": len(results),
     }
+    if include:
+        out["scope"] = {
+            "include": sorted(set(include)),
+            "files": len(want),
+            "translation_units": {"run": len(results), "all": len(entries)},
+        }
+    return out
 
 
 def include_closure(root: Path, starts: set[str], lines_of: Callable[[str], list[str]]) -> set[str]:
@@ -236,6 +465,10 @@ def write(out: Path, result: dict, source: Path, materialize: bool) -> None:
     dump("include-variance.json", result["variance"])
     dump("unknown.json", result["unknown"])
     (out / "unbuilt.txt").write_text("".join(p + "\n" for p in result["unbuilt"]), encoding="utf-8")
+    if result.get("scope"):
+        dump("scope.json", result["scope"])
+    else:
+        (out / "scope.json").unlink(missing_ok=True)  # 前に範囲を絞って作った記録を残さない
     if materialize:
         # 構成ビューは、この構成で読むファイルの写しをすべて持つ（通らない行が無いファイルもそのまま写す）。
         # 通らない行のあるファイルだけを写すと、生成役が「ファイルがありません」で止まる（#34 S0 で見つけた）。
@@ -245,6 +478,9 @@ def write(out: Path, result: dict, source: Path, materialize: bool) -> None:
             by_path.setdefault(rel, set())
         for r in result["skipped"]:
             by_path.setdefault(r["path"], set()).update(range(r["start"], r["end"] + 1))
+        for old in sorted((out / "view").rglob("*")):  # 前に広い範囲で作った写しを、いまの結果と取り違えない
+            if old.is_file() and old.relative_to(out / "view").as_posix() not in by_path:
+                old.unlink()
         for rel, blank in sorted(by_path.items()):
             dest = out / "view" / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -285,9 +521,15 @@ def presence(out: Path, configs: list[str]) -> dict:
 
     - `files`: ファイル → [{"lines": [開始, 終了], "configs": [その行が通る構成]}]。すべての構成で通る行は載せない
       （presence: all）。どの構成でも通らない行は configs が空（never-built）。
+    - `scope`: 範囲を絞って作ったときの glob。その外のソースのことは、何も言っていない。
     - `unknown`: ファイル → [確定できなかった構成]。その構成では、通るとも通らないとも言わない（`GP-5`）。
       ほかの構成の行の集合にも、その構成は入れない。
     """
+    scopes = {cfg: view_scope(out / cfg) for cfg in configs}
+    if len({tuple(x) for x in scopes.values()}) > 1:
+        shown = "・".join(f"{c}: {' '.join(x) or '全部'}" for c, x in scopes.items())
+        raise ViewError(f"構成ごとに範囲（--include）が違います。同じ範囲で build し直してください（{shown}）")
+    scope = scopes[configs[0]] if configs else []
     skipped: dict[str, dict[str, set[int]]] = {}
     unknown: dict[str, list[str]] = {}
     for cfg in configs:
@@ -305,7 +547,21 @@ def presence(out: Path, configs: list[str]) -> dict:
             groups.setdefault(alive, set()).add(n)
         rows = [{"lines": [a, b], "configs": list(alive)} for alive, ns in groups.items() for a, b in to_ranges(ns)]
         files[rel] = sorted(rows, key=lambda x: x["lines"])
-    return {"files": files, "unknown": {rel: sorted(cs) for rel, cs in sorted(unknown.items())}}
+    table: dict = {"files": files, "unknown": {rel: sorted(cs) for rel, cs in sorted(unknown.items())}}
+    if scope:
+        table["scope"] = scope
+    return table
+
+
+def view_scope(base: Path) -> list[str]:
+    """構成ビュー（views/<構成>）を作った範囲の glob。絞っていなければ空。"""
+    path = base / "scope.json"
+    return list(json.loads(path.read_text(encoding="utf-8"))["include"]) if path.is_file() else []
+
+
+def beyond_scope(scope: list[str], path: str) -> bool:
+    """path が、構成ビューを作った範囲の外のソースか（通るとも通らないとも言えない）。"""
+    return bool(scope) and Path(path).suffix.lower() in SOURCE_EXTS and not atlas_units.matches(path, scope)
 
 
 def overlapping(presence: dict, path: str, start: int, end: int) -> list[dict]:
@@ -341,6 +597,12 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--config", required=True)
     b.add_argument("--out", required=True)
     b.add_argument("--jobs", type=int, default=0)
+    b.add_argument(
+        "--include",
+        action="append",
+        default=[],
+        help="調査するファイルの glob（繰り返せる。plan units の --include と同じ書き方）。既定は全部",
+    )
     b.add_argument("--materialize", action="store_true", help="構成ビュー本体（通らない行を空白にした写し）も作る")
     t = sub.add_parser("ts-build", help="TypeScript のビルド時定数で 1 つの構成の正本を作る（#145）")
     t.add_argument("--defines", required=True, help="atlas_tsconst.py extract が出す定数の表")
@@ -355,11 +617,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "build":
             source = Path(args.source)
-            result = build(load_entries(Path(args.compile_commands)), source, args.jobs, Path(args.out))
+            result = build(load_entries(Path(args.compile_commands)), source, args.jobs, Path(args.out), args.include)
             write(Path(args.out) / args.config, result, source, args.materialize)
             n_unknown = len(result["unknown"]["tus"])
+            scope = result.get("scope")
+            whole = f"/{scope['translation_units']['all']}（範囲 {scope['files']} ファイル）" if scope else ""
             print(
-                f"{args.config}: 翻訳単位 {result['translation_units']}・通らない範囲 {len(result['skipped'])}・"
+                f"{args.config}: 翻訳単位 {result['translation_units']}{whole}・通らない範囲 {len(result['skipped'])}・"
                 f"確定できない翻訳単位 {n_unknown}・ビルドに入らないファイル {len(result['unbuilt'])}"
             )
             return 1 if n_unknown else 0
