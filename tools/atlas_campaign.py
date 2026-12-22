@@ -14,6 +14,7 @@ docs/designs/review-status-and-audit.md の「確認キャンペーン」を、�
 
 from __future__ import annotations
 
+import datetime as _dt
 import re
 
 import atlas_review
@@ -66,12 +67,20 @@ def assign(units: list[dict], reviewers: list[str], current: dict[str, dict]) ->
     return out
 
 
+def is_date(text: str) -> bool:
+    """暦にある日付か（2026-02-31 のような、形だけ合うものは通さない。#210）。"""
+    try:
+        return bool(DATE_RE.match(text)) and bool(_dt.date.fromisoformat(text))
+    except ValueError:
+        return False
+
+
 def plan_problems(plan: dict, units: set[str]) -> list[str]:
     problems = []
     if not NAME_RE.match(str(plan.get("name", ""))):
         problems.append("キャンペーンの名前は英小文字・数字・ハイフンです")
     for key in ("start", "end"):
-        if plan.get(key) and not DATE_RE.match(str(plan[key])):
+        if plan.get(key) and not is_date(str(plan[key])):
             problems.append(f"{key} は YYYY-MM-DD です: {plan[key]}")
     if plan.get("start") and plan.get("end") and plan["start"] > plan["end"]:
         problems.append("期間の終わりが始まりより前です")

@@ -891,20 +891,25 @@ def evidence_changed(recorded: str, now: dict) -> bool:
 # ---- 監査（#38） ----------------------------------------------------------------------------------
 
 
-def tainted_by_disputes(units: list[dict], states: dict[str, str]) -> dict[str, str]:
-    """否認された単位を入力に持つ上位の単位（依存をたどる）。値は元の否認の単位。"""
+def reviewed_time(statement: dict) -> _dt.datetime:
+    return _dt.datetime.fromisoformat(statement["reviewed_at"].replace("Z", "+00:00"))
+
+
+def tainted_by_disputes(units: list[dict], states: dict[str, str]) -> dict[str, list[str]]:
+    """否認された単位を入力に持つ上位の単位（依存をたどる）。値は元の否認の単位（名前の順）。"""
     users: dict[str, list[str]] = defaultdict(list)
     for u in units:
         for src in u.get("inputs", []):
             users[src].append(u["id"])
-    tainted: dict[str, str] = {}
+    tainted: dict[str, list[str]] = {}
     for root in sorted(k for k, v in states.items() if v == "disputed"):
-        stack = list(users.get(root, []))
+        stack, seen = list(users.get(root, [])), {root}
         while stack:
             u = stack.pop()
-            if u in tainted or u == root:
+            if u in seen:
                 continue
-            tainted[u] = root
+            seen.add(u)
+            tainted.setdefault(u, []).append(root)
             stack.extend(users.get(u, []))
     return tainted
 
@@ -952,13 +957,17 @@ def audit(
             add(u["id"], "stale", "根拠のコードが変わった", s)
         elif u.get("kind") in TIME_KINDS:
             days = IMPORTANT_EXPIRY_DAYS if u.get("important") else EXPIRY_DAYS
-            reviewed = _dt.datetime.fromisoformat(s["reviewed_at"].replace("Z", "+00:00")).date()
+            reviewed = reviewed_time(s).date()
             if (today - reviewed).days > days:
                 add(u["id"], "stale", f"確認から {days} 日を過ぎた（外部境界・運用前提の単位）", s)
         if states.get(u["id"]) in REVIEWED and u["id"] in (expired or {}):
             add(u["id"], "stale", (expired or {})[u["id"]], s)
-    for unit, root in sorted(tainted_by_disputes(units, states).items()):
-        if states.get(unit) in REVIEWED:
+    for unit, roots in sorted(tainted_by_disputes(units, states).items()):
+        if states.get(unit) not in REVIEWED:
+            continue
+        # 否認の後に人が確認した単位は、否認を知ったうえの判断なので戻さない（毎回の監査で上書きしない。#217）
+        root = next((r for r in roots if reviewed_time(latest[r]) >= reviewed_time(latest[unit])), None)
+        if root:
             add(unit, "stale", f"入力の単位 {root} が否認された", latest[unit])
     return out
 
@@ -980,6 +989,7 @@ def audit_report(date: str, added: list[dict], latest: dict[str, dict], units: l
 # ---- 変更からの対応付け（#26） ------------------------------------------------------------------------
 
 BINARY_RE = re.compile(r"^Binary files (.+) differ$")
+WHOLE_FILE = 0  # 変わった行の集合に入れると、ファイル全体が変わったことを表す（行の差分が無いとき。#197）
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -1017,6 +1027,18 @@ def binary_paths(pair: str) -> tuple[str, str]:
     return next((p for p in split if p[0] == p[1] or "" in p), split[0] if split else ("", ""))
 
 
+def same_pair(pair: str) -> str:
+    """「a/<パス> b/<パス>」が同じパスなら、そのパス（名前を変えた差分では空）。"""
+    half = len(pair) // 2
+    old, new = diff_path(pair[:half], "a/"), diff_path(pair[half + 1 :], "b/")
+    return new if old == new else ""
+
+
+def touches(lines: set[int], start: int, end: int) -> bool:
+    """変わった行が範囲に当たるか（ファイル全体が変わったときは、どの範囲にも当たる）。"""
+    return WHOLE_FILE in lines or any(start <= n <= end for n in lines)
+
+
 def parse_diff(text: str) -> tuple[dict[str, set[int]], list[str]]:
     """統合形式の差分から、前の断面で変わった行（パス → 行の集合）と、新しいファイルを取り出す。"""
     changed, added, _ = parse_diff_full(text)
@@ -1033,7 +1055,7 @@ def parse_diff_full(text: str) -> tuple[dict[str, set[int]], list[str], list[tup
     changed: dict[str, set[int]] = defaultdict(set)
     added: list[str] = []
     renames: list[tuple[str, str]] = []
-    old_path = new_path = rename_from = ""
+    old_path = new_path = rename_from = pair = ""
     rem_old = rem_new = 0
     cursor = 0
     removed = False
@@ -1061,6 +1083,7 @@ def parse_diff_full(text: str) -> tuple[dict[str, set[int]], list[str], list[tup
         line = line.removesuffix("\r")
         if line.startswith("diff --git "):
             old_path = new_path = rename_from = ""
+            pair = same_pair(line[len("diff --git ") :])
         elif line.startswith("rename from "):
             rename_from = diff_path(line[len("rename from ") :])
         elif line.startswith("rename to ") and rename_from:
@@ -1074,9 +1097,14 @@ def parse_diff_full(text: str) -> tuple[dict[str, set[int]], list[str], list[tup
                 added.append(new_path)
         elif m := BINARY_RE.match(line):
             # 行の差分が無い（--text を付けない差分の UTF-16 など。#93）: ファイル全体を新しいものとして確認に回す
-            new_path = binary_paths(m.group(1))[1]
+            old_path, new_path = binary_paths(m.group(1))
+            if old_path:
+                changed[old_path].add(WHOLE_FILE)
             if new_path:
                 added.append(new_path)
+        elif line == "GIT binary patch" and pair:  # git diff --binary の形
+            changed[pair].add(WHOLE_FILE)
+            added.append(pair)
         else:
             m = HUNK_RE.match(line)
             if m:
@@ -1134,7 +1162,7 @@ def map_changes(
     for f in sorted(facts, key=lambda x: x["id"]):
         for ref in f.get("refs", []):
             lines = changed.get(ref["path"], set())
-            direct = any(ref["start"] <= n <= ref["end"] for n in lines)
+            direct = touches(lines, ref["start"], ref["end"])
             if direct:
                 hit(f, "直接", f"{ref['path']}:{ref['start']}-{ref['end']}")
             if ref["path"] in moved:  # 名前の変更と行の変更は、両方あれば両方出す（#166）
@@ -1178,7 +1206,7 @@ def update_worklist(
     known = set()
 
     def overlaps(ref: dict) -> bool:
-        return any(int(ref["start"]) <= n <= int(ref["end"]) for n in changed.get(ref["path"], set()))
+        return touches(changed.get(ref["path"], set()), int(ref["start"]), int(ref["end"]))
 
     for spec in specs:
         for src in spec.get("sources", []):

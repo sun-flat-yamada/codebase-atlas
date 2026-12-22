@@ -79,6 +79,21 @@ def make_fact(
     return fact
 
 
+def date_problems(f: dict) -> list[str]:
+    """確かめた日と期限が、暦の日付として決まるか（形だけ合う 2026-02-31 や、暦に収まらない期限を通さない。#210）。"""
+    problems = []
+    if not DATE_RE.match(str(f.get("verified_on", ""))):
+        problems.append("最後に確かめた日（verified_on）は YYYY-MM-DD です")
+    if not isinstance(f.get("expires_days"), int) or f["expires_days"] < 1:
+        problems.append("期限（expires_days）は 1 以上の日数です")
+    if not problems:
+        try:
+            expires_on(f)
+        except (ValueError, OverflowError):
+            problems.append(f"確かめた日と期限が暦の日付になりません: {f['verified_on']} から {f['expires_days']} 日")
+    return problems
+
+
 def fact_problems(f: dict, where: str, units: set[str] | None = None, code_facts: set[str] | None = None) -> list[str]:
     """1 行（1 つの版）の形。units・code_facts を渡すと、結び先と食い違いの相手が実在するかも見る。"""
     problems: list[str] = []
@@ -108,10 +123,7 @@ def fact_problems(f: dict, where: str, units: set[str] | None = None, code_facts
         problems.append(f"{where}: 出典の種類は {'・'.join(SOURCE_KINDS)} のどれかです")
     if not str(src.get("cite", "")).strip():
         problems.append(f"{where}: 出典（source.cite。聞き取りの日と相手、運用記録の場所など）が要ります")
-    if not DATE_RE.match(str(f.get("verified_on", ""))):
-        problems.append(f"{where}: 最後に確かめた日（verified_on）は YYYY-MM-DD です")
-    if not isinstance(f.get("expires_days"), int) or f["expires_days"] < 1:
-        problems.append(f"{where}: 期限（expires_days）は 1 以上の日数です")
+    problems += [f"{where}: {why}" for why in date_problems(f)]
     if "refs" in f:
         problems.append(f"{where}: 人由来の事実はコードの根拠（refs）を持ちません（コードの根拠は facts/ledger.jsonl）")
     if units is not None and f.get("unit") and f["unit"] not in units:

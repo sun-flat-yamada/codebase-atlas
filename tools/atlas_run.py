@@ -1815,7 +1815,11 @@ def read_ops(repo: Path) -> tuple[list[dict], list[str]]:
 
 
 def ops_facts(repo: Path) -> dict[str, dict]:
-    return atlas_ops.fold(read_ops(repo)[0])
+    current = atlas_ops.fold(read_ops(repo)[0])
+    for fid, f in current.items():  # 期限を計算する前に、どの事実が悪いかを言って止まる（#210）
+        for why in atlas_ops.date_problems(f):
+            raise InputError(f"{atlas_ops.OPS_FILE}: {fid}: {why}")
+    return current
 
 
 def read_items(repo: Path) -> list[dict]:
@@ -2642,8 +2646,6 @@ def cmd_review_audit(args: argparse.Namespace) -> int:
         units, latest, unit_current(repo, cfg, commit), today_, now_iso(), commit, atlas_ops.expired_units(ops, today_)
     )
     append_statements(repo, added)
-    report = repo / "review" / "audit" / f"{today_.isoformat()}.md"
-    report.parent.mkdir(parents=True, exist_ok=True)
     late = [
         f"- {f['id']} {f['title']}（期限 {atlas_ops.expires_on(f).isoformat()}）"
         for f in atlas_ops.expired(ops, today_)
@@ -2651,12 +2653,27 @@ def cmd_review_audit(args: argparse.Namespace) -> int:
     text = atlas_review.audit_report(today_.isoformat(), added, latest, units)
     text += "\n## 期限を過ぎた人・運用由来の根拠（確かめ直して ops verify で記録する）\n\n"
     text += "\n".join(late or ["- なし"]) + "\n"
-    report.write_text(text, encoding="utf-8")
+    write_audit_report(repo, today_.isoformat(), text, [s["unit"] for s in added], late)
     write_review_states(repo)
     for s in added:
         print(f"{s['unit']}\t{s['status']}\t{s['reason']}")
     print(f"audited {len(units)} units, changed {len(added)}")
     return 0
+
+
+def write_audit_report(repo: Path, date: str, text: str, units: list[str], late: list[str]) -> None:
+    """監査の報告を書く。同じ日の前の報告は消さず、新しく分かったことがあるときだけ番号を付けて足す（#207）。"""
+    folder = repo / "review" / "audit"
+    folder.mkdir(parents=True, exist_ok=True)
+    path, n = folder / f"{date}.md", 1
+    said = ""
+    while path.is_file():
+        said += path.read_text(encoding="utf-8")
+        n += 1
+        path = folder / f"{date}-{n}.md"
+    if said and not units and all(x in said for x in late):
+        return
+    path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def cmd_review_check(args: argparse.Namespace) -> int:

@@ -636,7 +636,8 @@ class MapTest(ReviewCase):
             "Binary files a/x and y.bin and b/x and y.bin differ\nBinary files /dev/null and b/n w.bin differ\n"
         )
         changed, added, renames = atlas_review.parse_diff_full(text)
-        self.assertEqual(changed, {"日.c": {2}, "my dir/f.c": {5}})
+        whole = {atlas_review.WHOLE_FILE}
+        self.assertEqual(changed, {"日.c": {2}, "my dir/f.c": {5}, "x and y.bin": whole})
         self.assertEqual(added, ["n w.bin", "x and y.bin"])
         self.assertEqual(renames, [("日.c", '日 "x".c')])
 
@@ -674,9 +675,9 @@ class MapTest(ReviewCase):
     def test_binary_diff_is_reviewed_as_a_whole_file(self):
         # --text を付けない差分の UTF-16 などは行の差分が無い（#93）
         diff = "diff --git a/res/app.rc b/res/app.rc\nBinary files a/res/app.rc and b/res/app.rc differ\n"
-        self.assertEqual(atlas_review.parse_diff(diff), ({}, ["res/app.rc"]))
+        self.assertEqual(atlas_review.parse_diff(diff), ({"res/app.rc": {atlas_review.WHOLE_FILE}}, ["res/app.rc"]))
         gone = "Binary files a/res/old.rc and /dev/null differ\n"
-        self.assertEqual(atlas_review.parse_diff(gone), ({}, []))
+        self.assertEqual(atlas_review.parse_diff(gone), ({"res/old.rc": {atlas_review.WHOLE_FILE}}, []))
 
     def test_untouched_range_and_referrers(self):
         changed, added = atlas_review.parse_diff("--- a/src/net.c\n+++ b/src/net.c\n@@ -8 +8 @@\n-x\n+y\n")

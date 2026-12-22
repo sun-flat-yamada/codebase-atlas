@@ -243,6 +243,14 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- Review, audit and context fixes from the same re-check:
+  - A truncated context ends at a declaration boundary instead of inside a function (#196). Units whose context is
+    truncated are reported as outdated once.
+  - A file whose diff has no lines (`Binary files … differ`, `GIT binary patch`) now brings up the units that use it as
+    evidence, in `review map` and `units worklist` (#197).
+  - A second `review audit` on the same day writes `<date>-2.md` when it finds something new, and keeps the first report (#207).
+  - `ops add`, `ops verify` and the gates refuse dates that do not exist (`2026-02-31`), and so do campaign plans (#210).
+  - A unit that a person confirmed after an input was disputed is no longer set back to stale by every audit (#217).
 - Investigation runner fixes from the re-check of the changes made between 2026-12-18 and 2026-12-21:
   - Results are committed even when the `.gitignore` of the target matches them (#213). `codebase-atlas/.gitignore` now
     starts with `!*`; `upgrade-tool` and the next `start` repair older installs on the mainline when no run is open (files that the
