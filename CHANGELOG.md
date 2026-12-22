@@ -249,8 +249,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   - A file whose diff has no lines (`Binary files … differ`, `GIT binary patch`) now brings up the units that use it as
     evidence, in `review map` and `units worklist` (#197).
   - A second `review audit` on the same day writes `<date>-2.md` when it finds something new, and keeps the first report (#207).
-  - `ops add`, `ops verify` and the gates refuse dates that do not exist (`2026-02-31`), and so do campaign plans (#210).
-  - A unit that a person confirmed after an input was disputed is no longer set back to stale by every audit (#217).
+  - `ops add`, `ops verify`, `review record` and the gates refuse dates that do not exist (`2026-02-31`), and so do campaign
+    plans (#210). The gate names the line; `ops verify` and `ops retire` can repair a record that an older version accepted.
+  - A unit that a person confirmed after an input was disputed is no longer set back to stale by every audit (#217). "After"
+    means both by time and by the order in the ledger, so a dispute imported later still counts.
 - Investigation runner fixes from the re-check of the changes made between 2026-12-18 and 2026-12-21:
   - Results are committed even when the `.gitignore` of the target matches them (#213). `codebase-atlas/.gitignore` now
     starts with `!*`; `upgrade-tool` and the next `start` repair older installs on the mainline when no run is open (files that the

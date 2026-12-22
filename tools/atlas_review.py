@@ -891,8 +891,21 @@ def evidence_changed(recorded: str, now: dict) -> bool:
 # ---- 監査（#38） ----------------------------------------------------------------------------------
 
 
+NO_TIME = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
+
+
 def reviewed_time(statement: dict) -> _dt.datetime:
-    return _dt.datetime.fromisoformat(statement["reviewed_at"].replace("Z", "+00:00"))
+    """確認の時刻。暦に無い時刻（2026-02-31 など）を書いた古い記録は、いちばん古いものとして扱う（監査を止めない）。"""
+    try:
+        return _dt.datetime.fromisoformat(statement["reviewed_at"].replace("Z", "+00:00"))
+    except ValueError:
+        return NO_TIME
+
+
+def later(dispute: dict, confirmed: dict, order: dict[str, int]) -> bool:
+    """否認が、確認の時刻より後か、確認の後に台帳へ入ったか。"""
+    at = [order.get(s["statement_id"], 0) for s in (dispute, confirmed)]
+    return at[0] > at[1] or reviewed_time(dispute) >= reviewed_time(confirmed)
 
 
 def tainted_by_disputes(units: list[dict], states: dict[str, str]) -> dict[str, list[str]]:
@@ -922,12 +935,15 @@ def audit(
     now_iso: str,
     commit: str,
     expired: dict[str, str] | None = None,
+    order: dict[str, int] | None = None,
 ) -> list[dict]:
     """監査で追記する記録（生成器の名前で、未確認か要再確認だけ）。
 
     current: 単位ごとのいまの {"evidence_hash", "item_versions"}。
     expired: 人・運用由来の根拠の期限を過ぎた単位 → 理由（atlas_ops.expired_units。#119）。
+    order: statement_id → 台帳の中の順番。後から取り込んだ否認（時刻は前）を、確認した人が知っていたとは言わない。
     """
+    order = order or {}
     out: list[dict] = []
     states = {u["id"]: latest[u["id"]]["status"] for u in units if u["id"] in latest}
 
@@ -965,8 +981,10 @@ def audit(
     for unit, roots in sorted(tainted_by_disputes(units, states).items()):
         if states.get(unit) not in REVIEWED:
             continue
-        # 否認の後に人が確認した単位は、否認を知ったうえの判断なので戻さない（毎回の監査で上書きしない。#217）
-        root = next((r for r in roots if reviewed_time(latest[r]) >= reviewed_time(latest[unit])), None)
+        # 否認の後に人が確認した単位は、否認を知ったうえの判断なので戻さない（毎回の監査で上書きしない。#217）。
+        # 後とは、時刻でも台帳の順でも後のこと
+        mine = latest[unit]
+        root = next((r for r in roots if later(latest[r], mine, order)), None)
         if root:
             add(unit, "stale", f"入力の単位 {root} が否認された", latest[unit])
     return out
@@ -1055,7 +1073,7 @@ def parse_diff_full(text: str) -> tuple[dict[str, set[int]], list[str], list[tup
     changed: dict[str, set[int]] = defaultdict(set)
     added: list[str] = []
     renames: list[tuple[str, str]] = []
-    old_path = new_path = rename_from = pair = ""
+    old_path = new_path = rename_from = pair = mode = ""
     rem_old = rem_new = 0
     cursor = 0
     removed = False
@@ -1084,6 +1102,9 @@ def parse_diff_full(text: str) -> tuple[dict[str, set[int]], list[str], list[tup
         if line.startswith("diff --git "):
             old_path = new_path = rename_from = ""
             pair = same_pair(line[len("diff --git ") :])
+            mode = ""
+        elif line.startswith(("deleted file mode ", "new file mode ")):
+            mode = line.split(" ", 1)[0]
         elif line.startswith("rename from "):
             rename_from = diff_path(line[len("rename from ") :])
         elif line.startswith("rename to ") and rename_from:
@@ -1103,8 +1124,10 @@ def parse_diff_full(text: str) -> tuple[dict[str, set[int]], list[str], list[tup
             if new_path:
                 added.append(new_path)
         elif line == "GIT binary patch" and pair:  # git diff --binary の形
-            changed[pair].add(WHOLE_FILE)
-            added.append(pair)
+            if mode != "new":
+                changed[pair].add(WHOLE_FILE)
+            if mode != "deleted":
+                added.append(pair)
         else:
             m = HUNK_RE.match(line)
             if m:
