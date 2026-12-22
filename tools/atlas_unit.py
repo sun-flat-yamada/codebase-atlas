@@ -749,12 +749,11 @@ def accepted_claims(output: dict, verdict: dict, fact_id_of, generated: int) -> 
 
 def only_these_claims(ids: list[str]) -> str:
     """作り直した後の検証に添える、確かめる主張の一覧（ほかは前の検証で確かめてあり、変わっていない）。"""
-    return (
-        "# 今回確かめる主張\n\n次の主張だけを確かめ、checked にもこれだけを書きます。"
-        "ほかの主張は前の検証で確かめてあり、その後に変わっていません（明らかな誤りに気づいたときだけ problems に挙げます）。要約は全体を確かめます。\n\n"
-        + "\n".join(f"- {i}" for i in ids)
-        + "\n"
+    head = (
+        "次の主張だけを確かめ、checked にもこれだけを書きます。ほかの主張は前の検証で確かめてあり、その後に変わっていません"
+        "（明らかな誤りに気づいたときだけ problems に挙げます）。要約は全体を確かめます。"
     )
+    return "\n".join(["# 今回確かめる主張", "", head, "", *(f"- {i}" for i in ids)]) + "\n"
 
 
 def drop_claims(output: dict, verdict: dict, fact_id_of, generated: int) -> tuple[dict | None, list[dict], str]:
