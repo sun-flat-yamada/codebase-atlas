@@ -61,3 +61,4 @@ RocksDB の遅延の比（`SetupDelay`）と挿入の失敗（`HandleMemTableIns
   選んだ ID は `bench/*/review-sample.json` にある。
 - 判定のファイルは報告書の文から起こし直したもので、判定に使った事実の ID は残っていない。
 - mojo の台帳に `plan gaps` をかけると 11 単位になる（作るだけで、動かしていない）。1 単位の費用が S1 と同じなら約 2 ドル。
+  → [走らせて測った](2026-12-22-s1-mojo-mechanisms.md)。

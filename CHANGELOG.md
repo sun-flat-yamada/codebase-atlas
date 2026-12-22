@@ -14,6 +14,8 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   element cites facts, and a separate call verifies them. `atlas_run.py agree` records what people agreed for the NLR method.
   New installs require all three at `finish` (`ATLAS_ANALYSIS`; about $3.5 in one trial on 2,031 facts); older installs do not.
   See `docs/designs/analysis-lenses.md`.
+- Measured `plan mechanism` and `plan gaps` on the mojo pilot (#34): `docs/evaluations/2026-12-22-s1-mojo-mechanisms.md`.
+  `bench/s0-rocksdb/run_units.sh` takes `ONLY`, a pattern of unit names to run.
 - Review of the RocksDB S0 and mojo S1 results (#34, #226-#238): `docs/evaluations/2026-12-22-results-review.md`. The effect
   of the changes on a new run has not been measured.
 - `atlas_run.py units gaps` counts code no fact cites, without an LLM, and `plan gaps` adds units for just those ranges, including
@@ -264,6 +266,8 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- `atlas_view.py` reads builds that pass `-Xclang -falloc-token-mode=...` (current Chromium) with an older pp-trace again (#34).
+  Since #226 every such translation unit was UNKNOWN. The flag does not change any macro in clang 24.
 - `atlas_view.py` keeps `-Xclang -D...` and expands `@response` files; a response file it cannot read makes the TU unknown (#226).
 - Projections and the knowledge index show in which configurations a claim holds, also when the code is the same in all of them
   (#228), and the index carries titles and source files (#229).

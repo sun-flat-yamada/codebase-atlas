@@ -1,0 +1,443 @@
+{
+ "note": "仕組みの単位と調べ残しの単位を足した後の判定（docs/evaluations/2026-12-22-s1-mojo-mechanisms.md）。採点し直したのは事実の ID を書いた 10 だけで、ほかは grades.json のまま。",
+ "grades": {
+  "pipe-bidirectional": {
+   "grade": "full",
+   "facts": []
+  },
+  "pipe-carries-handles": {
+   "grade": "full",
+   "facts": []
+  },
+  "msg-append-commit": {
+   "grade": "full",
+   "facts": []
+  },
+  "msg-lazy-serialize": {
+   "grade": "full",
+   "facts": []
+  },
+  "msg-write-ownership": {
+   "grade": "full",
+   "facts": []
+  },
+  "msg-read-shouldwait": {
+   "grade": "full",
+   "facts": []
+  },
+  "msg-getdata-numhandles": {
+   "grade": "full",
+   "facts": []
+  },
+  "dp-unidirectional": {
+   "grade": "full",
+   "facts": []
+  },
+  "dp-element-capacity": {
+   "grade": "full",
+   "facts": []
+  },
+  "dp-two-phase": {
+   "grade": "full",
+   "facts": []
+  },
+  "dp-shm-ring": {
+   "grade": "full",
+   "facts": []
+  },
+  "dp-peek-discard-query": {
+   "grade": "full",
+   "facts": []
+  },
+  "shm-duplicate-ro": {
+   "grade": "full",
+   "facts": []
+  },
+  "shm-map-multi": {
+   "grade": "full",
+   "facts": []
+  },
+  "shm-wrap-platform": {
+   "grade": "full",
+   "facts": []
+  },
+  "sig-satisfied-satisfiable": {
+   "grade": "full",
+   "facts": [
+    "F-c-system-46932b0424",
+    "F-cpp-system-d4fde53a1a",
+    "F-cpp-system-5f036936b8",
+    "F-cpp-system-75f31a4bbf",
+    "F-c-system-9bfd367e31",
+    "F-c-system-006dd81445",
+    "F-c-system-89c6d90289"
+   ]
+  },
+  "sig-peer-closed": {
+   "grade": "full",
+   "facts": []
+  },
+  "trap-arm-oneshot": {
+   "grade": "full",
+   "facts": []
+  },
+  "trap-arm-blocked": {
+   "grade": "full",
+   "facts": []
+  },
+  "trap-cancelled-last": {
+   "grade": "full",
+   "facts": []
+  },
+  "trap-within-api-call": {
+   "grade": "full",
+   "facts": []
+  },
+  "scoped-handles": {
+   "grade": "full",
+   "facts": []
+  },
+  "simplewatcher-policy": {
+   "grade": "full",
+   "facts": []
+  },
+  "wait-blocks": {
+   "grade": "full",
+   "facts": []
+  },
+  "waitset-persistent": {
+   "grade": "full",
+   "facts": []
+  },
+  "inv-outgoing-incoming": {
+   "grade": "full",
+   "facts": []
+  },
+  "inv-transport-os": {
+   "grade": "full",
+   "facts": []
+  },
+  "inv-isolated": {
+   "grade": "full",
+   "facts": []
+  },
+  "inv-target-process": {
+   "grade": "full",
+   "facts": []
+  },
+  "inv-leak-async-broker": {
+   "grade": "full",
+   "facts": []
+  },
+  "ph-types": {
+   "grade": "full",
+   "facts": []
+  },
+  "pc-local-remote": {
+   "grade": "full",
+   "facts": []
+  },
+  "pc-os-primitive": {
+   "grade": "full",
+   "facts": []
+  },
+  "pc-command-line": {
+   "grade": "full",
+   "facts": []
+  },
+  "npc-server-name": {
+   "grade": "full",
+   "facts": []
+  },
+  "npc-connect": {
+   "grade": "full",
+   "facts": []
+  },
+  "emb-init-once": {
+   "grade": "full",
+   "facts": []
+  },
+  "emb-ipc-support": {
+   "grade": "full",
+   "facts": []
+  },
+  "core-ipcz-driver": {
+   "grade": "full",
+   "facts": [
+    "F-mojo-core-5ecff6b7d6",
+    "F-mojo-core-661e260213",
+    "F-mojo-core-86a3827a24",
+    "F-mojo-core-55fd4a1f85",
+    "F-mojo-core-95c5995cb0",
+    "F-mojo-core-80849671c7"
+   ]
+  },
+  "core-channel-queue": {
+   "grade": "full",
+   "facts": []
+  },
+  "core-channel-framing": {
+   "grade": "full",
+   "facts": [
+    "F-mojo-core-79994a6c14",
+    "F-mojo-core-e33c4d240d",
+    "F-mojo-core-36de28aea5",
+    "F-mojo-core-4221c7569c",
+    "F-mojo-core-6d542746f9",
+    "F-mojo-core-2e2471dcc6"
+   ]
+  },
+  "core-fd-over-socket": {
+   "grade": "full",
+   "facts": []
+  },
+  "core-broker-shm": {
+   "grade": "partial",
+   "facts": [
+    "F-mojo-core-9209179ba2",
+    "F-mojo-core-77eecd69ec",
+    "F-mojo-core-64cacd7b7e",
+    "F-mojo-core-69ca989261",
+    "F-mojo-core-77e63a4d66",
+    "F-mojo-core-2765dd1da0",
+    "F-mojo-core-345b284a43"
+   ]
+  },
+  "remote-typed-bind": {
+   "grade": "full",
+   "facts": []
+  },
+  "pending-inert": {
+   "grade": "partial",
+   "facts": [
+    "F-cpp-bindings-683d8e7812",
+    "F-cpp-bindings-7be77583b0",
+    "F-cpp-bindings-75da000fe5",
+    "F-cpp-bindings-78aab021a7",
+    "F-cpp-bindings-d6f1c68516",
+    "F-cpp-bindings-5ffc73c005",
+    "F-cpp-bindings-7d5ca2a91d"
+   ]
+  },
+  "remote-sequence": {
+   "grade": "full",
+   "facts": []
+  },
+  "disconnect-handler": {
+   "grade": "full",
+   "facts": [
+    "F-cpp-bindings-4501868d2d",
+    "F-cpp-bindings-07dc840422",
+    "F-cpp-bindings-528b69f4a1",
+    "F-cpp-bindings-b397b8fd64",
+    "F-cpp-bindings-df574d7b05",
+    "F-cpp-bindings-94cc92cd36"
+   ]
+  },
+  "receiver-lifetime": {
+   "grade": "full",
+   "facts": []
+  },
+  "selfowned": {
+   "grade": "full",
+   "facts": []
+  },
+  "receiverset": {
+   "grade": "full",
+   "facts": []
+  },
+  "assoc-same-pipe": {
+   "grade": "full",
+   "facts": [
+    "F-cpp-bindings-24564519e8",
+    "F-cpp-bindings-c2fe83a476",
+    "F-cpp-bindings-daeb83b677"
+   ]
+  },
+  "assoc-send-first": {
+   "grade": "full",
+   "facts": []
+  },
+  "assoc-other-sequence": {
+   "grade": "full",
+   "facts": [
+    "F-cpp-bindings-3cfbd2513d",
+    "F-cpp-bindings-6d8598d8e3",
+    "F-cpp-bindings-626a566776",
+    "F-cpp-bindings-f9874d58ed",
+    "F-cpp-bindings-d863a86eb9"
+   ]
+  },
+  "sync-call-reentrancy": {
+   "grade": "full",
+   "facts": [
+    "F-cpp-bindings-18adcf2626",
+    "F-cpp-bindings-5a32e87097",
+    "F-cpp-bindings-a18f9b5fe5",
+    "F-cpp-bindings-c45c8b8c77",
+    "F-cpp-bindings-bc6baf7224",
+    "F-cpp-bindings-9d2a583faf",
+    "F-cpp-bindings-9c8080e0a8"
+   ]
+  },
+  "version-query": {
+   "grade": "full",
+   "facts": []
+  },
+  "bad-message": {
+   "grade": "full",
+   "facts": [
+    "F-cpp-bindings-89e534f226",
+    "F-cpp-bindings-1c762d1c5c",
+    "F-cpp-bindings-7ef128614a",
+    "F-cpp-bindings-9581fcbe53",
+    "F-cpp-bindings-776ffe991b",
+    "F-cpp-bindings-6cd4195edd",
+    "F-cpp-bindings-9d43609cb2"
+   ]
+  }
+ },
+ "regrade": {
+  "note": "別の文脈の AI 2 つの採点。first には単位の名前が見えていた。second は単位の名前を消し、3 つの台帳の並びと名前を混ぜて渡した。grades は、2 つのうち低いほう。",
+  "first": {
+   "sig-satisfied-satisfiable": {
+    "gaps": "partial",
+    "mechanisms": "full"
+   },
+   "core-ipcz-driver": {
+    "gaps": "partial",
+    "mechanisms": "full"
+   },
+   "core-channel-framing": {
+    "gaps": "full",
+    "mechanisms": "full"
+   },
+   "core-broker-shm": {
+    "gaps": "partial",
+    "mechanisms": "partial"
+   },
+   "pending-inert": {
+    "gaps": "partial",
+    "mechanisms": "partial"
+   },
+   "disconnect-handler": {
+    "gaps": "partial",
+    "mechanisms": "full"
+   },
+   "assoc-same-pipe": {
+    "gaps": "full",
+    "mechanisms": "full"
+   },
+   "assoc-other-sequence": {
+    "gaps": "partial",
+    "mechanisms": "full"
+   },
+   "sync-call-reentrancy": {
+    "gaps": "partial",
+    "mechanisms": "full"
+   },
+   "bad-message": {
+    "gaps": "full",
+    "mechanisms": "full"
+   }
+  },
+  "second": {
+   "sig-satisfied-satisfiable": {
+    "s1": "full",
+    "gaps": "full",
+    "mechanisms": "full"
+   },
+   "core-ipcz-driver": {
+    "s1": "partial",
+    "gaps": "partial",
+    "mechanisms": "full"
+   },
+   "core-channel-framing": {
+    "s1": "full",
+    "gaps": "full",
+    "mechanisms": "full"
+   },
+   "core-broker-shm": {
+    "s1": "partial",
+    "gaps": "partial",
+    "mechanisms": "full"
+   },
+   "pending-inert": {
+    "s1": "full",
+    "gaps": "full",
+    "mechanisms": "full"
+   },
+   "disconnect-handler": {
+    "s1": "full",
+    "gaps": "full",
+    "mechanisms": "full"
+   },
+   "assoc-same-pipe": {
+    "s1": "full",
+    "gaps": "full",
+    "mechanisms": "full"
+   },
+   "assoc-other-sequence": {
+    "s1": "partial",
+    "gaps": "partial",
+    "mechanisms": "full"
+   },
+   "sync-call-reentrancy": {
+    "s1": "partial",
+    "gaps": "full",
+    "mechanisms": "full"
+   },
+   "bad-message": {
+    "s1": "full",
+    "gaps": "full",
+    "mechanisms": "full"
+   }
+  }
+ },
+ "sample": {
+  "note": "足した事実の抜き取り（仕組み 24・調べ残し 12、種 34）。minor は条件の書き落としなど。ほかは合っていた。",
+  "facts": [
+   "F-cpp-bindings-c4e7b2b9ae",
+   "F-cpp-bindings-83b9f6bd08",
+   "F-cpp-bindings-df574d7b05",
+   "F-c-system-6d575862a7",
+   "F-mojo-core-c36de2cf69",
+   "F-cpp-bindings-4df7148652",
+   "F-mojo-core-e1cbcae48a",
+   "F-cpp-bindings-9550a67fae",
+   "F-cpp-bindings-8788f95d7c",
+   "F-c-system-c18d19b63a",
+   "F-cpp-bindings-a39573689d",
+   "F-cpp-bindings-6cd4195edd",
+   "F-cpp-bindings-7cbce9e7a2",
+   "F-cpp-bindings-0eb0f6dcc2",
+   "F-mojo-core-e840a93e7a",
+   "F-cpp-bindings-be5013ad65",
+   "F-cpp-bindings-33787ea93f",
+   "F-mojo-core-aea6c9d40c",
+   "F-cpp-bindings-5ffc73c005",
+   "F-cpp-bindings-7d0248fa43",
+   "F-cpp-bindings-ee80327aeb",
+   "F-c-system-006dd81445",
+   "F-mojo-core-86a3827a24",
+   "F-mojo-core-a399bf9648",
+   "F-mojo-core-5323e02063",
+   "F-c-system-e50af12b94",
+   "F-c-system-99e2c55174",
+   "F-cpp-bindings-cba0549d8c",
+   "F-cpp-bindings-68d3af0839",
+   "F-mojo-core-6e38a62b7d",
+   "F-mojo-core-e499007510",
+   "F-cpp-bindings-d78a3c8cec",
+   "F-cpp-bindings-216c35e11f",
+   "F-mojo-core-9683891ace",
+   "F-mojo-core-bf0000179a",
+   "F-cpp-bindings-a49e1f2004"
+  ],
+  "minor": [
+   "F-cpp-bindings-83b9f6bd08",
+   "F-cpp-bindings-cba0549d8c",
+   "F-cpp-bindings-ee80327aeb"
+  ]
+ }
+}

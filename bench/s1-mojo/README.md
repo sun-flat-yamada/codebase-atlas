@@ -61,3 +61,8 @@ python3 -I $ATLAS/bench/s1-mojo/score.py "$WORK/target" "$WORK/answer-key" $SNAP
 
 要点（P）は語の一致だけでは決めない。`--candidates` が並べた事実を読んで、`grades.json` の形（判定と、使った事実の ID）に残し、
 `--grades` で集計する。抜き取りは `--sample <件数> --seed <種>` で選ぶ。`grades.json`・`review-sample.json` は S1 の記録。
+
+仕組みの単位と調べ残しの単位を足す続きは、`$A start plan` → `$A plan gaps` と `mechanisms.sh` → 承認・finish → `start explore` →
+`ONLY='^(gap|mech)/'` を付けて `run_units.sh`。範囲に無い 3 ファイルも読むので、先に構成ビューの `--include` に
+`mojo/core/ipcz_api.cc`・`mojo/core/ipcz_driver/base_shared_memory_service.{cc,h}` を足して作り直す（1 ファイルずつ書く）。
+結果は [2026-12-22-s1-mojo-mechanisms.md](../../docs/evaluations/2026-12-22-s1-mojo-mechanisms.md)、判定は `grades-mechanisms.json`。
