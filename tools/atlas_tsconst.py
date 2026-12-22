@@ -1048,7 +1048,7 @@ def source_files(
     """(読むファイル, 出力の置き場と見なして読まないディレクトリ → その中のファイル)。どちらも断面からの相対。
 
     dist・build・out・coverage は、断面のルートか、パッケージの設定（package.json など）と並んでいるときだけ出力の
-    置き場と見なす。src の下は、src/tsconfig.json があっても普通のソースなので読む（#203）。
+    置き場と見なす。src の下で並ぶのが tsconfig.json だけなら、普通のソースなので読む（#203）。
     """
     keep = set()
     for d in read_dirs:
@@ -1063,9 +1063,12 @@ def source_files(
 
     def is_output(here: Path, name: str) -> bool:
         rel = (here / name).relative_to(root).as_posix()
-        if name not in OUTPUT_DIRS or rel in keep or "src" in here.relative_to(root).parts:
+        if name not in OUTPUT_DIRS or rel in keep:
             return False
-        return here == root or any((here / f).is_file() for f in PACKAGE_FILES)
+        beside = {f for f in PACKAGE_FILES if (here / f).is_file()}
+        if beside == {"tsconfig.json"} and "src" in here.relative_to(root).parts:
+            return False  # src/tsconfig.json と並ぶ src/build/ はソース。src/<アプリ>/package.json の隣の dist は出力
+        return here == root or bool(beside)
 
     for top, dirs, names in os.walk(root):
         here = Path(top)

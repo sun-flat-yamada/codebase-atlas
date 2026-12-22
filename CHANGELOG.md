@@ -254,7 +254,7 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
     Angular CLI. `targets` is read as well as `architect`.
   - A key followed by a spread (`{ A: 'false', ...overrides }`) is undecided (#202); its branches used to be called dead.
   - `ts-build` reads `src/build/` and the like (#203). `dist`, `build`, `out` and `coverage` are left out only at the root or next to
-    `package.json`, `angular.json` or `tsconfig.json`; they are named on stderr, listed in `unbuilt.txt`, and `--read-dir` reads them.
+    `package.json`, `angular.json` or (outside `src/`) `tsconfig.json`; they are named on stderr, listed in `unbuilt.txt`, and `--read-dir` reads them.
   - `atlas_clangd.py index` (#215) exits 1 and names the translation units that clangd-indexer could not process (it used
     to report a partial index as complete), and a failed run keeps the previous index.
 - Review, audit and context fixes from the same re-check:

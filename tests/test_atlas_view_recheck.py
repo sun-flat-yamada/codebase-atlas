@@ -249,6 +249,8 @@ class OutputDirTest(TmpCase):
             "src/build/types.d.ts",
             "dist/x.js",
             "packages/p/package.json",
+            "src/web/package.json",
+            "src/web/dist/b.js",
             "packages/p/out/y.js",
             "packages/p/lib/out/z.ts",
             "src/node_modules/n.js",
@@ -260,8 +262,11 @@ class OutputDirTest(TmpCase):
     def test_only_output_directories_are_left_out_and_reported(self):
         out = atlas_tsconst.build(self.root, {})
         self.assertEqual(out["built"], ["packages/p/lib/out/z.ts", "src/build/types.d.ts", "src/build/x.ts"])
-        self.assertEqual(out["excluded"], {"build": 2, "dist": 1, "packages/p/out": 1})
-        self.assertEqual(out["unbuilt"], ["build/scripts/s.ts", "build/webpack.js", "dist/x.js", "packages/p/out/y.js"])
+        self.assertEqual(out["excluded"], {"build": 2, "dist": 1, "packages/p/out": 1, "src/web/dist": 1})
+        self.assertEqual(
+            out["unbuilt"],
+            ["build/scripts/s.ts", "build/webpack.js", "dist/x.js", "packages/p/out/y.js", "src/web/dist/b.js"],
+        )
         self.assertIn("build/webpack.js", atlas_tsconst.build(self.root, {}, None, ["build/"])["built"])
         for inner in ("build/scripts", str(self.root / "build/scripts")):  # 置き場の中だけを足す
             out = atlas_tsconst.build(self.root, {}, None, [inner])
