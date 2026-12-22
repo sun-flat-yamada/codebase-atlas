@@ -737,6 +737,26 @@ def unread_claims(verdict: dict, ids: list[str]) -> list[str]:
     return [i for i in ids if i not in checked]
 
 
+def accepted_claims(output: dict, verdict: dict, fact_id_of, generated: int) -> list[dict]:
+    """差し戻しでも、検証役が読んで合っているとした主張。合わない主張が多い出力では、残りも信用しない。"""
+    named = set(re.findall(r"F-[A-Za-z0-9][A-Za-z0-9-]*", " ".join(x["fact"] for x in verdict["problems"])))
+    ids = [fact_id_of(c) for c in output["claims"]]
+    unread = set(unread_claims(verdict, ids))
+    if not named <= set(ids) or (generated - len(named)) * KEEP_RATIO[1] < generated * KEEP_RATIO[0]:
+        return []
+    return [c for c, i in zip(output["claims"], ids, strict=True) if i not in named and i not in unread]
+
+
+def only_these_claims(ids: list[str]) -> str:
+    """作り直した後の検証に添える、確かめる主張の一覧（ほかは前の検証で確かめてあり、変わっていない）。"""
+    return (
+        "# 今回確かめる主張\n\n次の主張だけを確かめ、checked にもこれだけを書きます。"
+        "ほかの主張は前の検証で確かめてあり、その後に変わっていません（明らかな誤りに気づいたときだけ problems に挙げます）。要約は全体を確かめます。\n\n"
+        + "\n".join(f"- {i}" for i in ids)
+        + "\n"
+    )
+
+
 def drop_claims(output: dict, verdict: dict, fact_id_of, generated: int) -> tuple[dict | None, list[dict], str]:
     """検証役が合わないとした主張だけを外した出力を作る（#34 の RocksDB の S0）。
 

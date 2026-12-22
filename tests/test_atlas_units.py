@@ -369,6 +369,26 @@ class VerifierConfigTest(GateCase):
         self.assertEqual([r["status"] for r in self.verify_records()], ["incomplete", "paused"])
         self.assertIn("gp16: false", next((self.repo / "ai-knowledge" / "items").rglob("*.md")).read_text("utf-8"))
 
+    def test_a_redone_unit_is_checked_only_where_it_changed(self):
+        ids = self.three_claims()
+        self.fail([ids[1]], ids[:2])  # 三つ目は読んでいないので、外さずに作り直す
+        self.assertEqual(self.verify(self.spec())[0], atlas_run.EXIT_INVALID)
+        self.assertEqual(list(self.verify_records()[-1]["accepted"]), [ids[0]])
+        redone = json.loads(os.environ["FAKE_OUTPUT"])
+        redone["claims"][1]["text"] = "直した"
+        os.environ["FAKE_OUTPUT"] = json.dumps(redone)
+        self.assertEqual(self.ask(self.spec())[0], 0)
+        checked = [self.fact("直した"), ids[2]]
+        os.environ["FAKE_VERDICT"] = json.dumps({"verdict": "pass", "problems": [], "checked": checked})
+        self.assertEqual(self.verify(self.spec())[0], 0)
+        listed = self.calls()[-1]["stdin"].split("# 今回確かめる主張")[1].split("# 確かめる項目")[0]
+        self.assertNotIn(ids[0], listed)
+        self.assertIn(ids[2], listed)
+
+    def fact(self, claim: str) -> str:
+        facts = [json.loads(x) for x in (self.repo / "facts" / "ledger.jsonl").read_text("utf-8").splitlines()]
+        return next(f["id"] for f in facts if f["claim"] == claim)
+
     def test_the_floor_counts_what_was_dropped_before(self):
         ids = self.three_claims()
         self.fail([ids[0]], ids)
