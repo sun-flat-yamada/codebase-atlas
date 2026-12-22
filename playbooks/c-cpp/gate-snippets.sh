@@ -10,7 +10,9 @@
 #   ep | bnd | mod | tu   → 数値 1 行を出力（数えられない場合は "unknown"）
 #   list-ep               → 公開ヘッダの関数の宣言・定義（path:行<TAB>名前<TAB>decl|def）
 #   list-surface          → 名前の分母（種類<TAB>名前<TAB>path:行<TAB>decl|def。調査ワークフローの plan surface が読む。#151）
-#                           api = 公開ヘッダの関数と関数形式のマクロ（def は断面のソースの定義）、option = OPTION_ENUM の列挙子
+#                           api = 公開ヘッダの関数と関数形式のマクロ（def は断面のソースの定義）。API_CLASSES のクラスは、
+#                           公開メンバ関数を クラス::名前 で足す。option = OPTION_ENUM の列挙子と、OPTION_STRUCTS のメンバ
+#   list-members          → 公開ヘッダのクラス・構造体の公開メンバ（path:行<TAB>クラス::名前<TAB>func|field。設定によらず全部）
 #   ep-export             → 公開の印（EXPORT_MACRO）の付いた関数の宣言の名前の数（経路B。EXPORT_MACRO が無ければ unknown）
 #   ep-diff               → 公開 API の 2 経路（公開ヘッダにある関数 / 公開の印の付いた関数）の名前の差分
 #   list-bnd              → 外部のヘッダ（`#include <...>`）の取り込み（path:行<TAB>ヘッダ）
@@ -31,6 +33,9 @@
 #                       それも無ければ '^\./include/'）
 #   EXPORT_MACRO      : 公開の印のマクロ名（例: MYLIB_API・mi_decl_export）。未設定なら ep-export は unknown
 #   OPTION_ENUM       : 設定項目を並べた列挙型のタグ（空白区切り。例: mi_option_e）。未設定なら list-surface は option を出さない
+#   API_CLASSES       : 公開メンバ関数を api に数えるクラス（空白区切り。入れ子は Outer::Inner。全部なら *）。未設定なら数えず、
+#                       数えていないことを標準エラーで知らせる（落とし穴 17）
+#   OPTION_STRUCTS    : 公開のデータメンバを設定項目（option）に数える構造体（空白区切り。例: DBOptions WriteOptions。落とし穴 18）
 #   COMPILE_COMMANDS  : 構成の compile_commands.json（ファイルかディレクトリ。断面からの相対か絶対パス）。
 #                       未設定なら断面直下と build/ の compile_commands.json を探す
 #
@@ -68,11 +73,11 @@ cfg_get() { # $1 = キー
       last = v }
     END { printf "%s", last }'
 }
-for _k in SCAN_EXCLUDE PUBLIC_HEADERS EXPORT_MACRO OPTION_ENUM COMPILE_COMMANDS; do
+for _k in SCAN_EXCLUDE PUBLIC_HEADERS EXPORT_MACRO OPTION_ENUM API_CLASSES OPTION_STRUCTS COMPILE_COMMANDS; do
   eval "[ -n \"\${$_k+x}\" ] || $_k=\"\$(cfg_get $_k)\""
 done
 export SCAN_EXCLUDE="${SCAN_EXCLUDE:-}" PUBLIC_HEADERS="${PUBLIC_HEADERS:-}" EXPORT_MACRO="${EXPORT_MACRO:-}"
-export OPTION_ENUM="${OPTION_ENUM:-}"
+export OPTION_ENUM="${OPTION_ENUM:-}" API_CLASSES="${API_CLASSES:-}" OPTION_STRUCTS="${OPTION_STRUCTS:-}"
 export COMPILE_COMMANDS="${COMPILE_COMMANDS:-}"
 
 TMPD="$(mktemp -d)" || { echo "unknown"; exit 0; }
@@ -104,7 +109,7 @@ decls() {
   local f
   while IFS= read -r f; do
     awk -v path="$f" '
-function flush(endch,   s, i, c, c2, d, name, word, seen, rest) {
+function flush(endch,   s, i, c, c2, d, name, full, word, seen, rest) {
   s = stmt; gsub(/[ \t]+/, " ", s)
   # template <…> の前置きを外して、続く関数の宣言を読む（関数テンプレートも公開 API。#180）。( ) の中の < > は比較なので数えない
   while (s ~ /^ *template *</) {
@@ -145,8 +150,8 @@ function flush(endch,   s, i, c, c2, d, name, word, seen, rest) {
     word = ""
   }
   if (name != "" && name !~ /^(if|for|while|switch|return|sizeof|defined)$/) {
-    sub(/^.*::/, "", name)
-    print path ":" sline "\t" name "\t" (endch == "{" ? "def" : "decl") "\t" s
+    full = name; sub(/^.*::/, "", name)
+    print path ":" sline "\t" name "\t" (endch == "{" ? "def" : "decl") "\t" s "\t" full
   }
   stmt = ""
 }
@@ -190,6 +195,113 @@ BEGIN { depth = 0; stmt = ""; incom = 0; tdepth = 0; cont = 0 }
   if (depth == 0 && stmt ~ /[^ \t]/) stmt = stmt " "
 }' "$f"
   done
+}
+
+# クラス・構造体の公開メンバ（落とし穴 17・18）: stdin = ファイル一覧 → path:行<TAB>クラス::名前<TAB>func|field
+# decls と同じく字句を軽く読む（#if は両側を読む）。コンストラクタ・デストラクタ・演算子・= delete と、using・typedef・friend・
+# static のデータメンバは出さない。入れ子のクラスは Outer::Inner::名前。
+members() {
+  local f
+  while IFS= read -r f; do
+    awk -v path="$f" '
+function strip_angles(s) { gsub(/->|<<|<=|>=/, " ", s); while (match(s, /<[^<>]*>/)) s = substr(s, 1, RSTART - 1) " " substr(s, RSTART + RLENGTH); return s }
+function strip_attrs(s) {
+  while (match(s, /(alignas|__attribute__|__declspec) *\(/)) {
+    d = 0; for (k = RSTART + RLENGTH - 1; k <= length(s); k++) { c0 = substr(s, k, 1); if (c0 == "(") d++; else if (c0 == ")" && --d == 0) break }
+    s = substr(s, 1, RSTART - 1) " " substr(s, k + 1)
+  }
+  gsub(/\[\[[^]]*\]\]/, " ", s); return s
+}
+function clean(s) { gsub(/[ \t]+/, " ", s); s = strip_attrs(strip_angles(s)); sub(/^ *(template +)+/, "", s); sub(/^ +/, "", s); return s }
+# クラスの頭なら名前（無名は "?"）、違えば ""
+function class_name(s) {
+  s = clean(s)
+  if (s !~ /^(class|struct|union)([^A-Za-z0-9_]|$)/ || s ~ /[(=]/) return ""
+  sub(/^(class|struct|union) */, "", s); gsub(/::/, "\001", s); sub(/:.*/, "", s); gsub(/\001/, "::", s)
+  sub(/ final *$/, "", s); sub(/ +$/, "", s); sub(/^.* /, "", s)
+  return s == "" ? "?" : s
+}
+function qual(   i, q) { q = ""; for (i = 1; i <= top; i++) if (kind[i] == "c") q = q cname[i] "::"; return q }
+function visible(   i) { for (i = 1; i <= top; i++) if (kind[i] == "o" || (kind[i] == "c" && (access[i] != "public" || cname[i] == "?"))) return 0; return 1 }
+function flush(   s, i, name, own) {
+  s = clean(stmt); stmt = ""
+  if (!visible() || s == "" || s ~ /^(typedef|using|static_assert|friend|class|struct [A-Za-z_0-9:]+ *$|enum|union)([^A-Za-z0-9_]|$)/ || s ~ /= *delete *$/ || s ~ /(^|[^A-Za-z0-9_])operator([^A-Za-z0-9_]|$)/) return
+  own = cname[top]
+  if (match(s, /\( *\* *[A-Za-z_][A-Za-z0-9_]* *\) *\(/) && RSTART == index(s, "(")) {  # 関数ポインタのメンバ（引数の関数ポインタは別）
+    name = substr(s, RSTART, RLENGTH); gsub(/[^A-Za-z0-9_]/, "", name); print path ":" sline "\t" qual() name "\tfield"; return
+  }
+  i = index(s, "("); k = index(s, "=")
+  if (i && (!k || i < k)) {
+    name = substr(s, 1, i - 1); sub(/ +$/, "", name)
+    if (name !~ /[ *&]/) return            # 型が前に無い（コンストラクタ・マクロの呼び出し）
+    sub(/^.*[^A-Za-z0-9_~]/, "", name)
+    if (name == "" || name ~ /^~/ || name == own || name ~ /^[0-9]/) return
+    print path ":" sline "\t" qual() name "\tfunc"; return
+  }
+  if (s ~ /^(static|extern)[^A-Za-z0-9_]/ || s ~ /^(inline +)?(static|constexpr)[^A-Za-z0-9_]/) return
+  sub(/[={].*/, "", s); gsub(/::/, "\001", s); sub(/:.*/, "", s); gsub(/\001/, "::", s); gsub(/\[[^]]*\]/, "", s); sub(/ +$/, "", s)
+  n = split(s, part, /,/)                  # int a, b; は 2 つ
+  for (i = 1; i <= n; i++) {
+    name = part[i]; sub(/ +$/, "", name)
+    if (i == 1 && name !~ /[ *&]/) return
+    sub(/^.*[^A-Za-z0-9_]/, "", name)
+    if (name ~ /^[A-Za-z_]/) print path ":" sline "\t" qual() name "\tfield"
+  }
+}
+BEGIN { top = 0; stmt = ""; incom = 0; cont = 0; paren = 0 }
+{
+  sub(/\r$/, ""); line = $0; out = ""; i = 1
+  while (i <= length(line)) {
+    c = substr(line, i, 1); c2 = substr(line, i, 2)
+    if (incom) { if (c2 == "*/") { incom = 0; i += 2 } else i++; continue }
+    if (c2 == "/*") { incom = 1; i += 2; continue }
+    if (c2 == "//") break
+    if (c == "\"" || (c == "\047" && substr(line, i - 1, 1) !~ /[0-9]/)) {  # 1\0471000 の区切りは文字ではない
+      q = c; i++
+      while (i <= length(line) && substr(line, i, 1) != q) { if (substr(line, i, 1) == "\\") i++; i++ }
+      out = out q q; i++; continue
+    }
+    out = out c; i++
+  }
+  if (cont) { cont = (out ~ /\\$/); next }
+  if (out ~ /^[ \t]*#/) { cont = (out ~ /\\$/); next }
+  for (j = 1; j <= length(out); j++) {
+    c = substr(out, j, 1); kd = top ? kind[top] : "n"
+    if (kd == "o" || kd == "b") {          # 本体・列挙・初期化子の中は読まない（対応する } まで）
+      if (c == "{") depth[top]++
+      else if (c == "}" && --depth[top] == 0) { top--; if (kd == "b") stmt = stmt "{0}" }
+      continue
+    }
+    if (stmt !~ /[^ \t]/ && c ~ /[^ \t]/) sline = FNR
+    if (c == "(") paren++; else if (c == ")") paren--
+    if (paren > 0) { if (c == "{") { top++; kind[top] = "b"; depth[top] = 1 } else stmt = stmt c; continue }
+    if (c == ";") { if (kd == "c") flush(); else stmt = ""; continue }
+    if (c == ":" && kd == "c" && stmt ~ /^[ \t]*(public|protected|private)[ \t]*$/) {
+      gsub(/[ \t]/, "", stmt); access[top] = stmt; stmt = ""; continue
+    }
+    if (c == "{") {
+      nm = class_name(stmt)
+      if (nm != "") { t = clean(stmt); top++; kind[top] = "c"; cname[top] = nm; access[top] = (t ~ /^class/) ? "private" : "public"; stmt = ""; continue }
+      t = clean(stmt); gsub(/[{]0[}]/, "", t); sub(/ +$/, "", t)
+      if (t ~ /^(inline +)?namespace([^A-Za-z0-9_]|$)/ || t ~ /^extern *"" *$/) { top++; kind[top] = "n"; stmt = ""; continue }
+      if (t !~ /^enum/ && (t !~ /\)/ || t ~ /\)[^:]*:[^:].*[A-Za-z0-9_] *$/)) { top++; kind[top] = "b"; depth[top] = 1; continue }  # 初期化子 x{…}・コンストラクタの a_{…}
+      if (kd == "c" && t !~ /^enum/) flush(); else stmt = ""
+      top++; kind[top] = "o"; depth[top] = 1; continue
+    }
+    if (c == "}") { if (top > 0) top--; stmt = (kd == "c") ? "struct x" : ""; continue }  # } の後の ; までは宣言ではない
+    stmt = stmt c
+  }
+  if (stmt ~ /[^ \t]/) stmt = stmt " "
+}' "$f"
+  done
+}
+# 公開メンバのうち、一覧（空白区切り。* は全部）のクラスのもの: $1 = func|field、$2 = 一覧、$3 = 設定の名前（見つからないときの知らせ）
+members_of() {
+  public_headers | members > "$TMPD/members"
+  awk -F'\t' -v K="$1" -v L="$2" -v N="$3" '
+    BEGIN { n = split(L, a, /[ \t]+/); for (i = 1; i <= n; i++) if (a[i] != "") want[a[i]] = 1 }
+    $3 == K { q = $2; sub(/::[^:]*$/, "", q); if ("*" in want) print; else if (q in want) { print; hit[q] = 1 } }
+    END { for (w in want) if (w != "*" && !(w in hit)) print N " の " w " の公開メンバが、公開ヘッダに見つかりません" > "/dev/stderr" }' "$TMPD/members"
 }
 
 # 公開ヘッダ: PUBLIC_HEADERS（ERE）→ CMake の install(FILES …) に書かれたヘッダ → ./include/ の順に決める。
@@ -349,11 +461,21 @@ surface() {
   public_headers > "$TMPD/ph"
   public_headers() { cat "$TMPD/ph"; }  # 下で 3 回読む。決められないヘッダの知らせを繰り返さない
   { public_headers | decls | cut -f1-3; macros | awk '{ print $0 "\tdecl" }'; } > "$TMPD/api"
+  if [ -n "$API_CLASSES" ]; then
+    members_of func "$API_CLASSES" API_CLASSES | awk -F'\t' '{ print $1 "\t" $2 "\tdecl" }' >> "$TMPD/api"
+  else
+    public_headers | members | awk -F'\t' '$3 == "func" { n++; q = $2; sub(/::[^:]*$/, "", q); if (!(q in c)) { c[q] = 1; m++ } }
+      END { if (n) print "公開ヘッダのクラスの公開メンバ関数 " n " 個（クラス " m " 個）は api に数えていません（API_CLASSES にクラスを書く。一覧は list-members）" > "/dev/stderr" }'
+  fi
   awk -F'\t' '{ print "api\t" $2 "\t" $1 "\tdecl" }' "$TMPD/api"
-  # 定義: 断面のソース（.c 等）にある、公開 API と同じ名前の関数
+  # 定義: 断面のソース（.c 等）にある、公開 API と同じ名前の関数。メンバ関数は クラス::名前 で突き合わせる（前に付く名前空間は外す）
   list_files sources | decls | awk -F'\t' -v A="$TMPD/api" '
     BEGIN { while ((getline l < A) > 0) { split(l, p, "\t"); api[p[2]] = 1 } }
-    $3 == "def" && ($2 in api) { print "api\t" $2 "\t" $1 "\tdef" }'
+    $3 == "def" {
+      q = $5; while (index(q, "::") && !(q in api)) sub(/^[^:]*::/, "", q)
+      if (q in api && (index(q, "::") || !index($5, "::"))) print "api\t" q "\t" $1 "\tdef"
+    }'
+  if [ -n "$OPTION_STRUCTS" ]; then members_of field "$OPTION_STRUCTS" OPTION_STRUCTS | awk -F'\t' '{ print "option\t" $2 "\t" $1 "\tdecl" }'; fi
   options | awk -F'\t' '{ print "option\t" $2 "\t" $1 "\tdecl" }'
 }
 
@@ -388,6 +510,7 @@ case "$SUB" in
   ep) ep_a | count ;;
   list-ep) public_headers | decls | cut -f1-3 ;;
   list-surface) surface ;;
+  list-members) public_headers | members ;;
   ep-export) { ep_b || true; } | count ;;
   ep-diff)
     ep_a > "$TMPD/a"
@@ -443,7 +566,7 @@ case "$SUB" in
     done | sort -u
     ;;
   *)
-    echo "usage: bash gate-snippets.sh <ep|bnd|mod|tu|list-ep|list-surface|ep-export|ep-diff|list-bnd|bnd-diff|list-mod|mod-cc|mod-diff|list-tu|public-headers|stack|scope|idents-function|idents-target|idents-table> <source-path>" >&2
+    echo "usage: bash gate-snippets.sh <ep|bnd|mod|tu|list-ep|list-surface|list-members|ep-export|ep-diff|list-bnd|bnd-diff|list-mod|mod-cc|mod-diff|list-tu|public-headers|stack|scope|idents-function|idents-target|idents-table> <source-path>" >&2
     exit 2
     ;;
 esac

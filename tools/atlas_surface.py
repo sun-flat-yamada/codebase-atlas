@@ -31,7 +31,7 @@ MAX_NAMES_PER_CLAIM = 6  # 1 つの主張に名前を並べるだけの出力を
 KIND_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 PLACE_RE = re.compile(r"^(?:\./)?(?P<path>.+):(?P<line>\d+)$")
 DECL_LINES = 8  # 宣言が続くとみなす行の上限
-COMMENT_LINES = 6  # 宣言の直前から付ける注釈の行の上限
+COMMENT_LINES = 40  # 宣言の直前から付ける注釈の行の上限（C++ の設定項目は、既定値や注意が長い注釈にある）
 SEARCH_LINES = 40  # 一覧の行から名前を探す行の上限
 DEF_LINES = 40  # 定義の抜粋の行の上限
 GAP = 2  # これ以下の間しか空いていない範囲はつなぐ
@@ -65,6 +65,14 @@ def word_re(name: str) -> re.Pattern:
         tail = r"(?![A-Za-z0-9_]|\s*\[)" if name[-1].isalnum() else r"(?![=<>&|+*-])"
         return re.compile(r"(?<![A-Za-z0-9_])operator\s*" + r"\s*".join(tokens) + tail)
     return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])(?!\*(?!\*))")
+
+
+def source_re(name: str) -> re.Pattern:
+    """コードの中で名前を探す形。``クラス::名前`` は、クラスの中の宣言には最後の名前だけが書いてある（#34）。
+
+    主張の文では ``word_re`` で全体を求める（``Put`` だけでは、どのクラスの ``Put`` かが分からない）。
+    """
+    return word_re(name.rsplit("::", 1)[-1])
 
 
 def parse(text: str) -> dict[str, list[dict]]:
@@ -157,7 +165,7 @@ def def_range(lines: list[str], n: int) -> tuple[int, int]:
 
 def anchor(lines: list[str], n: int, name: str) -> int:
     """名前が出てくる行。一覧の行は文の始まりなので、名前はその後ろの行のことがある。見つからなければ 0。"""
-    pattern = word_re(name)
+    pattern = source_re(name)
     return next((i for i in range(n, min(len(lines), n + SEARCH_LINES) + 1) if pattern.search(lines[i - 1])), 0)
 
 
@@ -259,7 +267,8 @@ def missing_names(
         allowed.setdefault(s["path"], set()).update(range(int(s["start"]), int(s["end"]) + 1))
     patterns = {n: word_re(n) for n in must}
     given = [(p, i, text) for p, ok in allowed.items() for i, text in enumerate(lines_of(p), 1) if i in ok]
-    places = {n: {(p, i) for p, i, text in given if patterns[n].search(text)} for n in must}
+    in_code = {n: source_re(n) for n in must}
+    places = {n: {(p, i) for p, i, text in given if in_code[n].search(text)} for n in must}
     said: dict[str, list[dict]] = {n: [c for c in claims if patterns[n].search(str(c.get("text", "")))] for n in must}
     absent = [n for n in must if not said[n]]
     if absent:
