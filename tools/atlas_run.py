@@ -109,7 +109,8 @@ DECISIONS_FILE = "00-setup/decisions.md"  # 分母を縮める判断の記録（
 DENOMINATOR_FILE = "denominator.json"  # runs/<走行>/ に置く。完了のゲートが前の走行と比べる
 DENOMINATOR_KINDS = {"configurations": "config", "partitions": "partition", "units": "unit", "surface": "surface"}
 ADR_HEAD_RE = re.compile(r"^## ADR-(\d+):")
-ADR_DROP_LINE_RE = re.compile(r"分母から外す\**\s*[:：]")
+# 項目の行: 箇条書きの先頭にあるか、直後に : がある（文の中の「分母から外す」は項目の行ではない）
+ADR_DROP_LINE_RE = re.compile(r"^\s*[-*+]\s+(?:\*\*)?分母から外す(?=[\s*（(:：]|$)|分母から外す\**\s*[:：]")
 ADR_DROP_RE = re.compile(r"(config|partition|unit|never-built|file|surface):([^\s,、，]+)")
 PRESENCE_FILE = "00-setup/presence.json"  # 構成ごとの通る行の表（atlas_view.py presence の出力。#35・#140）
 GATE_LIST_MAX = 20  # 1 つの検査で並べる指摘の上限（残りは件数だけ）
@@ -4208,6 +4209,8 @@ def playbook_surface(cfg: dict[str, str]) -> str:
         encoding="utf-8",
         env=playbook_env(cfg),
     )
+    if proc.stderr:
+        print(proc.stderr.rstrip(), file=sys.stderr)  # 決められないヘッダなど、分母に入らなかったものの知らせ
     if proc.returncode != 0 or not proc.stdout.strip():
         raise InputError(
             f"Playbook {cfg.get('ATLAS_PLAYBOOK', '')} の list-surface が一覧を出しません"
@@ -4216,8 +4219,9 @@ def playbook_surface(cfg: dict[str, str]) -> str:
     return proc.stdout
 
 
-def view_reader(repo: Path, view: str, source: Path) -> tuple:
-    """構成ビューの（ファイルの行を返す関数, その構成で通らない行かを返す関数）。"""
+def view_reader(repo: Path, cfg: dict[str, str], view: str, commit: str) -> tuple:
+    """構成ビューの（ファイルの行を返す関数, その構成で通らない行かを返す関数）。断面と合わないビューは読まない。"""
+    source = source_dir(cfg)
     root = unit_view_root(repo, {"view": view}, source)
     skipped: dict[str, list[tuple[int, int]]] = {}
     for sk in atlas_unit.load_skipped({"view": view}, root):
@@ -4226,6 +4230,8 @@ def view_reader(repo: Path, view: str, source: Path) -> tuple:
 
     def read(rel: str) -> list[str] | None:
         if rel not in cache:
+            if commit:
+                require_view_matches(repo, cfg, {"view": view, "sources": [{"path": rel}]}, root, commit)
             cache[rel] = atlas_unit.read_lines(root, rel) if (root / rel).is_file() else None
         return cache[rel]
 
@@ -4235,11 +4241,17 @@ def view_reader(repo: Path, view: str, source: Path) -> tuple:
     return read, dead
 
 
+def surface_units(repo: Path) -> list[tuple[Path, dict]]:
+    """名前の分母から作った単位の（ファイル, 定義）。"""
+    specs = [(p, json.loads(p.read_text(encoding="utf-8"))) for p in (repo / atlas_plan.UNITS_DIR).glob("*.json")]
+    return [(p, s) for p, s in specs if s.get("type") == atlas_surface.UNIT_TYPE]
+
+
 def cmd_plan_surface(args: argparse.Namespace) -> int:
     """名前の分母（公開 API・設定項目など）を固定し、漏れなく述べる単位を作る（#151）。"""
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
-    working_run(repo, load_state(repo))
+    branch = working_run(repo, load_state(repo))
     model = atlas_plan.load_model(repo)
     try:
         text = Path(args.list).read_text(encoding="utf-8") if args.list else playbook_surface(cfg)
@@ -4250,7 +4262,9 @@ def cmd_plan_surface(args: argparse.Namespace) -> int:
         raise InputError("分母の一覧に宣言（decl）がありません")
     if args.per_unit < 1:
         raise InputError("--per-unit は 1 以上にしてください")
-    views = [(view, *view_reader(repo, view, source_dir(cfg))) for view in dict.fromkeys(args.view)]
+    commit = run_snapshot(repo, branch)
+    views = [(view, *view_reader(repo, cfg, view, commit)) for view in dict.fromkeys(args.view)]
+    old = {s["unit"]: s for _, s in surface_units(repo)}
     conventions = "01-plan/rules/conventions.md"
     prefix = [conventions] if (repo / conventions).is_file() else []
     # 全部を作れてから、前の分母と単位を入れ替える（途中で失敗しても、いまの計画を壊さない）
@@ -4283,7 +4297,14 @@ def cmd_plan_surface(args: argparse.Namespace) -> int:
                 f"{view}-" if i else "",
             )
             units += made
-        for spec in units:
+        bad = [s["unit"] for s in units if not UNIT_RE.match(s["unit"])]
+        if bad:
+            raise InputError(
+                f"単位の名前に使えない文字を含むパスがあります: {', '.join(bad[:5])}"
+                "（Playbook の設定か --list で、そのヘッダを一覧から外す）"
+            )
+        for made_spec in units:
+            spec = atlas_units.carry_over(made_spec, old.get(made_spec["unit"], {}))  # 人が足した欄は残す（#34）
             path = f"{atlas_plan.UNITS_DIR}/{atlas_unit.slug(spec['unit'])}.json"
             if path in files:
                 raise InputError(f"単位のファイル名が重なります（パスの記号だけが違うヘッダ）: {spec['unit']}")
@@ -4294,9 +4315,8 @@ def cmd_plan_surface(args: argparse.Namespace) -> int:
     if not (repo / atlas_surface.PROMPT_FILE).is_file():
         files[atlas_surface.PROMPT_FILE] = atlas_surface.DEFAULT_PROMPT
     # 前に作ったものを除くのは、この命令が作ったものだけ（ほかの種類の単位には触れない）
-    for path in (repo / atlas_plan.UNITS_DIR).glob("*.json"):
-        if json.loads(path.read_text(encoding="utf-8")).get("type") == atlas_surface.UNIT_TYPE:
-            path.unlink()
+    for path, _ in surface_units(repo):
+        path.unlink()
     for path in (repo / atlas_surface.SURFACE_DIR).glob("*.tsv"):
         path.unlink()
     for rel, body in files.items():
@@ -4655,6 +4675,15 @@ def denominator_drops(before: dict, now: dict) -> list[tuple[str, str]]:
     return out
 
 
+def approved_places(repo: Path, cfg: dict[str, str], kind: str, name: str) -> set[str]:
+    """本線の承認した分母で、名前を宣言しているパス（ヘッダごと消えた名前を surface:<種類>@<パス> で外せるように）。"""
+    ref = f"{mainline(cfg)}:{ATLAS_DIR}/{atlas_surface.SURFACE_DIR}/{kind}.tsv"
+    if not git_ok(repo, "cat-file", "-e", ref):
+        return set()
+    rows = atlas_surface.parse(git(repo, "show", ref)).get(kind, [])
+    return {r["path"] for r in rows if r["name"] == name and r["role"] == "decl"}
+
+
 def adr_problems(repo: Path, cfg: dict[str, str], branch: str) -> list[str]:
     """前の走行より減った分母の項目に、ADR があるか（G-HOLD-ADR の調査版）。"""
     prev = previous_denominator(repo, branch)
@@ -4668,7 +4697,8 @@ def adr_problems(repo: Path, cfg: dict[str, str], branch: str) -> list[str]:
     for kind, name in denominator_drops(before, now):
         excused = f"{kind}:{name}" in drops
         if kind == "surface":
-            excused = atlas_surface.dropped(*name.split("/", 1), set(), drops)
+            label, surface_name = name.split("/", 1)
+            excused = atlas_surface.dropped(label, surface_name, approved_places(repo, cfg, label, surface_name), drops)
         if not excused:
             problems.append(
                 f"分母から {kind}:{name} が減りましたが ADR がありません（前の走行 {prev_id}。{DECISIONS_FILE}）"
@@ -4685,13 +4715,14 @@ def coverage_problems(repo: Path, cfg: dict[str, str], commit: str) -> list[str]
     if cfg.get("ATLAS_PLAN_COVERAGE", "off") != "on" or not commit:
         return []
     covered: set[str] = set()
-    for path in (repo / atlas_plan.UNITS_DIR).glob("*.json"):
+    unit_files = list((repo / atlas_plan.UNITS_DIR).glob("*.json"))
+    for path in unit_files:
         spec = json.loads(path.read_text(encoding="utf-8"))
         if (
             spec.get("type") != atlas_surface.UNIT_TYPE
         ):  # 名前の単位が読むのは宣言の抜粋だけで、ファイルは調べない（#151）
             covered |= {atlas_unit.norm_path(s["path"]) for s in spec.get("sources", [])}
-    if not covered:
+    if not unit_files:
         return []  # まだ単位を作っていない
     report_path = repo / atlas_units.REPORT
     report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
