@@ -334,11 +334,22 @@ ADR は `00-setup/decisions.md` に置く（`init` が書き方の説明つき�
 `init --playbook <名前>` で選ぶ（`ATLAS_PLAYBOOK`。`playbooks/<名前>/` か、そのディレクトリのパス）。
 `gate-snippets.sh` は仕様生成ワークフローと同じ呼び方（`bash gate-snippets.sh <ep|bnd|mod|list-ep|list-bnd> <解析対象>`）で呼び、
 Playbook の中身も呼び方も変えない。走行の始めに、Playbook の名前・中身のハッシュ・`ep`・`bnd`・`mod` の数を `run.json` に、
-`finish` で同じ数を `denominator.json` に残す。渡した設定（`PLAYBOOK_<名前>`）も数と一緒に残す（#161）。観点サンプリングの入口の候補は `list-ep` を使う。
+`finish` で同じ数を `denominator.json` に残す。渡した設定（`PLAYBOOK_<名前>`）も数と一緒に残す（#161）。観点サンプリングの入口の候補は `list-ep` を使い、一覧を `01-plan/plan/entries.tsv` に残す。
 `list-ep` がタブ区切り（種類・名前・`path:行` など）の Playbook でも、行ごとに解析対象に実在するファイルを指す最初の列を取る（1 行が 1 つの入口。
-残りの列は付記）。`..` やシンボリックリンクで解析対象の外を指すものは使わない。使える Playbook は 1 つで、併用は #186 で追う。
+残りの列は付記）。`..` やシンボリックリンクで解析対象の外を指すものは使わない。
 Playbook が仕様生成ワークフローの `00-ingestion/gate-config.env` から読む値（`SCAN_EXCLUDE` など）は、調査の置き場には
 その置き場が無いので、`atlas.config.env` に `PLAYBOOK_<名前>` で書いて環境変数で渡す（#21）。
+
+**併用（#186）**: 言語が混ざった解析対象では `--playbook` を繰り返す（設定は `ATLAS_PLAYBOOK='c-cpp angular-typescript'` の空白区切り。
+`init.sh` の `PLAYBOOKS` と同じ書き方）。
+
+- 数は足し合わせない。同じファイルを 2 つの Playbook が数えることがあるため、`run.json` の `playbooks`（リスト）と `denominator.json` の
+  `playbook_counts_by_name` に Playbook ごとに残す。1 つだけのときは、これまでと同じ `playbook`・`playbook_counts` に書く。
+- 入口の候補は和集合を使い、`entries.tsv` の `playbook` 列に、どの Playbook が数えたかを残す。
+- `plan surface` は `list-surface` を持つ Playbook の一覧をつなぐ。持たないものは標準エラーに知らせ、持つのに一覧を出さないものがあれば止める。
+  種類と名前が同じものは 1 つの名前として扱う（種類を分けたいときは、Playbook の側で種類の名前を変える）。
+- 本体に無い Playbook（外のパスで渡したもの）は、解析対象に置いた写しを `upgrade-tool` でも引き継ぐ。
+- `PLAYBOOK_<名前>` の設定は、並べたすべての Playbook に同じ値が渡る。
 
 ## 計画（`plan`。#41・#21・#22・#20）
 

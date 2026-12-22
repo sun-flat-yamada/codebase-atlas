@@ -787,8 +787,11 @@ ATLAS_SKILL_MAX_LINES=200
 ATLAS_BUNDLE_LOCATION=
 # 使う Playbook（playbooks/<名前>/ か、そのディレクトリのパス。空なら使わない。#45）。
 # gate-snippets.sh を仕様生成ワークフローと同じ呼び方（bash gate-snippets.sh <ep|bnd|mod|list-ep|…> <解析対象>）で呼ぶ。
+# 言語が混ざった解析対象では空白で区切って並べる（例: ATLAS_PLAYBOOK='c-cpp angular-typescript'。#186）。
+# 入口の一覧と数は Playbook ごとに残し、数は足し合わせない（同じファイルを 2 つの Playbook が数えることがある）。
 ATLAS_PLAYBOOK={playbook}
 # Playbook に渡す値は PLAYBOOK_<名前> で書く（例: PLAYBOOK_SCAN_EXCLUDE='/generated/'）。
+# 並べた Playbook には、すべて同じ値が渡る。
 # 仕様生成ワークフローの gate-config.env に当たる設定で、Playbook の gate-snippets.sh の冒頭に名前がある（#21）。
 """
 
@@ -865,6 +868,7 @@ def begin_run(repo: Path, cfg: dict[str, str], kind: str, model: str) -> str:
             raise InputError(f"同じ名前の解析用ブランチがもうあります: {branch}")
         n += 1
         branch = f"{first}-{n}"
+    playbooks = playbook_cfgs(cfg)  # 名前の誤りは、ブランチを切る前に見つける（#186）
     git(repo, "switch", "-c", branch)
     record = {
         "branch": branch,
@@ -879,8 +883,10 @@ def begin_run(repo: Path, cfg: dict[str, str], kind: str, model: str) -> str:
         "tools": tool_versions(),
         "started_at": now_iso(),
     }
-    if cfg.get("ATLAS_PLAYBOOK"):
-        record["playbook"] = playbook_record(cfg)
+    if len(playbooks) == 1:
+        record["playbook"] = playbook_record(playbooks[0])
+    elif playbooks:
+        record["playbooks"] = [playbook_record(c) for c in playbooks]  # 数は足し合わせない（#186）
     write_json(repo / "runs" / run_id(branch) / "run.json", record)
     git(repo, "add", "runs")
     git(repo, "commit", "-q", "-m", f"atlas: start {branch}")
@@ -918,16 +924,20 @@ def tool_label(version_file: Path) -> str:
     return f"{parts[1]}+{commit[:7]}" + (f"-{dirty}" if dirty else "")
 
 
-def install_tool(repo: Path, playbook: str) -> None:
+def install_tool(repo: Path, playbooks: list[dict[str, str]]) -> None:
     """ツールの写しを codebase-atlas/tool/ に置く（tools/atlas_*.py と、選んだ Playbook。版と中身のハッシュつき）。"""
     dest = repo / TOOL_DIR
-    if dest.exists():
-        shutil.rmtree(dest)
-    (dest / "tools").mkdir(parents=True)
+    # 前の写しを消す前に集める（本体に無い Playbook は、前の写しの中にしか無い）
+    with tempfile.TemporaryDirectory(prefix="atlas-playbooks-") as tmp:
+        for one in playbooks:
+            shutil.copytree(playbook_dir(one), Path(tmp) / Path(one["ATLAS_PLAYBOOK"]).name)
+        if dest.exists():
+            shutil.rmtree(dest)
+        (dest / "tools").mkdir(parents=True)
+        for src in sorted(Path(tmp).iterdir()):
+            shutil.copytree(src, dest / "playbooks" / src.name)
     for src in sorted(Path(__file__).resolve().parent.glob("atlas_*.py")):
         shutil.copyfile(src, dest / "tools" / src.name)
-    if playbook:
-        shutil.copytree(playbook_dir({"ATLAS_PLAYBOOK": playbook}), dest / "playbooks" / Path(playbook).name)
     if CI_TEMPLATES_ROOT.is_dir():  # CI の雛形（#114・#115）。解析対象の CI には書かない（写すのは人）
         shutil.copytree(CI_TEMPLATES_ROOT, dest / "ci-templates")
     if FORMATS_ROOT.is_dir():  # 納品用の様式（#120）。小さいので全部写す
@@ -978,9 +988,11 @@ def cmd_init(args: argparse.Namespace) -> int:
     repo = source / ATLAS_DIR
     if repo.exists():
         raise InputError(f"もう導入されています: {repo}（ツールの更新は upgrade-tool）")
-    if args.playbook and not (playbook_dir({"ATLAS_PLAYBOOK": args.playbook}) / "gate-snippets.sh").is_file():
-        known = sorted(p.parent.name for p in PLAYBOOKS_ROOT.glob("*/gate-snippets.sh"))
-        raise InputError(f"Playbook がありません: {args.playbook}（ある Playbook: {', '.join(known)}）")
+    chosen = [{"ATLAS_PLAYBOOK": p} for p in args.playbook or [] if p]
+    require_playbooks(chosen)
+    for one in chosen if len(chosen) > 1 else []:
+        if re.search(r"\s", Path(one["ATLAS_PLAYBOOK"]).name):  # 設定では空白で区切るので、並べると読み戻せない
+            raise InputError(f"並べる Playbook の名前に空白は使えません: {one['ATLAS_PLAYBOOK']}")
     require_clean(source)
     source_snapshot(source)
     name = args.name
@@ -989,8 +1001,10 @@ def cmd_init(args: argparse.Namespace) -> int:
         raise InputError(f"調査の本線がもうあります: atlas/{name}")
     git(source, "switch", "-q", "-c", f"atlas/{name}")
     repo.mkdir()
-    install_tool(repo, args.playbook or "")
-    playbook = Path(args.playbook).name if args.playbook else ""
+    install_tool(repo, chosen)
+    playbook = " ".join(Path(one["ATLAS_PLAYBOOK"]).name for one in chosen)
+    if " " in playbook:
+        playbook = f"'{playbook}'"
     (repo / CONFIG_FILE).write_text(
         CONFIG_TEMPLATE.format(
             name=name,
@@ -1032,7 +1046,9 @@ def cmd_upgrade_tool(args: argparse.Namespace) -> int:
         raise InputError(f"ツールの更新は本線 {mainline(cfg)} で行います")
     require_clean(repo)
     before = tool_label(repo / TOOL_DIR / "VERSION")
-    install_tool(repo, cfg.get("ATLAS_PLAYBOOK", ""))
+    playbooks = playbook_cfgs(cfg)
+    require_playbooks(playbooks)  # 名前の誤りは、いまの写しを消す前に見つける
+    install_tool(repo, playbooks)
     label = tool_label(repo / TOOL_DIR / "VERSION")
     if git(repo, "status", "--porcelain", "--", TOOL_DIR):
         git(repo, "add", "-A", TOOL_DIR)
@@ -4349,7 +4365,27 @@ def cmd_plan_sync_units(args: argparse.Namespace) -> int:
 
 
 def playbook_surface(cfg: dict[str, str]) -> str:
-    """Playbook の名前の分母（gate-snippets.sh list-surface）。無い Playbook では InputError。"""
+    """Playbook の名前の分母（gate-snippets.sh list-surface）。無い Playbook では InputError。
+
+    Playbook を並べたときは、list-surface を持つものの一覧をつなぐ（同じ行の重なりは atlas_surface.parse が除く）。
+    持たないものは数えていないと知らせる。持つのに一覧を出さないものがあれば、分母が黙って縮まないように止める（#186）。
+    """
+    playbooks = playbook_cfgs(cfg)
+    if len(playbooks) < 2:
+        return one_playbook_surface(cfg)
+    able = [c for c in playbooks if "list-surface" in (playbook_dir(c) / "gate-snippets.sh").read_text("utf-8")]
+    for c in playbooks:
+        if c not in able:
+            print(f"note: {c['ATLAS_PLAYBOOK']} は list-surface が無いので、名前の分母に入りません", file=sys.stderr)
+    if not able:
+        raise InputError(
+            "どの Playbook にも list-surface がありません"
+            "（--list に 種類<TAB>名前<TAB>path:行<TAB>decl|def のファイルを渡す）"
+        )
+    return "".join(one_playbook_surface(c).rstrip("\n") + "\n" for c in able)
+
+
+def one_playbook_surface(cfg: dict[str, str]) -> str:
     script = playbook_dir(cfg) / "gate-snippets.sh"
     if not script.is_file():
         raise InputError("Playbook がありません（ATLAS_PLAYBOOK を決めるか、--list に一覧のファイルを渡す）")
@@ -4539,8 +4575,10 @@ def cmd_plan_sample(args: argparse.Namespace) -> int:
     entries: list[str] = []
     if args.entries:
         entries = [x.strip() for x in Path(args.entries).read_text(encoding="utf-8").splitlines() if x.strip()]
-    elif cfg.get("ATLAS_PLAYBOOK"):
-        entries = playbook_list(cfg, "list-ep")  # 入口の目印は本体に書かず、Playbook の出力を使う（GP-105）
+    listed: list[tuple[str, str]] = []
+    if not args.entries:  # 入口の目印は本体に書かず、Playbook の出力を使う（GP-105）
+        listed = [(c["ATLAS_PLAYBOOK"], f) for c in playbook_cfgs(cfg) for f in playbook_list(c, "list-ep")]
+        entries = list(dict.fromkeys(f for _, f in listed))
     run_json = repo / "runs" / run_id(branch) / "run.json"
     snapshot = json.loads(run_json.read_text(encoding="utf-8")).get("source_commit", "") if run_json.is_file() else ""
     churn = churn_counts(Path(native_path(cfg["SOURCE_PATH"])), snapshot, args.churn_commits)
@@ -4548,6 +4586,12 @@ def cmd_plan_sample(args: argparse.Namespace) -> int:
     path = repo / atlas_plan.SAMPLES
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(atlas_plan.samples_tsv(rows), encoding="utf-8", newline="\n")
+    entries_path = repo / atlas_plan.ENTRIES
+    if listed:  # どの Playbook が数えた入口かを残す（#186）
+        text = "playbook\tfile\n" + "".join(f"{Path(name).name}\t{f}\n" for name, f in listed)
+        entries_path.write_text(text, encoding="utf-8", newline="\n")
+    else:
+        entries_path.unlink(missing_ok=True)
     write_graph_summary(repo, model, files, edges)
     print(f"wrote {atlas_plan.SAMPLES}（{len(rows)} 件・種 {args.seed}）")
     return 0
@@ -4667,12 +4711,48 @@ def playbook_list(cfg: dict[str, str], sub: str) -> list[str]:
     return paths
 
 
+def playbook_cfgs(cfg: dict[str, str]) -> list[dict[str, str]]:
+    """ATLAS_PLAYBOOK に並べた Playbook を、1 つずつ選んだ設定に分ける（#186）。
+
+    空白で区切る。値の全体が 1 つの Playbook を指すとき（空白を含むパスや名前）は、区切らずに 1 つとして扱う。
+    playbook_dir・playbook_list・playbook_count・playbook_record は、ここで分けた 1 つ分の設定を受け取る。
+    """
+    raw = cfg.get("ATLAS_PLAYBOOK", "").strip()
+    if not raw:
+        return []
+    names = raw.split()
+    if len(names) == 1 or playbook_dir(cfg).is_dir():
+        return [cfg]
+    out = [{**cfg, "ATLAS_PLAYBOOK": name} for name in names]
+    require_playbooks(out)  # 並べた中の綴り違いは、もう片方の数に隠れて気づけない
+    return out
+
+
+def require_playbooks(playbooks: list[dict[str, str]]) -> None:
+    """選んだ Playbook がどれも在り、名前が重ならないか。"""
+    seen: set[str] = set()
+    for one in playbooks:
+        name = one["ATLAS_PLAYBOOK"]
+        if not (playbook_dir(one) / "gate-snippets.sh").is_file():
+            known = sorted(p.parent.name for p in PLAYBOOKS_ROOT.glob("*/gate-snippets.sh"))
+            raise InputError(f"Playbook がありません: {name}（ある Playbook: {', '.join(known)}）")
+        if Path(name).name in seen:
+            raise InputError(f"同じ名前の Playbook が重なっています: {Path(name).name}")
+        seen.add(Path(name).name)
+
+
 def playbook_dir(cfg: dict[str, str]) -> Path:
     name = cfg.get("ATLAS_PLAYBOOK", "")
     if not name:
         return Path("/nonexistent")
     path = Path(native_path(name))
-    return path if path.is_dir() else PLAYBOOKS_ROOT / name
+    if path.is_dir():
+        return path
+    # 本体に無い（外のパスから入れた）Playbook は、解析対象に置いた写しを使う（#186）
+    installed = Path(cfg["ATLAS_ROOT"]) / TOOL_DIR / "playbooks" / name if cfg.get("ATLAS_ROOT") else None
+    if installed and installed.is_dir() and not (PLAYBOOKS_ROOT / name).is_dir():
+        return installed
+    return PLAYBOOKS_ROOT / name
 
 
 def playbook_count(cfg: dict[str, str], sub: str) -> str:
@@ -4731,9 +4811,16 @@ def denominator(repo: Path, cfg: dict[str, str]) -> dict:
         record["surface"] = surface
     if superseded:
         record["partition_superseded"] = dict(sorted(superseded.items()))  # 分けた区画は減ったと数えない（#23）
-    if cfg.get("ATLAS_PLAYBOOK"):
+    playbooks = playbook_cfgs(cfg)
+    counts = {
+        Path(c["ATLAS_PLAYBOOK"]).name: {sub: playbook_count(c, sub) for sub in PLAYBOOK_COUNTS} for c in playbooks
+    }
+    if playbooks:
         record["playbook_settings"] = playbook_settings(cfg)
-        record["playbook_counts"] = {sub: playbook_count(cfg, sub) for sub in PLAYBOOK_COUNTS}
+    if len(playbooks) == 1:
+        record["playbook_counts"] = next(iter(counts.values()))
+    elif playbooks:
+        record["playbook_counts_by_name"] = counts  # Playbook ごと。足し合わせない（#186）
     return record
 
 
@@ -5856,7 +5943,11 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("source", help="解析対象（git の作業ツリー。codebase-atlas/ の外は変えない）")
     i.add_argument("name", help="名前（英小文字・数字・ハイフン）")
     i.add_argument("--model", help="使うモデル（実行記録に残す）")
-    i.add_argument("--playbook", help="使う Playbook（playbooks/<名前>。分母の数え方を仕様生成ワークフローと共有する）")
+    i.add_argument(
+        "--playbook",
+        action="append",
+        help="使う Playbook（playbooks/<名前>。分母の数え方を仕様生成ワークフローと共有する）。繰り返すと併用",
+    )
     i.set_defaults(func=cmd_init)
 
     s = with_repo(sub.add_parser("start", help="本線から解析用ブランチを切って走行を始める"))

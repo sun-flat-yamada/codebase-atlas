@@ -228,6 +228,7 @@ classDiagram
     graph-summary.json  # コードグラフの区画ごとの集計（図と判断条件が読む）
     overview.md         # 計画レビューの資料（図 6 種・サンプルの一覧・決めてほしいこと。model.json から生成）
     samples.tsv         # 読んだサンプル（層・選び方・ファイル・結果）
+    entries.tsv         # Playbook ごとの入口の一覧（#186）
     checkpoints.jsonl   # 判断条件の測定値（マイルストーンごと・追記だけ）
     history.md          # 計画の改訂履歴（小さな直し・大きな直し・理由）
 ```
