@@ -73,6 +73,16 @@ def is_conditional(presence: str) -> bool:
     return bool(presence) and str(presence).strip().lower() != "all"
 
 
+def shown_presence(x: dict) -> str:
+    """見せる構成の条件: 根拠の行が同じに通る構成（applies。#228）。分からなければ、確かめた構成（presence）。"""
+    return str(x.get("applies") or x.get("presence") or "")
+
+
+def condition_mark(x: dict) -> str:
+    cond = shown_presence(x)
+    return f"〔{cond}〕" if is_conditional(cond) else ""
+
+
 PRESENCE_TOKEN_RE = re.compile(r"\s*(\|\||&&|!|\(|\)|[A-Za-z0-9][A-Za-z0-9._-]*)")
 
 
@@ -138,7 +148,7 @@ def state_mark(state: str | None) -> str:
 
 def fact_line(f: dict) -> str:
     refs = ", ".join(f"{r['path']}:{r['start']}-{r['end']}" for r in f.get("refs", []))
-    cond = f"〔{f['presence']}〕" if f.get("presence") else ""
+    cond = condition_mark(f)
     return f"- {state_mark(f.get('review_state'))}{f['claim']}（{refs}）{cond}{atlas_unit.impact_note(f)}[[{f['id']}]]"
 
 
@@ -246,7 +256,7 @@ def render(
         if not items_of[part]:
             lines += ["この区画の項目はまだありません。", ""]
         for i in items_of[part]:
-            cond = f"〔{i['presence']}〕" if i.get("presence") else ""
+            cond = condition_mark(i)
             mark = state_mark(states.get(i["id"], "unreviewed")) if states is not None else ""
             lines.append(f"- {mark}{i['title']}（{i['type']}）{cond}[[{i['id']}]]: {i['summary']}")
         lines += ["", "## 事実", ""]
@@ -296,25 +306,29 @@ def render(
         atlas_plan.context_diagram(boundaries) if boundaries else "",
     )
 
-    # 構成の違い: 構成ごとに効く事実の数と、presence 条件ごとの事実。
-    conditional = [f for f in facts if is_conditional(f.get("presence", ""))]
-    everywhere = sum(1 for f in facts if f.get("presence") and not is_conditional(f["presence"]))
+    # 構成の違い: 構成ごとに効く事実の数と、構成の条件ごとの事実。
+    conditional = [f for f in facts if is_conditional(shown_presence(f))]
+    everywhere = sum(1 for f in facts if shown_presence(f) and not is_conditional(shown_presence(f)))
+    read_in = Counter(f["presence"] for f in facts if f.get("applies") and f.get("presence"))
     lines = chapter(make_id, CONFIGURATIONS, "all", "構成の違い", [f["id"] for f in conditional])
     lines += ["構成（00-setup/configurations.lock.json）ごとに、条件つきで効く事実の数。", ""]
     lines += ["| 構成 | 条件つきの事実 |", "|---|---|"]
-    lines += [f"| {c} | {sum(applies_in(f['presence'], c) for f in conditional)} |" for c in configs]
+    lines += [f"| {c} | {sum(applies_in(shown_presence(f), c) for f in conditional)} |" for c in configs]
     if not configs:
         lines.append("| （構成が確定していません） | - |")
     lines.append("")
     by_cond: dict[str, list[dict]] = defaultdict(list)
     for f in conditional:
-        by_cond[f["presence"]].append(f)
+        by_cond[shown_presence(f)].append(f)
     for cond in sorted(by_cond):
         lines += [f"## 〔{cond}〕", ""] + [fact_line(f) for f in by_cond[cond]] + [""]
     if not conditional:
         lines += ["条件つきの事実はまだありません（すべての構成で同じ）。", ""]
     if everywhere:
-        lines += [f"すべての構成で成り立つ事実（presence: all）: {everywhere} 件（区画の章に載せる）。", ""]
+        lines += [f"根拠の行がすべての構成で同じに通る事実: {everywhere} 件（区画の章に載せる）。", ""]
+    if read_in:
+        read = "、".join(f"{c} {n} 件" for c, n in sorted(read_in.items()))
+        lines += [f"確かめるのに読んだ構成: {read}。ほかの構成で違いうるのは、マクロの値だけが変わる所。", ""]
     out[CONFIGURATIONS] = finish(lines)
 
     # 入口
@@ -348,7 +362,8 @@ def render(
         "## 読み方",
         "",
         "- 各事実の末尾の [[F-…]] は台帳の ID、[[AIK-…]] は AI 用の項目の ID。根拠は（path:開始-終了）。",
-        "- 〔…〕は、その事実が効く構成の条件（presence）。無ければすべての構成で同じ。",
+        "- 〔…〕は、根拠の行が通る構成の条件。無ければ、根拠の行はすべての構成で同じに通る"
+        "（マクロの値の違いまでは見ていない。読んだ構成は「構成の違い」の章）。",
         *(
             [
                 "- 〔未確認〕〔要再確認〕は人の確認がまだのもの（根拠のコードで裏を取ってから使う）。"
@@ -390,7 +405,10 @@ def human_problems(
         if rel not in on_disk:
             problems.append(f"章がありません: {rel}（G-HK-CHAPTER）")
         elif on_disk[rel] != text:
-            problems.append(f"台帳からの投影と合いません（手で直した？）: {rel}（注記は {NOTES_DIR} に書く）")
+            problems.append(
+                f"台帳からの投影と合いません（手で直したか、ツールか presence.json を替えた。"
+                f"human render で作り直す）: {rel}（注記は {NOTES_DIR} に書く）"
+            )
     for rel in sorted(set(on_disk) - set(rendered)):
         problems.append(f"台帳から作っていない章があります: {rel}（注記は {NOTES_DIR} に書く）")
     fact_ids = {f["id"] for f in facts}

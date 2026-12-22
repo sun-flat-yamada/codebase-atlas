@@ -874,7 +874,7 @@ def presence(out: Path, configs: list[str]) -> dict:
     table: dict = {"files": files, "unknown": {rel: sorted(cs) for rel, cs in sorted(unknown.items())}}
     if unbuilt:
         table["unbuilt"] = unbuilt
-        table["kinds"] = {cfg: view_kind(out / cfg) for cfg in configs}
+    table["kinds"] = {cfg: view_kind(out / cfg) for cfg in configs}
     if scope:
         table["scope"] = scope
     return table
@@ -944,6 +944,41 @@ def partly_built(presence: dict, path: str, configs: Iterable[str]) -> bool:
     unknown = set(presence.get("unknown", {}).get(path, []))
     groups = [{c for c, k in kinds.items() if k == kind} - unknown for kind in set(kinds.values())]
     return any(group & out_of and group - out_of for group in groups)
+
+
+def same_code_in(presence: dict, view: str, refs: Iterable[dict], configs: Iterable[str]) -> str:
+    """構成 view で確かめた根拠 refs が、ほかのどの構成でも同じ行として通るか（#228）。"all" か "a || b"。
+
+    単位は 1 つの構成のビューだけを読むので、事実の presence は「確かめた構成」になる。「その構成でだけ成り立つ」と
+    見せると、構成で変わらないコードの知識まで狭く読まれる。ここで言うのは、根拠の行の通り方が同じことだけで、
+    マクロの値の違いまでは見ない。通るか分からない構成（UNKNOWN・範囲の外）は入れない。決められなければ空。
+    """
+    kinds = presence.get("kinds") or dict.fromkeys(configs, "c")
+    refs = list(refs)
+    if view not in kinds or not refs:
+        return ""
+    group = sorted(c for c, k in kinds.items() if k == kinds[view])
+
+    def dead(cfg: str) -> set[tuple[str, int]] | None:
+        out = set()
+        for r in refs:
+            path = r["path"]
+            known = cfg not in presence.get("unknown", {}).get(path, [])
+            built = cfg not in presence.get("unbuilt", {}).get(path, [])
+            if not known or not built or beyond_scope(presence.get("scope", []), path):
+                return None
+            start, end = int(r["start"]), int(r["end"])
+            for row in overlapping(presence, path, start, end):
+                if cfg not in row["configs"]:
+                    a, b = row["lines"]
+                    out |= {(path, n) for n in range(max(a, start), min(b, end) + 1)}
+        return out
+
+    mine = dead(view)
+    if mine is None:
+        return ""
+    same = [c for c in group if c == view or dead(c) == mine]
+    return "all" if same == group else " || ".join(same)
 
 
 def never_built(presence: dict) -> list[tuple[str, int, int]]:

@@ -135,7 +135,7 @@ class HumanProjectionTest(UnitPipelineCase):
         conf = out[atlas_human.CONFIGURATIONS]
         self.assertNotIn("〔all〕", conf)
         self.assertIn("| cfg-a | 1 |", conf)
-        self.assertIn("すべての構成で成り立つ事実（presence: all）: 1 件", conf)
+        self.assertIn("すべての構成で同じに通る事実: 1 件", conf)
 
 
 class DenominatorAdrTest(RunnerCase):
