@@ -4575,6 +4575,12 @@ def record_denominator(repo: Path, cfg: dict[str, str], branch: str) -> None:
         git(repo, "commit", "-q", "-m", f"atlas: denominator of {branch}")
 
 
+def added_depth(repo: Path, path: Path) -> int:
+    """ファイルを足したコミットの、祖先の数（本線は 1 本なので、後の走行ほど多い）。コミットに無ければ 0。"""
+    commit = git(repo, "log", "-1", "--diff-filter=A", "--format=%H", "--", str(path)).strip()
+    return int(git(repo, "rev-list", "--count", commit)) if commit else 0
+
+
 def previous_denominator(repo: Path, branch: str) -> tuple[str, dict] | None:
     """本線に取り込んだ走行のうち、いちばん新しい分母（いまの走行を除く）。"""
     found = []
@@ -4587,7 +4593,10 @@ def previous_denominator(repo: Path, branch: str) -> tuple[str, dict] | None:
         found.append((started, rid, path))
     if not found:
         return None
-    _, rid, path = max(found)
+    latest = max(f[0] for f in found)
+    tied = [f[1:] for f in found if f[0] == latest]
+    # started_at は秒までなので、同じ秒に始まった走行は、後から履歴に入った方（祖先のコミットが多い方）を新しいとみなす
+    rid, path = tied[0] if len(tied) == 1 else max(tied, key=lambda f: (added_depth(repo, f[1]), f[0]))
     return rid, json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -4678,7 +4687,10 @@ def coverage_problems(repo: Path, cfg: dict[str, str], commit: str) -> list[str]
     covered: set[str] = set()
     for path in (repo / atlas_plan.UNITS_DIR).glob("*.json"):
         spec = json.loads(path.read_text(encoding="utf-8"))
-        covered |= {atlas_unit.norm_path(s["path"]) for s in spec.get("sources", [])}
+        if (
+            spec.get("type") != atlas_surface.UNIT_TYPE
+        ):  # 名前の単位が読むのは宣言の抜粋だけで、ファイルは調べない（#151）
+            covered |= {atlas_unit.norm_path(s["path"]) for s in spec.get("sources", [])}
     if not covered:
         return []  # まだ単位を作っていない
     report_path = repo / atlas_units.REPORT

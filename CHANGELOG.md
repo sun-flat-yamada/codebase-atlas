@@ -201,6 +201,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- When two runs started in the same second, the final gate could compare the denominator with the older one and miss
+  a name that disappeared (#151). Ties are now settled by the order in which the runs entered the history.
+- `G-COVER` does not count a file as covered when only a `surface` unit reads excerpts of it (#151).
+- The c-cpp Playbook no longer reports the variables after `DESTINATION` in `install(FILES …)` as undecidable headers.
 - Evidence, configuration view and Playbook fixes from the re-check of merged changes (#181):
   - Evidence hashes (#158): comments on preprocessor lines, `#` comments without a space before them (Python, CMake, GN) and
     ranges that start inside a block comment no longer change the hash; `//` inside macro strings does. Reviews recorded

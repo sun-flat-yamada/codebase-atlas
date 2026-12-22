@@ -101,6 +101,7 @@ Playbook が提供する「分母の定義」。init.sh が `spec-extraction/01-
     マクロで関数を作るライブラリは、`list-ep` と公開ヘッダを並べて読み、漏れた名前を実行記録の差分欄に書く。
 13. **テンプレート。** 関数テンプレート（`template <typename T> T clamp_it(T);`）は公開 API に数える。クラステンプレートとそのメンバーは、
     ふつうのクラスと同じく数えない（EP の分母は関数）。合成の題材で確認（`selftest.sh`）。
+    下の検証記録の mimalloc の 259 件はこの前の値で、いまは `operator==`・`operator!=` を加えた 261 件になる。
 14. **`install(FILES …)` の CMake の変数。** `CMAKE_CURRENT_SOURCE_DIR`・`CMAKE_CURRENT_LIST_DIR`・`*_SOURCE_DIR` は展開する。
     展開できない変数（`${HDRS}` のような一覧の変数も）のヘッダは標準エラーに出すので、出たら `PUBLIC_HEADERS` に実際のパスを書く（生成ヘッダなら ADR で処分する）。
 15. **関数形式のマクロの API。** `#define mi_malloc_tp(tp) …` のように、呼び出す形がマクロの API がある。`ep`・`list-ep` は関数だけを数えるので出ない
