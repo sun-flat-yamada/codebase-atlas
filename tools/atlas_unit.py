@@ -465,7 +465,9 @@ def build_body(spec: dict, source_root: Path, dep_summaries: dict[str, dict]) ->
             break
     meta["approx_tokens"] = approx_tokens(text)
     # 根拠の部分だけのハッシュ（下位の要約を除く）。根拠が変わったのに作り直していない単位を見分ける（#172）
-    meta["sources_sha256"] = sha256_text(text[start_of_sources:])
+    # 必ず述べる名前も入れる。隣り合う宣言では、名前が増えても抜粋が同じことがある（#151）
+    names = "".join(f"{n}\n" for n in spec.get("must_name", []))
+    meta["sources_sha256"] = sha256_text(names + text[start_of_sources:])
     return text, meta
 
 

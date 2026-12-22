@@ -202,15 +202,21 @@ public_headers() {
   cmake_files | while IFS= read -r cf; do
     d="$(dirname -- "$cf")"
     tr -d '\r' < "$cf" | sed 's/#.*//' | awk '
+      # 1 行に命令が並ぶことも、1 つの命令が何行にも渡ることもあるので、全体をつないで 1 つずつ読む。
       # ファイルの並びは DESTINATION などの引数の前まで（置き場の変数を、決められないヘッダと取り違えない）
-      /install[ \t]*\([ \t]*FILES/ { on = 1; cut = 0 }
-      on { s = $0
-        if (!cut) {
-          if (match(s, /(^|[ \t])(DESTINATION|TYPE|PERMISSIONS|CONFIGURATIONS|COMPONENT|RENAME|OPTIONAL|EXCLUDE_FROM_ALL)([ \t)]|$)/)) {
-            print substr(s, 1, RSTART - 1); cut = 1
-          } else print s
+      { all = all $0 "\n" }
+      END {
+        while (match(all, /install[ \t\n]*\([ \t\n]*FILES[ \t\n]/)) {
+          all = substr(all, RSTART + RLENGTH); depth = 1
+          for (i = 1; i <= length(all) && depth > 0; i++) {
+            c = substr(all, i, 1); if (c == "(") depth++; else if (c == ")") depth--
+          }
+          s = substr(all, 1, i - 2) "\n"; all = substr(all, i)
+          if (match(s, /(^|[ \t\n])(DESTINATION|TYPE|PERMISSIONS|CONFIGURATIONS|COMPONENT|RENAME|OPTIONAL|EXCLUDE_FROM_ALL)[ \t\n]/))
+            s = substr(s, 1, RSTART - 1)
+          print s
         }
-        if (s ~ /\)/) on = 0 }' \
+      }' \
       | grep -oE '[A-Za-z0-9_./${}+-]+\.(h|hh|hpp|hxx)|\$\{[A-Za-z0-9_]+\}([ \t)]|$)' | while IFS= read -r h; do
           case "$h" in *'}'?) h="${h%?}" ;; esac
           for v in CMAKE_CURRENT_SOURCE_DIR CMAKE_CURRENT_LIST_DIR; do h="${h/#\$\{$v\}/.}"; done

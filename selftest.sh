@@ -11402,6 +11402,8 @@ cc_has "展開できない変数の公開ヘッダを知らせる" "$(cat "$WORK
 cc_has "ヘッダの一覧の変数だけのときも知らせる" "$(cat "$WORK/c-cpp-warn")" '\{HDRS\}'
 printf 'install(FILES inc/t.hpp DESTINATION ${INC_DIR})\ninstall(FILES inc/u.h\n  DESTINATION ${INC_DIR} COMPONENT ${COMP})\n' > "$CC/tpl/CMakeLists.txt"
 cc_eq "置き場の変数（DESTINATION より後ろ）を、決められないヘッダと知らせない" "$(bash "$_ccg" list-surface "$CC/tpl" 2>&1 >/dev/null)" ""
+printf 'set(T TYPE ) install(FILES inc/t.hpp DESTINATION ${D}) install(FILES\n  inc/u.h DESTINATION ${D})\n' > "$CC/tpl/CMakeLists.txt"
+cc_eq "1 行に並んだ install(FILES …) のヘッダを全部読む" "$(bash "$_ccg" public-headers "$CC/tpl" 2>&1 | tr '\n' ' ')" './inc/t.hpp ./inc/u.h '
 rm -rf "$CC/tpl" "$WORK/c-cpp-warn"
 ln -s "$CC" "$WORK/c-cpp-link"
 cc_eq "シンボリックリンクで渡しても同じ数を返す" "$(bash "$_ccg" ep "$WORK/c-cpp-link" 2>>"$_cce")" 6

@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -339,6 +342,71 @@ class PlanSurfaceTest(RunnerCase):
         rid, record = atlas_run.previous_denominator(self.repo, "run/legacy/explore-20990101-0000000")
         self.assertEqual(rid, plan.name)
         self.assertIn("api/lib_win", record["surface"])
+
+    def test_a_grown_name_list_changes_the_inputs_of_the_unit(self):
+        """隣り合う宣言の名前が増えて、抜粋が同じでも、作り直しの対象になる。"""
+        spec = {"unit": "api/a.h/001", "type": "surface", "sources": [{"path": "include/lib.h", "start": 1, "end": 7}]}
+        root = atlas_run.view_dir(self.repo, "linux")
+        digests = {
+            atlas_unit.build_body(spec | {"must_name": names}, root, {})[1]["sources_sha256"]
+            for names in (["lib_alloc", "lib_free"], ["lib_alloc", "lib_alloc_at", "lib_free"])
+        }
+        self.assertEqual(len(digests), 2)
+
+    def test_a_view_of_another_snapshot_is_refused(self):
+        path = atlas_run.view_dir(self.repo, "linux") / "include/lib.h"
+        path.write_text("\n\n" + HEADER, encoding="utf-8")
+        rc, _, err = self.surface("--view", "linux")
+        self.assertEqual(rc, 2)
+        self.assertIn("合いません", err)
+        self.assertEqual(self.units(), {})
+
+    def test_rebuilding_keeps_the_model_of_a_unit(self):
+        self.assertEqual(self.surface("--view", "linux")[0], 0)
+        path = next((self.repo / atlas_plan.UNITS_DIR).glob("*.json"))
+        path.write_text(json.dumps(json.loads(path.read_text("utf-8")) | {"model": "big"}), encoding="utf-8")
+        self.assertEqual(self.surface("--view", "linux")[0], 0)
+        self.assertEqual([s.get("model") for s in self.units().values()], ["big"])
+
+    def test_paths_that_cannot_name_a_unit_stop_before_writing(self):
+        with mock.patch.object(atlas_run, "UNIT_RE", re.compile(r"^mod/")):
+            rc, _, err = self.surface("--view", "linux")
+        self.assertEqual(rc, 2)
+        self.assertIn("単位の名前に使えない文字", err)
+        self.assertEqual(self.units(), {})
+
+    def test_names_gone_with_their_header_can_be_dropped_by_path(self):
+        self.assertEqual(self.surface("--view", "linux")[0], 0)
+        self.assertEqual(self.finish_plan()[0], 0)
+        cfg = atlas_run.load_config(self.repo)
+        paths = atlas_run.approved_places(self.repo, cfg, "api", "lib_free")
+        self.assertEqual(paths, {"include/lib.h"})
+        self.assertTrue(atlas_surface.dropped("api", "lib_free", paths, {"surface:api@include/lib.h"}))
+        self.assertEqual(atlas_run.approved_places(self.repo, cfg, "option", "x"), set())
+
+    def test_playbook_warnings_are_shown(self):
+        done = subprocess.CompletedProcess([], 0, stdout=LISTING, stderr="公開ヘッダを決められません: gen.h\n")
+        script = self.tmp / "gate-snippets.sh"
+        script.write_text("", encoding="utf-8")
+        err = io.StringIO()
+        cfg = atlas_run.load_config(self.repo)
+        with (
+            mock.patch.object(atlas_run, "playbook_dir", return_value=self.tmp),
+            mock.patch.object(atlas_run, "source_dir", return_value=self.source),
+            mock.patch.object(atlas_run.subprocess, "run", return_value=done),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(atlas_run.playbook_surface(cfg), LISTING)
+        self.assertIn("gen.h", err.getvalue())
+
+    def test_drop_lines_without_a_colon_are_still_read(self):
+        for line, want in (
+            ("- **分母から外す** config:x", {"config:x"}),
+            ("- **分母から外す**（理由）: config:x", {"config:x"}),
+            ("- **分母から外す**: config:x", {"config:x"}),
+            ("この名前は分母から外す config:x", set()),
+        ):
+            self.assertEqual(atlas_run.adr_drops(f"## ADR-1: a\n\n{line}\n"), (want, []), line)
 
     def test_drift_from_the_playbook_listing_stops_the_next_run(self):
         self.assertEqual(self.surface("--view", "linux")[0], 0)

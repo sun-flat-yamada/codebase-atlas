@@ -185,6 +185,9 @@ class CoverageTest(GateCase):
         cfg = atlas_run.load_config(self.repo)
         commit = json.loads(next((self.repo / "runs").glob("plan-*/run.json")).read_text("utf-8"))["source_commit"]
         self.assertIn("src/main.c", "".join(atlas_run.coverage_problems(self.repo, cfg, commit)))
+        (self.repo / "01-plan/units/mod__net.json").rename(self.tmp / "net.json")  # 名前の単位だけでも調べる
+        self.assertIn("src/net.c", "".join(atlas_run.coverage_problems(self.repo, cfg, commit)))
+        (self.tmp / "net.json").rename(self.repo / "01-plan/units/mod__net.json")
         names.unlink()
         path = self.repo / atlas_run.DECISIONS_FILE
         adr = "\n## ADR-1: 入口は外す\n\n- **分母から外す**: file:src/main.c\n"
