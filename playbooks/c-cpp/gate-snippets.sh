@@ -155,6 +155,12 @@ function flush(endch,   s, i, c, c2, d, name, full, word, seen, rest) {
   }
   stmt = ""
 }
+function abs(x) { return x < 0 ? -x : x }
+# #if の片側の終わり。深さがいちばん動いた側を覚える（何も開閉しない #else を採ると、閉じた } を無かったことにする）
+function far() {
+  if (abs(depth + tdepth - idepth[nif] - itdepth[nif]) < abs(fdepth[nif] + ftdepth[nif] - idepth[nif] - itdepth[nif])) return
+  fdepth[nif] = depth; ftdepth[nif] = tdepth; fstmt[nif] = stmt; fline[nif] = sline
+}
 BEGIN { depth = 0; stmt = ""; incom = 0; tdepth = 0; cont = 0; raw = ""; nif = 0 }
 {
   sub(/\r$/, "")
@@ -179,10 +185,13 @@ BEGIN { depth = 0; stmt = ""; incom = 0; tdepth = 0; cont = 0; raw = ""; nif = 0
   if (cont) { cont = (out ~ /\\$/); next }
   if (out ~ /^[ \t]*#/) {
     # #if の両側を読むが、括弧の深さは片側だけで数える（両側に関数の頭があると { を 2 回数え、残りの宣言が全部消える。#204）
-    if (out ~ /^[ \t]*#[ \t]*if/) { nif++; idepth[nif] = depth; itdepth[nif] = tdepth; istmt[nif] = stmt; iline[nif] = sline }
+    if (out ~ /^[ \t]*#[ \t]*if/) { nif++; idepth[nif] = depth; itdepth[nif] = tdepth; istmt[nif] = stmt; iline[nif] = sline; fdepth[nif] = depth; ftdepth[nif] = tdepth }
     else if (out ~ /^[ \t]*#[ \t]*(else|elif)/ && nif > 0) {
-      if (depth != idepth[nif] || tdepth != itdepth[nif]) { depth = idepth[nif]; tdepth = itdepth[nif]; stmt = istmt[nif]; sline = iline[nif] }
-    } else if (out ~ /^[ \t]*#[ \t]*endif/ && nif > 0) nif--
+      far(); if (depth != idepth[nif] || tdepth != itdepth[nif]) { depth = idepth[nif]; tdepth = itdepth[nif]; stmt = istmt[nif]; sline = iline[nif] }
+    } else if (out ~ /^[ \t]*#[ \t]*endif/ && nif > 0) {
+      far(); if (depth != fdepth[nif] || tdepth != ftdepth[nif]) { depth = fdepth[nif]; tdepth = ftdepth[nif]; stmt = fstmt[nif]; sline = fline[nif] }
+      nif--
+    }
     cont = (out ~ /\\$/); next
   }
   for (j = 1; j <= length(out); j++) {
@@ -269,6 +278,17 @@ function class_name(s,   td, n, w, k) {
   while (n > 1 && (w[n] == "final" || (w[n] ~ /^[A-Z][A-Z0-9]*_[A-Z0-9_]*$/ && !(w[n - 1] ~ /^[A-Z0-9_]+$/ && length(w[n - 1]) > 3)))) n--
   return n == 0 ? "?" : w[n]
 }
+function abs(x) { return x < 0 ? -x : x }
+# #if の片側の終わり。括弧の深さがいちばん動いた側を覚え（far）、#endif の後はその側の続きとして読む（near）。decls() と同じ
+function far(   i, m) {
+  m = abs(top - itop[nif]) * 1000 + abs((top ? depth[top] : 0) - idepth[nif]); if (m < fmove[nif]) return
+  fmove[nif] = m; ftop[nif] = top; fdepth[nif] = top ? depth[top] : 0; fstmt[nif] = stmt; fparen[nif] = paren
+  for (i = itop[nif] + 1; i <= top; i++) { fkind[nif, i] = kind[i]; fname[nif, i] = cname[i]; facc[nif, i] = access[i]; fstart[nif, i] = cstart[i]; fafter[nif, i] = after[i]; flevel[nif, i] = depth[i] }
+}
+function near(   i) {
+  top = ftop[nif]; stmt = fstmt[nif]; paren = fparen[nif]; if (top) depth[top] = fdepth[nif]
+  for (i = itop[nif] + 1; i <= top; i++) { kind[i] = fkind[nif, i]; cname[i] = fname[nif, i]; access[i] = facc[nif, i]; cstart[i] = fstart[nif, i]; after[i] = fafter[nif, i]; depth[i] = flevel[nif, i] }
+}
 function qual(   i, q) { q = ""; for (i = 1; i <= top; i++) if (kind[i] == "c" && cname[i] != "?") q = q cname[i] "::"; return q }
 function visible(   i) { for (i = 1; i <= top; i++) if (kind[i] == "o" || (kind[i] == "c" && access[i] != "public")) return 0; return 1 }
 # 名前の決まっていないクラス（無名の struct・union、typedef struct）の中のメンバは、} の後ろの宣言子を読むまで溜める
@@ -346,10 +366,13 @@ BEGIN { top = 0; stmt = ""; incom = 0; cont = 0; paren = 0; bn = 0; closing = ""
   if (cont) { cont = (out ~ /\\$/); next }
   if (out ~ /^[ \t]*#/) {
     # #if の両側を読むが、括弧の深さは片側だけで数える（両側に class の頭があると、閉じる } が 1 つ足りなくなる）
-    if (out ~ /^[ \t]*#[ \t]*if/) { nif++; itop[nif] = top; idepth[nif] = top ? depth[top] : 0; istmt[nif] = stmt; iparen[nif] = paren }
+    if (out ~ /^[ \t]*#[ \t]*if/) { nif++; itop[nif] = top; idepth[nif] = top ? depth[top] : 0; istmt[nif] = stmt; iparen[nif] = paren; fmove[nif] = 0 }
     else if (out ~ /^[ \t]*#[ \t]*(else|elif)/ && nif > 0) {
-      if (top != itop[nif] || (top && depth[top] != idepth[nif])) { top = itop[nif]; if (top) depth[top] = idepth[nif]; stmt = istmt[nif]; paren = iparen[nif] }
-    } else if (out ~ /^[ \t]*#[ \t]*endif/ && nif > 0) nif--
+      far(); if (top != itop[nif] || (top && depth[top] != idepth[nif])) { top = itop[nif]; if (top) depth[top] = idepth[nif]; stmt = istmt[nif]; paren = iparen[nif] }
+    } else if (out ~ /^[ \t]*#[ \t]*endif/ && nif > 0) {
+      far(); if (top != ftop[nif] || (top && depth[top] != fdepth[nif])) near()
+      nif--
+    }
     cont = (out ~ /\\$/); next
   }
   for (j = 1; j <= length(out); j++) {
