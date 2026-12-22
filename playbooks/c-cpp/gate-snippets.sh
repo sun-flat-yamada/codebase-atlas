@@ -103,7 +103,7 @@ list_files() { # $1 = headers | sources | all
 # ファイル単位の関数の宣言・定義（ファイルの外側の段だけ）: stdin = ファイル一覧 → path:行<TAB>名前<TAB>decl|def<TAB>文
 # 字句を軽く読む: 注釈・文字列・プリプロセッサの行（継続行を含む）を除き、`;` か `{` までを 1 つの文にする。
 # 名前は、文の中で最初に `(` が続く語（前に型などの語があるもの）。`(名前)(…)`（マクロ避けの括弧。落とし穴 6）と C++ の operator
-# （落とし穴 8）も読む。#if は評価しない（両側を読む。落とし穴 12）。
+# （落とし穴 8）も読む。#if は評価しない（両側を読む。落とし穴 12。括弧の深さは片側だけで数える）。
 # extern "C" { と namespace { の中はファイルの外側の段として読む。
 decls() {
   local f
@@ -155,16 +155,21 @@ function flush(endch,   s, i, c, c2, d, name, full, word, seen, rest) {
   }
   stmt = ""
 }
-BEGIN { depth = 0; stmt = ""; incom = 0; tdepth = 0; cont = 0 }
+BEGIN { depth = 0; stmt = ""; incom = 0; tdepth = 0; cont = 0; raw = ""; nif = 0 }
 {
   sub(/\r$/, "")
   line = $0; out = ""; i = 1
   while (i <= length(line)) {
+    if (raw != "") { k = index(substr(line, i), raw); if (!k) break; i += k - 1 + length(raw); raw = ""; continue }
     c = substr(line, i, 1); c2 = substr(line, i, 2)
     if (incom) { if (c2 == "*/") { incom = 0; i += 2 } else i++; continue }
     if (c2 == "/*") { incom = 1; i += 2; continue }
     if (c2 == "//") break
-    if (c == "\"" || c == "\047") {
+    pre = (c == "\"" || c == "\047") ? substr(line, 1, i - 1) : ""
+    if (c == "\"" && pre ~ /(^|[^A-Za-z0-9_])(u8|u|U|L)?R$/ && match(substr(line, i), /^"[^ ()\\"]*\(/)) {  # R"区切り( … )区切り" は何行でも続く
+      raw = ")" substr(line, i + 1, RLENGTH - 2) "\""; out = out "\"\""; i += RLENGTH; continue
+    }
+    if (c == "\"" || (c == "\047" && pre !~ /(^|[^A-Za-z0-9_])[0-9][0-9A-Za-z_.\047]*$/)) {  # 1\0471000・0xFF\047FF の区切りは文字ではない
       q = c; i++
       while (i <= length(line) && substr(line, i, 1) != q) { if (substr(line, i, 1) == "\\") i++; i++ }
       out = out q q; i++; continue
@@ -172,7 +177,14 @@ BEGIN { depth = 0; stmt = ""; incom = 0; tdepth = 0; cont = 0 }
     out = out c; i++
   }
   if (cont) { cont = (out ~ /\\$/); next }
-  if (out ~ /^[ \t]*#/) { cont = (out ~ /\\$/); next }
+  if (out ~ /^[ \t]*#/) {
+    # #if の両側を読むが、括弧の深さは片側だけで数える（両側に関数の頭があると { を 2 回数え、残りの宣言が全部消える。#204）
+    if (out ~ /^[ \t]*#[ \t]*if/) { nif++; idepth[nif] = depth; itdepth[nif] = tdepth; istmt[nif] = stmt; iline[nif] = sline }
+    else if (out ~ /^[ \t]*#[ \t]*(else|elif)/ && nif > 0) {
+      if (depth != idepth[nif] || tdepth != itdepth[nif]) { depth = idepth[nif]; tdepth = itdepth[nif]; stmt = istmt[nif]; sline = iline[nif] }
+    } else if (out ~ /^[ \t]*#[ \t]*endif/ && nif > 0) nif--
+    cont = (out ~ /\\$/); next
+  }
   for (j = 1; j <= length(out); j++) {
     c = substr(out, j, 1)
     if (depth == 0) {
@@ -185,7 +197,7 @@ BEGIN { depth = 0; stmt = ""; incom = 0; tdepth = 0; cont = 0 }
         if (t ~ /\)[^;]*$/ && u !~ /^ *(struct|class|union|enum)[ {]/ && t !~ /= *$/) flush("{"); else stmt = ""
         depth++; continue
       }
-      if (c == "}") { if (tdepth > 0) { tdepth--; stmt = ""; continue } }
+      if (c == "}") { if (tdepth > 0) tdepth--; stmt = ""; continue }  # 対になる { が #if の別の側にあれば、深さは 0 のまま
       stmt = stmt c
     } else {
       if (c == "{") depth++
@@ -320,10 +332,11 @@ BEGIN { top = 0; stmt = ""; incom = 0; cont = 0; paren = 0; bn = 0; closing = ""
     if (incom) { if (c2 == "*/") { incom = 0; i += 2 } else i++; continue }
     if (c2 == "/*") { incom = 1; i += 2; continue }
     if (c2 == "//") break
-    if (c == "\"" && substr(line, i - 1, 1) == "R" && match(substr(line, i), /^"[^ ()\\]*\(/)) {  # R"区切り( … )区切り" は何行でも続く
+    pre = (c == "\"" || c == "\047") ? substr(line, 1, i - 1) : ""
+    if (c == "\"" && pre ~ /(^|[^A-Za-z0-9_])(u8|u|U|L)?R$/ && match(substr(line, i), /^"[^ ()\\"]*\(/)) {  # R"区切り( … )区切り" は何行でも続く
       raw = ")" substr(line, i + 1, RLENGTH - 2) "\""; out = out "\"\""; i += RLENGTH; continue
     }
-    if (c == "\"" || (c == "\047" && substr(line, i - 1, 1) !~ /[0-9]/)) {  # 1\0471000 の区切りは文字ではない
+    if (c == "\"" || (c == "\047" && pre !~ /(^|[^A-Za-z0-9_])[0-9][0-9A-Za-z_.\047]*$/)) {  # 1\0471000・0xFF\047FF の区切りは文字ではない
       q = c; i++
       while (i <= length(line) && substr(line, i, 1) != q) { if (substr(line, i, 1) == "\\") i++; i++ }
       out = out q q; i++; continue
