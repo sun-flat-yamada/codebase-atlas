@@ -30,7 +30,8 @@ else
   say "ok  許可していない宛先は中継が断る（$BLOCKED）"
 fi
 
-# 1b. IP アドレスの直指定も断る（許可した名前を逆引きで名乗る IP へ出さない。#216）。
+# 1b. IP アドレスの直指定も断る（#216）。逆引きで許可した名前を名乗る IP までは試せない。
+# それを塞ぐのは squid.conf の dstdomain -n で、tests/test_devcontainer.py が設定を検査する。
 connect="$(curl -sS -o /dev/null -w '%{http_connect}' --max-time 15 "$BLOCKED_IP" 2>/dev/null)" || true
 if [ "$connect" = "200" ]; then
   ng "IP アドレスの直指定で外へ出られた: $BLOCKED_IP"

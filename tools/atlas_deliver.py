@@ -24,7 +24,7 @@ import re
 import atlas_review
 import atlas_unit
 
-GENERATOR = "atlas_deliver/1"  # 投影の書き方を変えたら上げる
+GENERATOR = "atlas_deliver/2"  # 投影の書き方を変えたら上げる
 DELIVER_DIR = "deliverables"
 CURRENT = "current"
 UNKNOWN = "UNKNOWN"

@@ -242,13 +242,20 @@ def summarize(records: list[dict]) -> dict:
     return arms
 
 
-def current_arms(records: list[dict]) -> tuple[list[dict], dict[str, int]]:
-    """方式ごとに、最後に走らせた定義の記録だけを残す。(残した記録, 方式 → 外した記録の数)"""
-    latest = {r["arm"]: r.get("arm_sha256") for r in records}
-    kept = [r for r in records if r.get("arm_sha256") == latest[r["arm"]]]
+def current_arms(records: list[dict], arms: dict[str, dict] | None = None) -> tuple[list[dict], dict[str, int]]:
+    """方式ごとに、1 つの定義の記録だけを残す。(残した記録, 方式 → 外した記録の数)
+
+    arms があればその定義、無ければ最後に記録した定義。定義を元に戻したときは、前の結果を使い回して記録が増えないので、
+    最後の記録はいまの定義とは限らない。いまの方式ファイルを渡せば間違えない。
+    """
+    if arms is None:
+        latest = {r["arm"]: r.get("arm_sha256") for r in records}
+    else:
+        latest = {name: arm_sha(arm) for name, arm in arms.items()}
+    kept = [r for r in records if r["arm"] in latest and r.get("arm_sha256") == latest[r["arm"]]]
     dropped: dict[str, int] = {}
     for r in records:
-        if r.get("arm_sha256") != latest[r["arm"]]:
+        if r["arm"] not in latest or r.get("arm_sha256") != latest[r["arm"]]:
             dropped[r["arm"]] = dropped.get(r["arm"], 0) + 1
     return kept, dropped
 
@@ -280,6 +287,11 @@ def fmt(v: object) -> str:
     return "—" if v is None else str(v)
 
 
+def gap(value: object, pairs: dict[str, int], key: str) -> str:
+    """差の欄。値を返した組が、両方が答えた組より少なければ、その数も書く。"""
+    return fmt(value) + (f"（{pairs[key]} 組）" if value is not None and pairs[key] != pairs["answered"] else "")
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     records = read_results(Path(args.results))
     if args.problems_sha256:
@@ -289,9 +301,12 @@ def cmd_report(args: argparse.Namespace) -> int:
     shas = sorted({r.get("problems_sha256") for r in records})
     if len(shas) > 1:
         raise InputError(f"問題ファイルの版が混ざっています（--problems-sha256 で選ぶ）: {', '.join(shas)}")
-    records, dropped = current_arms(records)
+    records, dropped = current_arms(records, load_arms(Path(args.arms)) if args.arms else None)
+    which = "--arms" if args.arms else "最後の記録（いまの定義を使うなら --arms を渡す）"
     for name, n in sorted(dropped.items()):
-        print(f"方式 {name} の、いまと違う定義で走らせた記録 {n} 件は使いません", file=sys.stderr)
+        print(f"方式 {name} の、{which} と違う定義で走らせた記録 {n} 件は使いません", file=sys.stderr)
+    if not records:
+        raise InputError(f"{args.arms} の定義で走らせた結果がありません")
     summary = summarize(records)
     names = list(summary)
     base = args.base or names[0]
@@ -318,7 +333,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         ]
         lines.append("|" + "---|" * (len(dcols) + 2))
         lines += [
-            f"| {n} | {pairs[n]['answered']} | " + " | ".join(fmt(d[c]) for c in dcols) + " |" for n, d in diffs.items()
+            f"| {n} | {pairs[n]['answered']} | " + " | ".join(gap(d[c], pairs[n], c) for c in dcols) + " |"
+            for n, d in diffs.items()
         ]
     print("\n".join(lines))
     return 0
@@ -337,6 +353,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.set_defaults(func=cmd_run)
     rp = sub.add_parser("report", help="方式ごとの平均と差の表")
     rp.add_argument("--results", required=True)
+    rp.add_argument("--arms", help="方式ファイル（JSON）。この定義で走らせた記録を使う（既定は最後に記録した定義）")
     rp.add_argument("--base", help="差の基準にする方式（既定は名前順の最初）")
     rp.add_argument("--problems-sha256", help="この版の問題ファイルの結果だけを使う")
     rp.add_argument("--format", choices=("md", "json"), default="md")

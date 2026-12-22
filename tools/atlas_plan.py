@@ -475,7 +475,10 @@ def render_work_plan(model: dict) -> str:
         "| ID | 名前 | 終わる条件 |",
         "|----|------|-----------|",
     ]
-    lines += [f"| {m['id']} | {m['name']} | {m['exit']} |" for m in model["milestones"]]
+    lines += [
+        f"| {m['id']} | {atlas_unit.table_cell(m['name'])} | {atlas_unit.table_cell(m['exit'])} |"
+        for m in model["milestones"]
+    ]
     lines += [
         "",
         "## 判断条件（スクリプトで測る。plan measure）",

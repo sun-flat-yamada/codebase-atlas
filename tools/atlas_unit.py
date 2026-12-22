@@ -197,13 +197,15 @@ def strict_decode(data: bytes, enc: str) -> str | None:
 
 
 def utf8_stdio() -> None:
-    """標準出力・標準エラーを UTF-8・LF にする。各スクリプトの入口で呼ぶ（#205）。
+    """標準入出力を UTF-8 に、出力の改行を LF にする。各スクリプトの入口で呼ぶ（#205）。
 
     `atlas_view.py presence > presence.json` のようにリダイレクトした出力が、OS の文字コードと改行にならないように。
     """
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", newline="\n")
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
 
 
 # ---- Markdown の表に入れる値（#209） ---------------------------------------------------------------
