@@ -8,6 +8,12 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- S1 pilot on part of Chromium's mojo (#34): `bench/s1-mojo/` (procedure and scoring) and
+  `docs/evaluations/2026-12-22-s1-mojo.md`.
+- `atlas_view.py build` works when the build uses a newer clang than pp-trace (#34): warning flags are not passed, and unknown
+  flags known not to affect preprocessing, and unknown `-fsanitize=` values, are dropped and listed in `unknown.json`
+  (`dropped`). A translation unit is UNKNOWN when a condition it reads may ask about a dropped sanitizer, or when any other
+  flag is unknown. `pp-trace-<N>` is found on PATH without `ATLAS_PP_TRACE`.
 - The investigation workflow can use several Playbooks at once (#186): repeat `init --playbook`, or list the names in
   `ATLAS_PLAYBOOK` separated by spaces. Counts are never added up: `run.json` (`playbooks`) and `denominator.json`
   (`playbook_counts_by_name`) keep them per Playbook, and `plan sample` records which Playbook listed each entry in
@@ -243,6 +249,11 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- `atlas_view.py` (#34): headers found through a relative `-I` (as GN writes them) are resolved against the entry's
+  `directory` instead of being silently left out. A translation unit is UNKNOWN when pp-trace reports an unknown flag, even
+  though it exits 0; its branches used to be recorded as if the flag had been given.
+- c-cpp Playbook (#34): a C++20 `requires` clause is no longer listed as a member function named `requires`, and members
+  after `requires (A) && (B)` are no longer lost. `survey scan` no longer counts `BUILDFLAG` itself as a condition macro.
 - Text input and output no longer depend on the operating system (#205): child process output and files are read as UTF-8,
   files are written with LF, and every tool reads and prints UTF-8, so `atlas_view.py presence > presence.json` works on a console
   that uses another encoding. `tests/test_text_io.py` checks this for `tools/`, `scripts/` and `bench/`.

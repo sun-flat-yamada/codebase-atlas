@@ -264,6 +264,22 @@ function clean(s, own) {
   gsub(/[ \t]+/, " ", s); s = strip_attrs(strip_template(strip_lead(strip_template(strip_attrs(s)), own)))
   s = strip_angles(s); sub(/^ +/, "", s); return s
 }
+# C++20 の requires 節（requires (A) && B void f()）を外す。requires 式は { の前で切れて届くので、後ろに宣言は残らない。< > は外してある
+function strip_requires(s,   head, e) {
+  while (match(s, /(^|[^A-Za-z0-9_])requires([^A-Za-z0-9_]|$)/)) {
+    head = substr(s, 1, RSTART); if (head == "r") head = ""
+    s = substr(s, index(s, "requires") + 8)
+    while (1) {
+      sub(/^[ !]+/, "", s)
+      if (s ~ /^requires([^A-Za-z0-9_]|$)/) return head
+      if (s ~ /^\(/) { e = close_paren(s, 1); if (!e) return head; s = substr(s, e + 1) }
+      else if (!sub(/^(::)?[A-Za-z0-9_]+( *:: *[A-Za-z0-9_]+)*/, "", s)) break
+      if (!sub(/^ *(&&|\|\|)/, "", s)) break
+    }
+    s = head " " s
+  }
+  sub(/^ +/, "", s); return s
+}
 # クラスの頭なら名前（無名は "?"、typedef struct は名前が } の後ろにあるので "\002"）、違えば ""
 function class_name(s,   td, n, w, k) {
   s = clean(s, "")
@@ -307,9 +323,12 @@ function settle(s,   i, n) {
   } else if (n != "") for (i = bstart; i <= bn; i++) buf[i] = ""  # struct { … } s; の中身はメンバの型の側
   closing = ""; release()
 }
-function flush(   s, i, k, e, n, name, own, pre, part, was) {
+function flush(   s, i, k, e, n, name, own, pre, part, was, tpl) {
   was = closing; settle(stmt)
-  own = own_name(); s = clean(stmt, own); stmt = ""
+  own = own_name(); tpl = stmt ~ /(^|[^A-Za-z0-9_])template *</
+  s = clean(stmt, own); stmt = ""
+  # C の名前としての requires を消さないように、template の後か、引数の ) の後にあるときだけ
+  if (tpl || s ~ /\).*[^A-Za-z0-9_]requires([^A-Za-z0-9_]|$)/) s = strip_lead(strip_requires(s), own)
   if (was == "\002") return
   if (!visible() || s == "" || s ~ /^(typedef|using|static_assert|friend)([^A-Za-z0-9_]|$)/ || s ~ /= *delete *$/ || s ~ /(^|[^A-Za-z0-9_])operator([^A-Za-z0-9_]|$)/) return
   if (s ~ /^(class|struct|union|enum( class| struct)?)( [A-Za-z0-9_:]+)? *(:[A-Za-z0-9_: ]+)?$/ && s !~ /^(class|struct|union) [^ ]+ *:[^:]/) return  # 前方宣言

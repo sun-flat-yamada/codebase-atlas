@@ -55,14 +55,33 @@ SOURCE_EXTS = frozenset(".c .cc .cpp .cxx .c++ .m .mm .h .hh .hpp .hxx .h++ .inl
 # compile_commands.json のコマンドのうち、前処理の判定に要らない・害のある引数（出力・依存ファイル）
 DROP_WITH_VALUE = frozenset("-o -MF -MT -MQ -Xclang".split())
 DROP_FLAGS = frozenset("-c -M -MM -MD -MMD -MG -MP -S -E".split())
+# 古い pp-trace が知らない新しい clang のフラグのうち、前処理に関わらないと分かっている系統だけを外して続ける（#34）。
+# ここに無いものは外さず、その翻訳単位を UNKNOWN にする（-fhardened・-fptrauth-* のように、マクロを変えるものがある）
+SOFT_FLAG_RE = re.compile(
+    r"--(?:no-)?warning-|-f(?:no-)?(?:diagnostics-|lifetime-dse|module-local-hints$|sanitize-ignore-for-ubsan-feature=)"
+    # GCC だけのもの（gcc -dM -E で、マクロが変わらないことを確かめた）
+    r"|-f(?:no-)?(?:conserve-stack|allow-store-data-races|ipa-|canonical-system-headers|callgraph-info|var-tracking)"
+    r"|-flto-partition=|-m(?:preferred-stack-boundary=|indirect-branch|record-mcount$|skip-rax-setup$|no-fp-ret-in-387$)"
+)
+SANITIZE_RE = re.compile(r"-f(?:no-)?sanitize(?:-trap|-recover)?=")  # 知らない値だけを外す
+WARN_FLAG_RE = re.compile(r"-W(?![pal],|no-)")  # -Wp, の中には -D・-I が入りうる
+KNOWN_ONLY = "-Wno-unknown-warning-option"
+# 知らない引数があっても、pp-trace は終了コード 0 で終わることがある（18 で実測）。位置の付かないエラーで見分ける
+DRIVER_ERROR_RE = re.compile(r"^(?:[^:\s]+: )?(?:fatal )?error: ")
+REFUSED_RE = re.compile(
+    r"unknown argument:? '([^']+)'|unsupported (?:argument|option) '([^']+)'(?: (?:to|for) option '([^']+)')?"
+)
 RANGE_RE = re.compile(r'^\s*Range: \["(.+):(\d+):\d+", "(.+):(\d+):\d+"\]')
 LOC_RE = re.compile(r'^\s*Loc: "(.+):\d+:\d+"')
 # #if を持ち、#include で読まれうるもの（unbuilt には SOURCE_EXTS だけを載せるが、範囲の中の結果にはこれも入れる）
 READ_EXTS = SOURCE_EXTS | frozenset(".inc .def .gen .td .tbl .x .s .cppm .ixx .cu .cuh .cl .hip".split())
+# 値がパスかマクロの指定で、ほかのフラグが有効かどうかに関わらないもの
+PATH_FLAGS = ("-I", "-isystem", "-iquote", "-idirafter", "-cxx-isystem", "-D", "-U", "-include", "-imacros")
 WRAP_TIMEOUT = 120  # 秒。包んだ実行がこれを超えたら（ふつうは 1 秒未満）、包まずに動かし直す
 # 包むと結果が変わるもの: 主ファイルと #include の段数を見るマクロと、モジュール（import は括弧の中では効かない）
 WRAP_MACROS_RE = re.compile(rb"__(?:INCLUDE_LEVEL|BASE_FILE)__")
-WRAP_FLAGS_RE = re.compile(r"-f(?:no-)?(?:cxx-|implicit-|prebuilt-)?modules?\b|@|--config")
+WRAP_FLAGS_RE = re.compile(r"-f(?:no-)?(?:cxx-|implicit-|prebuilt-)?modules?\b(?!-name=)|@|--config")
+MISSING_HEADER_RE = re.compile(r"fatal error: '[^']+' file not found")
 DIRECTIVE_RE = re.compile(r"^\s*#")
 
 
@@ -87,8 +106,115 @@ def entry_argv(entry: dict) -> list[str]:
             continue  # -ofoo.o・-MFfoo.d のように値をつなげた形も外す
         if os.path.normpath(os.path.join(entry["directory"], arg)) == src:
             continue
+        if WARN_FLAG_RE.match(arg):
+            continue  # 警告は通る枝を変えない。-Werror と、pp-trace の clang が知らない -W が合わさると止まる。
+            # -Wno-… は残す（外すと、エラーが既定の警告で止まる）。-pedantic-errors は __has_extension を変えるので残す
         out.append(arg)
     return out
+
+
+def split_flags(entry: dict) -> tuple[list[str], tuple[str, ...]]:
+    """渡すフラグと、pp-trace の clang が知らないので外したフラグ（-fsanitize= は、外した値だけを書く）。"""
+    argv = entry_argv(entry)
+    # 試すのは、パスとマクロの指定を除いた全部（-target・-march で、有効なフラグが変わる）
+    tried, skip = [], False
+    for arg in argv:
+        if skip or arg in PATH_FLAGS:
+            skip = not skip
+        elif not arg.startswith(PATH_FLAGS):
+            tried.append(arg)
+    swap = dict(refused_flags(tuple(pp_trace()), tuple(tried), entry["directory"], Path(entry["file"]).suffix))
+    kept = [swap.get(a, a) for a in argv]
+    dropped = []
+    for old, new in swap.items():
+        if new:
+            left = new.partition("=")[2].split(",")
+            old = old.partition("=")[0] + "=" + ",".join(v for v in old.partition("=")[2].split(",") if v not in left)
+        dropped.append(old)
+    return [a for a in kept if a], tuple(sorted(dropped))
+
+
+@functools.cache  # 翻訳単位の大半は同じフラグを使う
+def refused_flags(pp: tuple[str, ...], flags: tuple[str, ...], cwd: str, suffix: str) -> tuple[tuple[str, str], ...]:
+    """pp-trace の clang が知らないフラグ（空のファイルで試す）と、代わりに渡すもの（空なら渡さない）。
+
+    外してよい系統（SOFT_FLAG_RE・SANITIZE_RE）だけを見る。ほかの知らないフラグは残し、trace が失敗にする。
+    """
+    swap: dict[str, str] = {a: a for a in flags if SOFT_FLAG_RE.match(a) or SANITIZE_RE.match(a)}
+    with tempfile.TemporaryDirectory(prefix="atlas-flags-") as work:
+        probe = Path(work) / f"probe{suffix}"
+        probe.write_text("", encoding="utf-8", newline="\n")
+        while any(swap.values()):
+            keep = [x for a in flags if (x := swap.get(a, a))]
+            argv = [*pp, "--callbacks=FileChanged", str(probe), "--", *keep, "-w"]
+            try:
+                err = subprocess.run(argv, cwd=cwd, capture_output=True, encoding="utf-8", errors="replace").stderr
+            except FileNotFoundError:
+                break  # pp-trace が無いことは trace が言う
+            before = dict(swap)
+            for unknown, value, option in REFUSED_RE.findall(err):  # -fsanitize=a,b は、値だけが名指しされる
+                for a, now in before.items():
+                    if SANITIZE_RE.match(a):
+                        head, _, values = now.partition("=")
+                        if head + "=" == option:
+                            left = [v for v in swap[a].partition("=")[2].split(",") if v and v != value]
+                            swap[a] = f"{head}={','.join(left)}" if left else ""
+                    elif now and now == (unknown or value):
+                        swap[a] = ""
+            if swap == before:
+                break
+    return tuple((a, new) for a, new in swap.items() if a != new)
+
+
+@functools.cache  # 同じヘッダを、多くの翻訳単位が読む
+def directives_name(path: str, word: str) -> bool:
+    """# で始まる行に、clang が値 word のために持つ名前（word・word_sanitizer・__SANITIZE_WORD__）が出るか。
+
+    SUPPORTS_WORD のような、プロジェクトの名前は見ない。読めなければ、出るとする。
+    """
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return True
+    text = re.sub(rb"\\[ \t]*\r?\n", b" ", data)
+    # 注釈は空白にする（# の行の途中で行をまたぐものがある）。文字列と // の中の /* は注釈の始まりではない
+    text = re.sub(
+        rb"\"(?:\\.|[^\"\\\n])*\"|//[^\n]*|/\*.*?\*/", lambda m: m[0] if m[0][:1] == b'"' else b" ", text, flags=re.S
+    )
+    name = re.escape(word.lower().replace("-", "_").encode())
+    rx = rb"(?m)^[ \t]*(?:#|%:|\?\?=).*(?<![a-z0-9_])(?:__sanitize_)?" + name + rb"(?:_sanitizer)?(?:__)?(?![a-z0-9_])"
+    return re.search(rx, text.lower()) is not None
+
+
+def lost_feature(dropped: Iterable[str], entered: Iterable[str]) -> str:
+    """外した -fsanitize= の値などを、読んだファイルの #if などが尋ねていれば、その説明。"""
+    for flag in dropped:
+        head, _, values = flag.partition("=")
+        words = values.split(",") if head == "-fsanitize" else []
+        if "sanitize-ignore-for-ubsan-feature" in head:
+            words = ["undefined_behavior"]
+        for word in words:
+            if path := next((p for p in sorted(entered) if directives_name(p, word)), None):
+                return f"pp-trace の clang が {flag} を知らず、{path} の条件がそれを見ている可能性がある"
+    return ""
+
+
+def pp_trace() -> list[str]:
+    """pp-trace の起動の仕方。指定が無ければ、版の番号つきの名前（pp-trace-18）も探す（いちばん新しいもの）。"""
+    named = os.environ.get(PP_TRACE_ENV)
+    return shlex.split(named) if named else [newest_pp_trace()]
+
+
+@functools.cache
+def newest_pp_trace() -> str:
+    if shutil.which("pp-trace"):
+        return "pp-trace"
+    found = {}
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        for p in Path(folder or ".").glob("pp-trace-*"):
+            if (m := re.fullmatch(r"pp-trace-(\d+)", p.name)) and os.access(p, os.X_OK):
+                found.setdefault(int(m[1]), str(p))
+    return found[max(found)] if found else "pp-trace"
 
 
 def run_tu(entry: dict, work: Path | None = None) -> dict:
@@ -102,6 +228,9 @@ def run_tu(entry: dict, work: Path | None = None) -> dict:
         result = trace(entry, src, str(wrapper), ["-w"], WRAP_TIMEOUT)
         if result["exit"] == 0 and src in result["entered"] and not any(map(sees_main_file, result["entered"])):
             return result
+        if result.get("lost") or (MISSING_HEADER_RE.search(result["reason"]) and src in result["entered"]):
+            # 外した値を尋ねる条件や、ヘッダが無いことは、包まなくても同じ。
+            return result  # 包まない実行の最初のエラーは、別の所を指すことがある
     return trace(entry, src, src, [])
 
 
@@ -120,7 +249,7 @@ def scan_wrapper(entry: dict, src: str, work: Path) -> Path | None:
     pp-trace は構文木まで作り、C++ では時間の大半がそこに掛かる（#34 の RocksDB で 1 翻訳単位 3.6 秒が 0.2 秒になる）。
     包むと主ファイルが変わるので、それを見るマクロを使うものと、モジュールを使うものは包まない。
     """
-    path, flags = Path(src).as_posix(), entry_argv(entry)
+    path, flags = Path(src).as_posix(), split_flags(entry)[0]
     if '"' in path or "\n" in path or sees_main_file(src):
         return None
     if any(WRAP_FLAGS_RE.match(a) or WRAP_MACROS_RE.search(os.fsencode(a)) for a in flags):
@@ -133,8 +262,9 @@ def scan_wrapper(entry: dict, src: str, work: Path) -> Path | None:
 
 def trace(entry: dict, src: str, main_file: str, extra: list[str], timeout: int | None = None) -> dict:
     """pp-trace を 1 回動かして出力を読む。main_file は src か、src を読む包み。"""
-    pp = shlex.split(os.environ.get(PP_TRACE_ENV, "pp-trace"))
-    argv = [*pp, "--callbacks=FileChanged,SourceRangeSkipped", main_file, "--", *entry_argv(entry), *extra]
+    pp = pp_trace()
+    flags, refused = split_flags(entry)
+    argv = [*pp, "--callbacks=FileChanged,SourceRangeSkipped", main_file, "--", *flags, KNOWN_ONLY, *extra]
     try:
         proc = subprocess.run(
             argv,
@@ -150,26 +280,35 @@ def trace(entry: dict, src: str, main_file: str, extra: list[str], timeout: int 
     except FileNotFoundError as e:
         raise ViewError(f"pp-trace が見つかりません（{PP_TRACE_ENV} で指定できます）: {pp[0]}") from e
     skipped: list[tuple[str, int, int]] = []
+
+    def at(path: str) -> str:  # -I ../.. のような相対の指定で読んだヘッダは、相対のパスで出る（起点は directory）
+        return os.path.normpath(os.path.join(entry["directory"], path))
+
     entered: dict[str, int] = {}  # ファイル → この翻訳単位で読み込んだ回数（同じヘッダを 2 回読むこともある）
     loc = ""
     for line in proc.stdout.splitlines():
         m = RANGE_RE.match(line)
         if m and m.group(1) == m.group(3):
-            skipped.append((os.path.normpath(m.group(1)), int(m.group(2)), int(m.group(4))))
+            skipped.append((at(m.group(1)), int(m.group(2)), int(m.group(4))))
             continue
         m = LOC_RE.match(line)
         if m:
             loc = m.group(1)
         elif line.strip() == "Reason: EnterFile" and loc and not loc.startswith("<"):
-            path = os.path.normpath(loc)
+            path = at(loc)
             entered[path] = entered.get(path, 0) + 1
     if main_file == src:
         entered.setdefault(src, 1)
     reason = ""
-    if proc.returncode != 0:
-        errors = [x for x in proc.stderr.splitlines() if "error" in x]
+    code = proc.returncode
+    driver = [x for x in proc.stderr.splitlines() if DRIVER_ERROR_RE.match(x)]
+    if code != 0 or driver:
+        errors = driver or [x for x in proc.stderr.splitlines() if "error" in x]
         reason = (errors or proc.stderr.splitlines() or [""])[0].strip()[:300]
-    return {"tu": src, "exit": proc.returncode, "reason": reason, "skipped": skipped, "entered": entered}
+        code = code or 1
+    lost = "" if code or driver else lost_feature(refused, entered)
+    out = {"tu": src, "exit": code or int(bool(lost)), "reason": reason or lost, "skipped": skipped}
+    return {**out, "entered": entered, "dropped": list(refused), "lost": bool(lost)}
 
 
 def directive_lines(lines: list[str]) -> set[int]:
@@ -433,6 +572,8 @@ def build(
 
     include（glob）があれば、合うファイルだけの正本を作る。範囲の中の結果は、全部を動かしたときと同じになる。
     """
+    if not shutil.which(pp_trace()[0]):  # 翻訳単位を選ぶ前に言う（大きい断面では、選ぶだけで数十秒かかる）
+        raise ViewError(f"pp-trace が見つかりません（{PP_TRACE_ENV} で指定できます）: {pp_trace()[0]}")
     root = source.resolve()
     outside = exclude.resolve() if exclude is not None else None
     files = sorted(
@@ -461,6 +602,9 @@ def build(
             return list(pool.map(lambda e: run_tu(e, Path(work)), some))
 
         results = run_scope(entries, root, want, files, run) if include else run(entries)
+    dropped = sorted({a for r in results for a in r.get("dropped", ())})
+    if dropped:
+        print(f"note: pp-trace の clang が知らないフラグを外した: {' '.join(dropped)}", file=sys.stderr)
     seen_ok: dict[str, int] = {}  # 成功した翻訳単位のうち、そのファイルを読んだ数
     skip_count: dict[str, dict[int, int]] = {}  # ファイル → 行 → 通らなかった翻訳単位の数
     unknown, seen_failed = [], set()
@@ -532,6 +676,8 @@ def build(
         "kind": "c",
         "translation_units": len(results),
     }
+    if dropped:
+        out["unknown"]["dropped"] = dropped  # 前処理に関わらないとみなして外したフラグ。あとで確かめられるように残す
     if include:
         out["scope"] = {
             "include": sorted(set(include)),
