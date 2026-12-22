@@ -73,13 +73,20 @@ def matches(path: str, globs: Iterable[str]) -> bool:
 
 
 # G-COVER が「単位の読むソースと同じ言語」を決めるときの、言語ごとの拡張子（文書・設定・データは入れない）。
+# 同梱の Playbook が扱う言語は tests/test_atlas_runner_recheck.py が突き合わせる。大文字の拡張子（.CBL）も同じに扱う。
 LANGUAGES = (
     (".java",),
+    (".jsp", ".jspx", ".jspf"),
     (".kt", ".kts"),
     (".scala",),
     (".groovy",),
     (".cs",),
     (".vb",),
+    (".bas", ".cls", ".frm", ".ctl", ".dsr", ".pag"),
+    (".aspx", ".ascx", ".asmx", ".ashx", ".asax", ".master"),
+    (".cshtml", ".vbhtml", ".razor"),
+    (".asp",),
+    (".xaml",),
     (".fs",),
     (".ts", ".tsx", ".mts", ".cts"),
     (".js", ".jsx", ".mjs", ".cjs"),
@@ -89,20 +96,38 @@ LANGUAGES = (
     (".go",),
     (".rs",),
     (".rb",),
-    (".php",),
+    (".php", ".phtml"),
     (".swift",),
     (".m", ".mm"),
     (".dart",),
     (".pl", ".pm"),
-    (".cbl", ".cob", ".cpy"),
-    (".sql", ".pls", ".pkb", ".pks"),
+    (".sh", ".bash", ".ksh"),
+    (".ps1", ".psm1"),
+    (".lua",),
+    (".ex", ".exs"),
+    (".erl", ".hrl"),
+    (".hs",),
+    (".clj", ".cljs", ".cljc"),
+    (".pas", ".dpr"),
+    (".f", ".for", ".f77", ".f90", ".f95"),
+    (".asm", ".s"),
+    (".cbl", ".cob", ".cobol", ".cpy"),
+    (".jcl",),
+    (
+        *(".sql", ".pls", ".plb", ".plsql", ".pkg", ".pkb", ".pks", ".pck", ".spc", ".bdy"),
+        *(".prc", ".fnc", ".trg", ".tps", ".tpb", ".typ", ".vw", ".ddl"),
+    ),
 )
 
 
-def language_globs(paths: Iterable[str]) -> list[str]:
-    """paths のソースと同じ言語のファイルの glob（C・C++ は DEFAULT_GLOBS が受け持つ）。"""
-    exts = {posixpath.splitext(p)[1].lower() for p in paths}
-    return [f"*{e}" for group in LANGUAGES if exts & set(group) for e in group]
+def ext_of(path: str) -> str:
+    return posixpath.splitext(path)[1].lower()
+
+
+def language_exts(paths: Iterable[str]) -> set[str]:
+    """paths のソースと同じ言語のファイルの拡張子（小文字。C・C++ は DEFAULT_GLOBS が受け持つ）。"""
+    exts = {ext_of(p) for p in paths}
+    return {e for group in LANGUAGES if exts & set(group) for e in group}
 
 
 def is_source(path: str, globs: Iterable[str]) -> bool:
