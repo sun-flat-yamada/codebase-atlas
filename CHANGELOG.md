@@ -245,8 +245,8 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 - Investigation runner fixes from the re-check of the changes made between 2026-12-18 and 2026-12-21:
   - Results are committed even when the `.gitignore` of the target matches them (#213). `codebase-atlas/.gitignore` now
-    starts with `!*`; `upgrade-tool` and the next `start` repair older installs on the mainline (files such as `.env` stay ignored
-    and are named), and `init` stops when the whole folder is ignored.
+    starts with `!*`; `upgrade-tool` and the next `start` repair older installs on the mainline when no run is open (files that the
+    tool did not write, such as `.env`, stay ignored and are named), and `init` stops when the whole folder is ignored.
   - A failed or paused `ask --unit-file` keeps uncommitted edits under `codebase-atlas/`, and `resume` puts them in `git stash` instead
     of deleting them (#206).
   - When Claude Code cannot produce output that fits the schema (`error_max_structured_output_retries`), only that unit is

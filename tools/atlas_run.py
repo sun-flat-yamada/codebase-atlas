@@ -928,24 +928,56 @@ def repair_ignore(repo: Path, cfg: dict[str, str]) -> None:
     本線でする。解析用ブランチでだけ入れると、走行を取りやめて本線に戻ったときに、手元のファイルが消える。
     人がわざと無視していたもの（.env など）は入れず、名前を挙げて無視したままにする。
     """
-    if not reset_ignore(repo):
+    ignore = repo / ".gitignore"
+    before = ignore.read_bytes() if ignore.is_file() else b""
+    if IGNORE_RESET in before.decode("utf-8", "replace").splitlines():
         return
-    known = {*SKELETON_DIRS, "shards", TOOL_DIR, ".gitattributes", "README.md", CONFIG_FILE}
-    found = [x for x in git(repo, "ls-files", "--others", "--exclude-standard", "-z").split("\0") if x]
-    left = []
-    for rel in found:
-        top = rel.split("/", 1)[0]
-        if top not in known or posixpath.basename(rel).startswith(".env"):
-            left.append(rel)
-        elif top != TOOL_DIR and scan_text(cfg, (repo / rel).read_bytes().decode("utf-8", "replace")):
-            left.append(rel)
-    if left:
-        with (repo / ".gitignore").open("a", encoding="utf-8", newline="\n") as f:
-            f.write("".join("/" + re.sub(r"([\\*?\[ ])", r"\\\1", rel) + "\n" for rel in left))
-        print(f"note: 版管理に入れずに無視したままにします（要るなら .gitignore から外す）: {', '.join(left)}")
-    git(repo, "add", "-A", "--", ".")
-    git(repo, "commit", "-q", "-m", "atlas: keep results out of the reach of the target's .gitignore", "--", ".")
-    print(f"note: {ATLAS_DIR}/.gitignore を直し、無視されていた {len(found) - len(left)} ファイルを本線に入れました")
+    refuse_hidden_folder(repo.parent, "もう一度走らせてください")
+    try:
+        reset_ignore(repo)
+        found = [x for x in git(repo, "ls-files", "--others", "--exclude-standard", "-z").split("\0") if x]
+        left = [rel for rel in found if not written_by_tool(repo, cfg, rel)]
+        if left:
+            with ignore.open("a", encoding="utf-8", newline="\n") as f:
+                f.write("".join("/" + re.sub(r"([\\*?\[ ])", r"\\\1", rel) + "\n" for rel in left))
+        git(repo, "add", "-A", "--", ".")
+        git(repo, "commit", "-q", "-m", "atlas: keep results out of the reach of the target's .gitignore", "--", ".")
+    except BaseException:  # 途中で止まったら元に戻す。半端に残すと、次からは直し済みに見える
+        git(repo, "reset", "-q", "--", ".", check=False)
+        ignore.write_bytes(before)
+        raise
+    results = [x for x in found if x not in left and not x.startswith(f"{TOOL_DIR}/")]
+    print(f"note: {ATLAS_DIR}/.gitignore を直しました（解析対象の無視の指定を成果に効かせない）")
+    for label, names in (("本線に入れた成果", results), ("無視したままのファイル（要るなら足す）", left)):
+        if names:
+            print(f"note: {label}: {', '.join(names[:20])}{f' ほか {len(names) - 20} 件' if len(names) > 20 else ''}")
+
+
+# 走行の道具が成果に使う拡張子。前の導入で隠れていたファイルのうち、これ以外は人が置いたものとみなす
+RESULT_SUFFIXES = (".json", ".jsonl", ".md", ".tsv", ".txt", ".dsl", ".yml", ".yaml")
+
+
+def written_by_tool(repo: Path, cfg: dict[str, str], rel: str) -> bool:
+    """無視されていたファイルが、道具の書いた成果か。鍵や設定を、人の知らないうちにコミットしない。"""
+    top, _, rest = rel.partition("/")
+    if top == TOOL_DIR or rel in (".gitattributes", "README.md", CONFIG_FILE):
+        return True
+    folders = {*SKELETON_DIRS, "shards", atlas_deliver.DELIVER_DIR, atlas_okf.OKF_DIR}
+    if not rest or top not in folders:
+        return False
+    name = posixpath.basename(rel)
+    if name != ".gitkeep" and (name.startswith(".") or not name.endswith(RESULT_SUFFIXES)):
+        return False
+    return not scan_text(cfg, (repo / rel).read_bytes().decode("utf-8", "replace"))
+
+
+def refuse_hidden_folder(source: Path, after: str) -> None:
+    """置き場ごと無視されていたら止まる。中の .gitignore では戻せない（#213）。"""
+    if git_ok(source, "check-ignore", "-q", "--no-index", f"{ATLAS_DIR}/"):
+        raise InputError(
+            f"解析対象の git の設定が {ATLAS_DIR}/ を無視しています（成果をコミットできない）。"
+            f"`git check-ignore -v --no-index {ATLAS_DIR}/` で出る指定を外してから{after}"
+        )
 
 
 def repairs_ignore(repo: Path, sha: str, parent: str) -> bool:
@@ -1053,11 +1085,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     repo = source / ATLAS_DIR
     if repo.exists():
         raise InputError(f"もう導入されています: {repo}（ツールの更新は upgrade-tool）")
-    if git_ok(source, "check-ignore", "-q", f"{ATLAS_DIR}/"):  # 置き場ごと無視されると、中の .gitignore では戻せない
-        raise InputError(
-            f"解析対象の git の設定が {ATLAS_DIR}/ を無視しています（成果をコミットできない）。"
-            f"`git check-ignore -v {ATLAS_DIR}/` で出る指定を外してから init してください"
-        )
+    refuse_hidden_folder(source, " init してください")
     chosen = [{"ATLAS_PLAYBOOK": p} for p in args.playbook or [] if p]
     require_playbooks(chosen)
     for one in chosen if len(chosen) > 1 else []:
@@ -1121,7 +1149,15 @@ def cmd_upgrade_tool(args: argparse.Namespace) -> int:
     before = tool_label(repo / TOOL_DIR / "VERSION")
     playbooks = playbook_cfgs(cfg)
     require_playbooks(playbooks)  # 名前の誤りは、いまの写しを消す前に見つける
-    repair_ignore(repo, cfg)
+    ignore = read_if_file(repo / ".gitignore") or ""
+    if (busy := open_runs(load_state(repo))) and IGNORE_RESET not in ignore.splitlines():
+        # 走行の成果は、節目のゲートを通してから本線に入れる。ここで入れると、走行のブランチに戻ったときに手元から消える
+        print(
+            f"note: {ATLAS_DIR}/.gitignore はまだ直していません。進行中の走行（{', '.join(busy)}）を終えてから、"
+            "もう一度 upgrade-tool を走らせてください"
+        )
+    else:
+        repair_ignore(repo, cfg)
     install_tool(repo, playbooks)
     label = tool_label(repo / TOOL_DIR / "VERSION")
     if git(repo, "status", "--porcelain", "--", TOOL_DIR):

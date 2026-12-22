@@ -9,6 +9,7 @@ import shutil
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -219,10 +220,13 @@ class IgnoredTest(UnitPipelineCase):
         (self.repo / ".env").write_text("X=1\n", encoding="utf-8")
         (self.repo / "my notes").mkdir()
         (self.repo / "my notes" / "a.txt").write_text("x\n", encoding="utf-8")
+        (self.repo / "00-setup" / "aws.env").write_text("DB=hunter2hunter2\n", encoding="utf-8")
+        with (self.source / ".git" / "info" / "exclude").open("a", encoding="utf-8") as f:
+            f.write("*.env\n")
 
     def repaired(self) -> None:
         self.assertLessEqual({"facts/ledger.jsonl", "tool/tools/atlas_run.py"}, self.tracked())
-        self.assertFalse({".env", "my notes/a.txt"} & self.tracked())
+        self.assertFalse({".env", "my notes/a.txt", "00-setup/aws.env"} & self.tracked())
         self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
         self.assertEqual(self.r("check-mainline")[0], 0)
 
@@ -232,6 +236,30 @@ class IgnoredTest(UnitPipelineCase):
         self.assertEqual(rc, 0, err)
         self.assertIn(".env", out)  # 入れなかったものは名前を挙げる
         self.repaired()
+
+    def test_a_failed_repair_can_be_tried_again(self):
+        self.old_install()
+        before = (self.repo / ".gitignore").read_bytes()
+        with mock.patch.object(atlas_run, "written_by_tool", side_effect=atlas_run.InputError("検査器が無い")):
+            self.assertEqual(run("upgrade-tool", str(self.source))[0], 2)
+        self.assertEqual((self.repo / ".gitignore").read_bytes(), before)
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
+        self.assertEqual(run("upgrade-tool", str(self.source))[0], 0)
+        self.repaired()
+
+    def test_upgrade_tool_leaves_an_open_run_alone(self):
+        self.commit(".gitignore", "!runs/\n/.atlas-shards/\n/queue/README.md\n__pycache__/\n")
+        self.assertEqual(self.r("finish")[0], 0)
+        half = self.repo / "facts" / "half.jsonl"
+        with mock.patch.object(atlas_run, "repair_ignore"):  # 前の版で始めた走行
+            self.assertEqual(self.r("start", "plan")[0], 0)
+        half.write_text("{}\n", encoding="utf-8")
+        sh(self.repo, "git", "switch", "-q", "atlas/legacy")
+        rc, out, err = run("upgrade-tool", str(self.source))
+        self.assertEqual(rc, 0, err)
+        self.assertIn("もう一度 upgrade-tool", out)
+        self.assertNotIn("facts/half.jsonl", self.tracked())
+        self.assertTrue(half.is_file())
 
     def test_an_old_install_is_repaired_by_the_next_run(self):
         self.old_install()
