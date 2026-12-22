@@ -267,7 +267,8 @@ flowchart LR
    機構が調べて候補を出し、人が確認して確定・記録する（[configuration-views.md](configuration-views.md#セットアップ時の調査と確定)）。
 4. ~~送り先の許可リスト~~ → **決定済み**（2026-12-18）: 生成は Claude を既定、GitHub Copilot CLI を補助とする。
    使うモデルは `atlas.config.env` の `ATLAS_MODEL` と、単位の種類と大きさで割り振る表 `ATLAS_MODEL_RULES`（#29）に書く。
-   表の中身は最初の対象で固定の題材を比べてから決める（既定は空）。
+   表の中身は最初の題材で比べて決めた（2026-12-22）: 生成と検証は `sonnet`、保留の単位の作り直しだけ `opus`、`haiku` には割り振らない
+   （[測定の記録](../evaluations/2026-12-22-determinism-measurements.md)）。`ATLAS_MODEL_RULES` の既定は空のまま。
 5. ~~解析用コンテナのイメージを配るか~~ → **決定済み**（2026-12-19）: 無料で済む間は GitHub Container Registry に公開する（#12 D20）。
    公開の仕方と条件は [analysis-devcontainer.md](../analysis-devcontainer.md#公開イメージ)。
 

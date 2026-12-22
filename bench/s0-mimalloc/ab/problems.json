@@ -1,0 +1,12 @@
+{
+ "subject": {"name": "mimalloc", "commit": "a959ed113802407dfc01bc6a53a5a60fc6ec6f54"},
+ "k": 8,
+ "questions": [
+  {"id": "Q1", "prompt": "OS にメモリを返す（パージする）内部関数 `_mi_os_purge_ex` に引数を 1 つ足す。直す必要があるファイルと、この関数を直接呼んでいる関数を挙げよ。", "answer": {"files": ["src/prim/os.c", "include/mimalloc/prim/os.h", "src/arena/arena-alloc.c"], "symbols": ["_mi_os_purge", "mi_arena_purge"]}},
+  {"id": "Q2", "prompt": "サイズクラスごとに満杯のページを何枚残すかを決める実行時オプションを廃止する。このオプションの宣言・既定値・読み取りがあるファイルと、このオプションの値を直接読む関数を挙げよ。", "answer": {"files": ["include/mimalloc.h", "src/util/options.c", "src/heap/theap.c"], "symbols": ["mi_theap_options_init"]}},
+  {"id": "Q3", "prompt": "いまのスレッドの NUMA ノードを返す内部関数の意味を変える。宣言・定義・呼び出しのあるファイルと、この関数を直接呼んでいる関数を挙げよ。", "answer": {"files": ["src/prim/os.c", "include/mimalloc/prim/os.h", "src/arena/arena.c", "src/heap/process.c"], "symbols": ["mi_arena_initialize", "mi_tld_init"]}},
+  {"id": "Q4", "prompt": "利用者が登録した「遅延解放」のコールバックを起動する内部関数のシグネチャを変える。直す必要があるファイルと、この関数を直接呼んでいる関数を挙げよ。", "answer": {"files": ["src/alloc/alloc-generic.c", "include/mimalloc/alloc/page.h", "src/heap/theap.c"], "symbols": ["mi_malloc_generic_admin", "mi_theap_collect_ex"]}},
+  {"id": "Q5", "prompt": "アリーナから取ったメモリを返す内部関数 `_mi_arenas_free` に引数を 1 つ足す。直す必要があるファイルと、この関数を直接呼んでいる関数を挙げよ。", "answer": {"files": ["src/arena/arena-alloc.c", "include/mimalloc/arena/arena-alloc.h", "src/arena/arena-page-alloc.c", "src/heap/subproc.c"], "symbols": ["mi_arenas_page_alloc_from_slices", "mi_arenas_page_alloc_fresh", "_mi_arenas_page_free_prim", "_mi_meta_free"]}},
+  {"id": "Q6", "prompt": "パージの遅延時間（ミリ秒）の実行時オプションの「負の値なら無効」という意味を変える。このオプションの宣言・既定値・読み取りがあるファイルと、このオプションの値を直接読む関数を挙げよ。", "answer": {"files": ["include/mimalloc.h", "src/util/options.c", "src/arena/arena-alloc.c", "src/alloc/alloc.c", "src/prim/os.c"], "symbols": ["mi_arena_purge_delay", "_mi_page_can_reset_tail", "_mi_os_purge_ex"]}}
+ ]
+}
