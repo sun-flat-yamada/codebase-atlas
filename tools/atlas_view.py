@@ -53,7 +53,7 @@ import atlas_units  # noqa: E402
 PP_TRACE_ENV = "ATLAS_PP_TRACE"
 SOURCE_EXTS = frozenset(".c .cc .cpp .cxx .c++ .m .mm .h .hh .hpp .hxx .h++ .inl .ipp .tcc".split())
 # compile_commands.json のコマンドのうち、前処理の判定に要らない・害のある引数（出力・依存ファイル）
-DROP_WITH_VALUE = frozenset("-o -MF -MT -MQ -Xclang".split())
+DROP_WITH_VALUE = frozenset("-o -MF -MT -MQ".split())
 DROP_FLAGS = frozenset("-c -M -MM -MD -MMD -MG -MP -S -E".split())
 # 古い pp-trace が知らない新しい clang のフラグのうち、前処理に関わらないと分かっている系統だけを外して続ける（#34）。
 # ここに無いものは外さず、その翻訳単位を UNKNOWN にする（-fhardened・-fptrauth-* のように、マクロを変えるものがある）
@@ -63,6 +63,15 @@ SOFT_FLAG_RE = re.compile(
     r"|-f(?:no-)?(?:conserve-stack|allow-store-data-races|ipa-|canonical-system-headers|callgraph-info|var-tracking)"
     r"|-flto-partition=|-m(?:preferred-stack-boundary=|indirect-branch|record-mcount$|skip-rax-setup$|no-fp-ret-in-387$)"
 )
+# -Xclang で clang の中へ直接渡すもののうち、前処理に関わらないと分かっているもの（プラグイン・最適化・デバッグ情報）。
+# ここに無いものは渡し、pp-trace の clang が知らなければその翻訳単位が UNKNOWN になる（黙って捨てない。#226）
+XCLANG_SOFT_RE = re.compile(
+    r"-(?:load|plugin|add-plugin|plugin-arg-.+|mllvm)$"
+    r"|-(?:disable-|emit-|debug-info-kind=|debugger-tuning=|dwarf-|fdebug-|gcodeview|mrelocation-model$|no-opaque-)"
+    r"|-f(?:no-)?(?:use-ctor-homing|crash-diagnostics|coverage-|profile-)"
+)
+XCLANG_SOFT_VALUE_RE = re.compile(r"-(?:load|plugin|add-plugin|plugin-arg-.+|mllvm|mrelocation-model)$")  # 値が続くもの
+RSP_DEPTH = 10  # 応答ファイルの入れ子の上限（輪で止まらなくならないように）
 SANITIZE_RE = re.compile(r"-f(?:no-)?sanitize(?:-trap|-recover)?=")  # 知らない値だけを外す
 WARN_FLAG_RE = re.compile(r"-W(?![pal],|no-)")  # -Wp, の中には -D・-I が入りうる
 KNOWN_ONLY = "-Wno-unknown-warning-option"
@@ -89,13 +98,61 @@ class ViewError(Exception):
     pass
 
 
+def response_args(path: str) -> list[str] | None:
+    """応答ファイルの中の引数。読めなければ None。"""
+    try:
+        data = Path(path).read_bytes()
+        wide = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+        text = data.decode("utf-16") if wide else data.decode("utf-8-sig", "surrogateescape")
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=False)
+        lexer.whitespace_split, lexer.commenters = True, ""
+        return list(lexer)
+    except (OSError, ValueError):
+        return None
+
+
+def expand_responses(argv: list[str], cwd: str, depth: int = 0) -> list[str]:
+    """`@応答ファイル` を中身に置き換える（入れ子も。起点は clang と同じく作業フォルダ）。
+
+    pp-trace は `--` の後ろの @… を黙って無視し、中の -D が効かないまま逆の枝を記録する（#226）。
+    読めないものは @… のまま残し、trace がその翻訳単位を UNKNOWN にする。
+    """
+    out: list[str] = []
+    for arg in argv:
+        inner = response_args(os.path.join(cwd, arg[1:])) if arg.startswith("@") and depth < RSP_DEPTH else None
+        out += [arg] if inner is None else expand_responses(inner, cwd, depth + 1)
+    return out
+
+
+def drop_soft_xclang(argv: list[str]) -> list[str]:
+    """`-Xclang X` のうち、前処理に関わらないと分かっているものを、続く値（`-Xclang -load -Xclang a.so`）ごと外す。"""
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] != "-Xclang" or i + 1 >= len(argv):
+            out.append(argv[i])
+            i += 1
+        elif XCLANG_SOFT_RE.match(argv[i + 1]):
+            valued = XCLANG_SOFT_VALUE_RE.match(argv[i + 1]) and argv[i + 2 : i + 3] == ["-Xclang"]
+            i += 4 if valued else 2
+        else:
+            out += argv[i : i + 2]
+            i += 2
+    return out
+
+
 def entry_argv(entry: dict) -> list[str]:
     """compile_commands.json の 1 項目から、pp-trace の `--` の後ろに渡すフラグ。"""
     argv = list(entry["arguments"]) if "arguments" in entry else shlex.split(entry["command"])
     out: list[str] = []
     skip = False
     src = os.path.normpath(os.path.join(entry["directory"], entry["file"]))
-    for arg in argv[1:]:  # 先頭はコンパイラ
+    keep = False  # -Xclang の値は、そのまま渡す（-Xclang -o のような形は無い）
+    for arg in drop_soft_xclang(expand_responses(argv[1:], entry["directory"])):  # 先頭はコンパイラ
+        if keep or arg == "-Xclang":
+            keep = not keep
+            out.append(arg)
+            continue
         if skip:
             skip = False
             continue
@@ -117,9 +174,11 @@ def split_flags(entry: dict) -> tuple[list[str], tuple[str, ...]]:
     """渡すフラグと、pp-trace の clang が知らないので外したフラグ（-fsanitize= は、外した値だけを書く）。"""
     argv = entry_argv(entry)
     # 試すのは、パスとマクロの指定を除いた全部（-target・-march で、有効なフラグが変わる）
-    tried, skip = [], False
+    tried, skip, inner = [], False, False
     for arg in argv:
-        if skip or arg in PATH_FLAGS:
+        if inner or arg == "-Xclang":  # -Xclang の組は試さない（知らないものは外さず、trace が失敗にする）
+            inner = not inner
+        elif skip or arg in PATH_FLAGS:
             skip = not skip
         elif not arg.startswith(PATH_FLAGS):
             tried.append(arg)
@@ -264,6 +323,10 @@ def trace(entry: dict, src: str, main_file: str, extra: list[str], timeout: int 
     """pp-trace を 1 回動かして出力を読む。main_file は src か、src を読む包み。"""
     pp = pp_trace()
     flags, refused = split_flags(entry)
+    unread = next((a for a in flags if a.startswith("@")), "")
+    if unread:  # 中の -D・-I が分からないまま動かすと、逆の枝を記録しうる
+        why = f"応答ファイルを読めない: {unread}"
+        return {"tu": src, "exit": 1, "reason": why, "skipped": [], "entered": {}, "lost": True}
     argv = [*pp, "--callbacks=FileChanged,SourceRangeSkipped", main_file, "--", *flags, KNOWN_ONLY, *extra]
     try:
         proc = subprocess.run(
@@ -396,12 +459,12 @@ def include_dirs(entry: dict) -> list[str]:
 
 
 def plain_args(argv: list[str]) -> list[str]:
-    """前処理へ渡すための包み（-Wp,…・-Xpreprocessor）をほどいた引数。"""
+    """前処理へ渡すための包み（-Wp,…・-Xpreprocessor・-Xclang）をほどいた引数。"""
     out: list[str] = []
     for arg in argv:
         if arg.startswith("-Wp,"):
             out += arg.split(",")[1:]
-        elif arg != "-Xpreprocessor":
+        elif arg not in ("-Xpreprocessor", "-Xclang"):
             out.append(arg)
     return out
 
@@ -468,7 +531,7 @@ class Readers:
                     self.link(here, [*self.candidates(name), *existing(near)], work)
 
     def forced(self, argv: list[str], here: str) -> list[str]:
-        """コマンドで先に読ませるファイル（-include）。応答ファイル（@…）は中身を見ないので、決められないとする。"""
+        """コマンドで先に読ませるファイル（-include）。読めなかった応答ファイル（@…）があれば、決められないとする。"""
         out = []
         for i, arg in enumerate(argv):
             if arg in FORCED_INCLUDES:

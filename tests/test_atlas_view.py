@@ -180,6 +180,60 @@ class FakeCase(unittest.TestCase):
         )
 
 
+class EntryArgsTest(unittest.TestCase):
+    """#226: clang の中へ渡す引数と応答ファイルの中の指定を、黙って捨てない。"""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def argv(self, *flags: str) -> list[str]:
+        (self.root / "a.c").write_text("int a;\n", encoding="utf-8")
+        entry = {"directory": str(self.root), "file": "a.c", "arguments": ["cc", *flags, "-c", "a.c"]}
+        return atlas_view.entry_argv(entry)
+
+    def test_defines_passed_to_the_inner_clang_are_kept(self):
+        self.assertEqual(self.argv("-Xclang", "-DQ"), ["-Xclang", "-DQ"])
+        self.assertEqual(self.argv("-Xclang", "-o", "-DX"), ["-Xclang", "-o", "-DX"])
+        entry = {"directory": str(self.root), "file": "a.c", "arguments": ["cc", "-Xclang", "-zz", "-c", "a.c"]}
+        self.assertEqual(atlas_view.split_flags(entry), (["-Xclang", "-zz"], ()))  # 知らないものは trace で UNKNOWN になる
+
+    def test_plugins_and_debug_settings_are_left_out(self):
+        plugin = ("-Xclang", "-load", "-Xclang", "p.so", "-Xclang", "-add-plugin", "-Xclang", "find-bad")
+        more = ("-Xclang", "-mllvm", "-Xclang", "-x=1", "-Xclang", "-debug-info-kind=limited")
+        arg = ("-Xclang", "-plugin-arg-find-bad", "-Xclang", "check")
+        self.assertEqual(self.argv(*plugin, *arg, *more, "-DY"), ["-DY"])
+
+    def test_response_files_are_opened(self):
+        (self.root / "in.rsp").write_text("-DIN=1 # 2\n", encoding="utf-8")
+        (self.root / "f.rsp").write_text('\ufeff-DA "-DB=x y"\n@in.rsp\n-c\n-o out.o\n', encoding="utf-8")
+        self.assertEqual(self.argv("@f.rsp"), ["-DA", "-DB=x y", "-DIN=1", "#", "2"])
+        self.assertEqual(self.argv("@none.rsp"), ["@none.rsp"])
+        (self.root / "loop.rsp").write_text("@loop.rsp", encoding="utf-8")
+        self.assertEqual(self.argv("@loop.rsp"), ["@loop.rsp"])
+
+    def test_an_unreadable_response_file_makes_the_unit_undecided(self):
+        entry = {"directory": str(self.root), "file": "a.c", "arguments": ["cc", "@none.rsp", "-c", "a.c"]}
+        result = atlas_view.trace(entry, str(self.root / "a.c"), str(self.root / "a.c"), [])
+        self.assertTrue(result["exit"] and result["lost"])
+        self.assertIn("@none.rsp", result["reason"])
+
+
+@unittest.skipUnless(shutil.which("pp-trace-18") or shutil.which("pp-trace"), "pp-trace が無い")
+class RealArgsTest(unittest.TestCase):
+    def test_the_branch_follows_the_inner_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "a.c").write_text("#ifdef Q\nint q;\n#else\nint n;\n#endif\n", encoding="utf-8")
+            (root / "f.rsp").write_text("-DQ\n", encoding="utf-8")
+            for flags in (["-DQ"], ["-Xclang", "-DQ"], ["@f.rsp"]):
+                with self.subTest(flags):
+                    entry = {"directory": tmp, "file": "a.c", "arguments": ["cc", *flags, "-c", "a.c"]}
+                    out = atlas_view.build([entry], root, jobs=1)
+                    self.assertEqual(out["skipped"], [{"path": "a.c", "start": 4, "end": 4}])
+
+
 class ScopeTest(unittest.TestCase):
     """--include で範囲を絞る（#34）。読まない翻訳単位は動かさず、範囲の中の結果は全部を動かしたときと同じ。"""
 
@@ -259,8 +313,15 @@ class ScopeTest(unittest.TestCase):
         self.add("response.c", "int y;\n", flags=("@args.rsp",))
         self.add("none.c", "#include <stdio.h>\n")
         (self.out / "gen.h").write_text("#include <IN/V.h>\n", encoding="utf-8")
-        _, ran = self.build("in/v.h")
+        (self.out / "args.rsp").write_text("-include in/v.h\n", encoding="utf-8")
+        part, ran = self.build("in/v.h")
         self.assertEqual(ran, {"macro.c", "forced.c", "generated.c", "joined.c", "response.c"})
+        self.assertEqual(part["unknown"]["files"], [])
+        # 応答ファイルが読めない翻訳単位は、何を読むか分からない。動かさずに UNKNOWN にする（#226）
+        self.add("lost.c", "int z;\n", flags=("@missing.rsp",))
+        part, ran = self.build("in/v.h")
+        self.assertNotIn("lost.c", ran)
+        self.assertEqual([t["tu"] for t in part["unknown"]["tus"]], ["lost.c"])
 
     def test_unusual_spellings_of_an_include_are_followed(self):
         cond = "#ifdef A\n#endif\n"
