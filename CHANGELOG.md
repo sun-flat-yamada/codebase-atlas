@@ -12,7 +12,8 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   those claims are dropped and the rest are kept as verified, instead of redoing the whole unit. The dropped claims and
   reasons are recorded in `units.jsonl`. The unit is still redone when the verifier did not list every kept claim as
   checked, when fewer than two thirds of the claims would remain, when the summary is wrong too, or when a name of the
-  surface denominator would be lost. Installs without the setting keep `redo`.
+  surface denominator would be lost. After a redo, only new and changed claims are verified again.
+  Installs without the setting keep `redo`.
 - `G-COVER` asks for an ADR (`scope:include`) when `plan units --include` leaves source files out, and the AI entry
   (`ai-knowledge/AGENTS.md`) says how many files were not investigated (#34).
 - The default conventions of `plan units` tell the generator that assertions do nothing in builds that disable them,

@@ -3762,6 +3762,25 @@ def last_rejection(records: list[dict]) -> str:
     return ""
 
 
+def settled_claims(records: list[dict], fingerprint: str, now: dict[str, str]) -> set[str]:
+    """差し戻しが続くあいだの検証で合っていた主張のうち、いまの出力に同じ中身で残っているもの（#34）。
+
+    後の検証が同じ主張を合わないとしたら、その判定を採る。入力（コード・前置き）が違う記録は使わない。
+    """
+    good: dict[str, str] = {}
+    for r in records:
+        if r["status"] == "verified":
+            good = {}
+        elif r["status"] == "rejected":
+            if r.get("input_fingerprint", "") != fingerprint:
+                good = {}
+                continue
+            for fact in re.findall(r"F-[A-Za-z0-9][A-Za-z0-9-]*", str(r.get("error", ""))):
+                good.pop(fact, None)
+            good.update(r.get("accepted") or {})
+    return {i for i, mark in good.items() if now.get(i) == mark}
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     """検証役（#37）。1 段目に合格した単位だけを、生成役の文脈を見せずに確かめる。
 
@@ -3829,8 +3848,25 @@ def cmd_verify(args: argparse.Namespace) -> int:
     context += atlas_unit.previous_rejection(last_rejection(records))
     dropping = cfg.get("ATLAS_VERIFY_REJECT", "redo") == "drop"
     schema = atlas_unit.CLAIM_VERDICT_SCHEMA if dropping else atlas_unit.VERDICT_SCHEMA
+    settled: set[str] = set()  # 作り直す前の検証で確かめて、そのまま残っている主張（確かめ直さない）
+
+    def marks(claims: list[dict]) -> dict[str, str]:
+        """主張の ID と中身の印。ID は文と種類から決まるので、根拠の行と検証範囲も合わせて見分ける。"""
+        out = {}
+        for c in claims:
+            fact = atlas_unit.build_facts({"claims": [c]}, spec, view_root, "", make_id)[0]
+            out[fact["id"]] = atlas_unit.sha256_text(atlas_unit.canonical(fact))
+        return out
+
     if dropping:
         instructions += atlas_unit.CLAIM_VERDICT_PROMPT
+        now = marks((find_output(repo, branch, unit) or {}).get("claims", []))
+        settled = settled_claims(records, st.get("fp", ""), now)
+        todo = [i for i in now if i not in settled]
+        if settled and todo:
+            context += atlas_unit.only_these_claims(todo)
+        else:
+            settled = set()
     prompt = f"{instructions}\n\n{context}\n# 確かめる項目\n\n{text}"
     model = args.model or cfg.get("ATLAS_VERIFIER_MODEL", "") or cfg.get("ATLAS_MODEL", "")
 
@@ -3855,7 +3891,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 # 主張ごとの採否では、確かめた主張の一覧が合格の根拠になる。欠けていれば 1 回だけ確かめ直し、
                 # それでも欠けていれば検証役の不調として止める
                 lines = [x for x in text.split("\n") if not second or "〔高影響" in x]
-                unread = atlas_unit.unread_claims(verdict, re.findall(r"\[\[(F-[^\]]+)\]\]", "\n".join(lines)))
+                shown_ids = re.findall(r"\[\[(F-[^\]]+)\]\]", "\n".join(lines))
+                unread = atlas_unit.unread_claims(verdict, [i for i in shown_ids if second or i not in settled])
                 if unread:
                     status = "paused" if again else "incomplete"
                     error = f"verifier-output: 合格なのに確かめていない主張が {len(unread)} 件あります: {unread[0]}"
@@ -3913,6 +3950,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 kept, why = None, f"外すと 1 段目の検査に合いません: {problems[0]}"
         if kept is None:
             record["not_dropped"] = why
+            good = atlas_unit.accepted_claims(output, verdict, fact_id_of, generated)
+            if good:  # 作り直した後の検証で、変わっていない主張をもう一度確かめないために残す
+                record["accepted"] = marks(good)
             return False
         made = [r for r in records if r.get("phase", "generate") == "generate" and r["status"] == "done"]
         write_unit_outputs(repo, branch, spec, kept, view_root, made[-1].get("model", "") if made else "")
@@ -3921,6 +3961,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return True
 
     status, error, resets_at, record, verdict = check(prompt)
+    if status == "rejected" and settled:
+        verdict = {**verdict, "checked": [*(verdict.get("checked") or []), *sorted(settled)]}
     if status == "rejected" and dropping and trim(verdict, record):
         status = "verified"
         item = base / "ai-knowledge" / "items" / spec["part"] / f"{item_id}.md"
