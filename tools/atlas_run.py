@@ -440,6 +440,8 @@ def load_config(repo: Path) -> dict[str, str]:
     atlas_unit.SOURCE_ENCODING_MAP = table
     if cfg.get("ATLAS_PLAN_COVERAGE", "off") not in ("on", "off"):  # 綴り違いで検査が消えないように
         raise InputError(f"ATLAS_PLAN_COVERAGE は on か off です: {cfg['ATLAS_PLAN_COVERAGE']}")
+    if cfg.get("ATLAS_VERIFY_REJECT", "redo") not in ("redo", "drop"):
+        raise InputError(f"ATLAS_VERIFY_REJECT は redo か drop です: {cfg['ATLAS_VERIFY_REJECT']}")
     cfg["SOURCE_PATH"] = str(repo.parent)
     cfg["ATLAS_ROOT"] = str(repo)
     return cfg
@@ -768,6 +770,9 @@ ATLAS_VERIFY=required
 # 高影響の主張（全称・唯一・不在・外部との境界）のある単位の合格を、もう 1 回確かめるか（impact か off。#34）。
 # 無い設定（この行の無い古い導入）は off。
 ATLAS_VERIFY_RECHECK=impact
+# 検証役が合わないとした主張の扱い（#34）。drop = その主張だけを外し、残りを採る（外すと残りが 2/3 を下回るとき・要約も
+# 誤っているとき・名前の分母が欠けるときは作り直す）。redo = 1 件でも合わなければ単位を作り直す。無い設定は redo。
+ATLAS_VERIFY_REJECT=drop
 # 断面のソースのファイルが、どれかの単位か外した理由の記録に入っているかを、完了のときに調べる（on / off。G-COVER）
 ATLAS_PLAN_COVERAGE=on
 # AI 用の入口（ai-knowledge/AGENTS.md）の行数の上限（G-AIK-SIZE）。
@@ -3807,14 +3812,18 @@ def cmd_verify(args: argparse.Namespace) -> int:
     except atlas_unit.UnitError as e:
         raise InputError(str(e)) from e
     context += atlas_unit.previous_rejection(last_rejection(records))
+    dropping = cfg.get("ATLAS_VERIFY_REJECT", "redo") == "drop"
+    schema = atlas_unit.CLAIM_VERDICT_SCHEMA if dropping else atlas_unit.VERDICT_SCHEMA
+    if dropping:
+        instructions += atlas_unit.CLAIM_VERDICT_PROMPT
     prompt = f"{instructions}\n\n{context}\n# 確かめる項目\n\n{text}"
     model = args.model or cfg.get("ATLAS_VERIFIER_MODEL", "") or cfg.get("ATLAS_MODEL", "")
 
-    def check(text: str) -> tuple[str, str, int | None, dict]:
-        """検証役を 1 回呼び、判定と、その呼び出しの記録を返す。"""
+    def check(text: str) -> tuple[str, str, int | None, dict, dict]:
+        """検証役を 1 回呼び、判定と、その呼び出しの記録と、返した判定そのものを返す。"""
         text, red = atlas_unit.redact(text, scan_text(cfg, text))
         proc = subprocess.run(
-            [*claude_argv(cfg, add_dirs, model), "--json-schema", atlas_unit.canonical(atlas_unit.VERDICT_SCHEMA)],
+            [*claude_argv(cfg, add_dirs, model), "--json-schema", atlas_unit.canonical(schema)],
             cwd=session_dir(repo),
             input=text,
             capture_output=True,
@@ -3847,13 +3856,55 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 "redactions": red,
                 "at": now_iso(),
             },
+            (result or {}).get("structured_output") or {},
         )
 
-    status, error, resets_at, record = check(prompt)
+    generated = 0  # 生成した主張の数（外せる件数の上限を決める。2 回の確認を通して数える）
+
+    def trim(verdict: dict, record: dict) -> bool:
+        """合わない主張だけを外せるなら、外した出力を置いて記録に残す。外せないときは理由を記録する。"""
+        nonlocal generated
+        output = find_output(repo, branch, unit)
+        if output is None:
+            return False
+        generated = generated or len(output["claims"])
+
+        def fact_id_of(claim: dict) -> str:
+            return atlas_unit.build_facts({"claims": [claim]}, spec, view_root, "", make_id)[0]["id"]
+
+        kept, dropped, why = atlas_unit.drop_claims(output, verdict, fact_id_of, generated)
+        if kept is not None:
+            _, meta = atlas_unit.build_body(spec, view_root, {})
+            problems = atlas_unit.stage1_problems(kept, spec, meta["sources"], view_root)
+            if problems:  # 名前の単位で、その名前を述べる主張が無くなるときなど
+                kept, why = None, f"外すと 1 段目の検査に合いません: {problems[0]}"
+        if kept is None:
+            record["not_dropped"] = why
+            return False
+        made = [r for r in records if r.get("phase", "generate") == "generate" and r["status"] == "done"]
+        write_unit_outputs(repo, branch, spec, kept, view_root, made[-1].get("model", "") if made else "")
+        record.update(status="verified", dropped=dropped)
+        return True
+
+    status, error, resets_at, record, verdict = check(prompt)
+    if status == "rejected" and dropping and trim(verdict, record):
+        status = "verified"
+        item = base / "ai-knowledge" / "items" / spec["part"] / f"{item_id}.md"
+        text = item.read_text(encoding="utf-8")
+        prompt = f"{instructions}\n\n{context}\n# 確かめる項目\n\n{text}"
     if status == "verified" and "〔高影響" in text and cfg.get("ATLAS_VERIFY_RECHECK", "off") == "impact":
         # 高影響の主張は、合格をもう 1 回の独立した確認で裏づける（検証役の見落としは呼ぶたびに違う。#34 S0）
         append_unit(repo, branch, {**record, "status": "checked"})
-        status, error, resets_at, record = check(f"{prompt}\n\n{atlas_unit.IMPACT_RECHECK}")
+        if record.get("dropped"):  # 2 回目が利用枠で止まっても、外した後の出力が残るように
+            commit_unit(repo, branch, f"atlas: verify {unit} checked")
+        recheck = atlas_unit.IMPACT_RECHECK + (atlas_unit.IMPACT_RECHECK_CLAIMS if dropping else "")
+        status, error, resets_at, record, verdict = check(f"{prompt}\n\n{recheck}")
+        if status == "rejected" and dropping:
+            # 2 回目が見るのは高影響の主張だけ。ほかの主張は 1 回目で確かめてある
+            kept_ids = re.findall(r"\[\[(F-[^\]]+)\]\]", "\n".join(x for x in text.split("\n") if "〔高影響" not in x))
+            verdict = {**verdict, "checked": [*(verdict.get("checked") or []), *kept_ids]}
+            if trim(verdict, record):
+                status = "verified"
     if status == "rejected":
         held = hold_reason(records, record, cfg)
         if held:
@@ -3879,7 +3930,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if status in ("verified", "rejected"):
         # すぐコミットする。残しておくと、次の ask が失敗して書きかけを捨てるときに一緒に消える（#34 S0）
         commit_unit(repo, branch, f"atlas: verify {unit} {status}")
-        print(json.dumps({"unit": unit, "verdict": status, "problems": error}, ensure_ascii=False))
+        shown = {"unit": unit, "verdict": status, "problems": error}
+        if record.get("dropped"):
+            shown["dropped"] = [d["fact"] for d in record["dropped"]]
+        print(json.dumps(shown, ensure_ascii=False))
         return 0 if status == "verified" else EXIT_INVALID
     git(repo, "add", str(path.relative_to(repo)))
     git(repo, "commit", "-q", "-m", f"atlas: verify {status} at unit {unit} ({error[:60]})")

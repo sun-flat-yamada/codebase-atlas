@@ -710,6 +710,57 @@ IMPACT_RECHECK = """# 今回の確かめ方
 見つけたときだけ fail にします。
 """
 
+IMPACT_RECHECK_CLAIMS = "checked には、確かめた〔高影響〕の主張の ID だけを書きます。\n"
+
+
+# 主張ごとの採否（ATLAS_VERIFY_REJECT=drop）で、検証役に足す指示と、返させる欄
+CLAIM_VERDICT_SCHEMA: dict = {
+    **VERDICT_SCHEMA,
+    "required": [*VERDICT_SCHEMA["required"], "checked"],
+    "properties": {**VERDICT_SCHEMA["properties"], "checked": {"type": "array", "items": {"type": "string"}}},
+}
+
+CLAIM_VERDICT_PROMPT = """
+# 主張ごとの採否
+
+problems に挙げた主張だけを外し、残りはこのまま採用します。1 件見つけても止めず、すべての主張を確かめます。
+- checked に、根拠の行を読んで確かめた主張の ID をすべて（合わなかったものも）書きます。確かめていない主張は書きません。
+- 項目の要約（見出しの下の文）が、合わない主張と同じ誤りを述べているときは、problems に fact を summary として足します。
+"""
+
+KEEP_RATIO = (2, 3)  # 外してよいのは、残りが生成した主張のこの割合以上のとき。下回る出力は全体が疑わしいので作り直す
+
+
+def drop_claims(output: dict, verdict: dict, fact_id_of, generated: int) -> tuple[dict | None, list[dict], str]:
+    """検証役が合わないとした主張だけを外した出力を作る（#34 の RocksDB の S0）。
+
+    単位の合否を主張の全部で決めると、1 件の小さな誤りで残りの正しい主張まで作り直しになり、上限で保留になると
+    そのファイルの知識が 1 件も残らない。返すのは（外した出力か None, 外した主張と理由, 外せない理由）。
+    """
+    reasons: dict[str, str] = {}
+    for x in verdict["problems"]:
+        m = re.search(r"F-[A-Za-z0-9][A-Za-z0-9-]*", x["fact"])
+        if not m:
+            return None, [], f"主張でない所への指摘です: {x['fact'][:40]}"
+        reasons[m.group(0)] = " ".join(x["reason"].split())
+    ids = [fact_id_of(c) for c in output["claims"]]
+    unknown = sorted(set(reasons) - set(ids))
+    if unknown:
+        return None, [], f"項目に無い主張への指摘です: {unknown[0]}"
+    checked = set(re.findall(r"F-[A-Za-z0-9][A-Za-z0-9-]*", " ".join(map(str, verdict.get("checked") or []))))
+    unread = [i for i in ids if i not in reasons and i not in checked]
+    if unread:
+        return None, [], f"確かめていない主張が {len(unread)} 件あります: {unread[0]}"
+    keep = [c for c, i in zip(output["claims"], ids, strict=True) if i not in reasons]
+    if len(keep) * KEEP_RATIO[1] < generated * KEEP_RATIO[0] or not keep:
+        return None, [], f"合わない主張が多すぎます（残り {len(keep)}/{generated}）"
+    dropped = [
+        {"fact": i, "claim": " ".join(str(c["text"]).split()), "reason": reasons[i]}
+        for c, i in zip(output["claims"], ids, strict=True)
+        if i in reasons
+    ]
+    return {**output, "claims": keep}, dropped, ""
+
 
 def compact_ranges(ranges: list[tuple[int, int]]) -> str:
     return "・".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
