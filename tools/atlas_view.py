@@ -22,7 +22,8 @@ TypeScript のビルド時定数（#145）は `ts-build` で同じ形の正本�
 - **構文木は作らせない。** 前処理の判定に要らないので、中身を読み飛ばす包み（scan_wrapper）越しに読ませる。
   失敗したら、包まずに動かし直した結果を使う。
 - **`--include` の範囲の通らない行は、全部を動かしたときと同じ。** 範囲のファイルを読みうる翻訳単位を、
-  字句の `#include` から多めに選んで動かす。範囲の外のファイルのことは何も言わない（`scope.json`・`presence.json` の `scope`）。
+  字句の `#include` から多めに選んで動かす。範囲の外のファイルのことは何も言わない
+  （`scope.json`・`presence.json` の `scope`）。
 - 生成ヘッダが無いと `#include` の解決に失敗する。先に作っておく（CMake の生成ターゲット・Kconfig の `make prepare`。
   docs/analysis-devcontainer.md）。
 """
