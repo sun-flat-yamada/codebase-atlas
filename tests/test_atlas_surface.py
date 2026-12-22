@@ -139,6 +139,15 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(atlas_surface.decl_range(lines, 3), (1, 4))
         self.assertEqual(atlas_surface.def_range(["int f(void) { return 1; }", "int z;"], 1), (1, 1))
 
+    def test_inline_bodies_are_part_of_the_declaration(self):
+        """クラスの中に本体を書いた関数は、本体まで渡す。型の宣言は { で止める。"""
+        body = ["  bool Full() const {", "    if (n_ > 7) {", '      Log("}");', "    }", "    return n_ > 7;", "  }"]
+        self.assertEqual(atlas_surface.decl_range([*body, "  int g();"], 1), (1, 6))
+        self.assertEqual(
+            atlas_surface.decl_range(["  Q(int n)", "      : n_(n) {", "    Init();", "  }", "  int g;"], 1), (1, 4)
+        )
+        self.assertEqual(atlas_surface.decl_range(["class Q {", "  int f();", "};"], 1), (1, 1))
+
     def test_class_members_are_found_by_their_last_name(self):
         """クラス::名前 の名前は、クラスの中の宣言には最後の名前だけがある。長い注釈は宣言に付けて渡す（#34）。"""
         lines = ["struct Opt {", *["  // 注釈"] * 12, "  bool sync = false;", "", "  int other;", "};"]

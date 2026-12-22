@@ -135,8 +135,23 @@ def unit_names(units_dir: Path) -> set[str]:
 COMMENT_RE = re.compile(r"^\s*(//|/\*|\*|#(?!\s*(define|if|el|end|undef|include|pragma))|--|;)")
 
 
+TYPE_HEAD_RE = re.compile(
+    r"^\s*(?:template\s*<.*>\s*)?(?:typedef\s+)?(?:class|struct|union|enum|namespace|extern)\b[^()]*\{$"
+)
+STRING_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])'")
+
+
+def code_of(line: str) -> str:
+    """注釈と文字列の中身を除いた行（括弧を数えるため）。"""
+    return re.sub(r"//.*|/\*.*?\*/", "", STRING_RE.sub('""', line)).rstrip()
+
+
 def decl_range(lines: list[str], n: int) -> tuple[int, int]:
-    """宣言の範囲: 直前に続く注釈から、文の終わり（; { か、括弧の外の , }）まで。"""
+    """宣言の範囲: 直前に続く注釈から、文の終わり（; { か、括弧の外の , }）まで。
+
+    ヘッダの中に本体を書いた関数（クラスのメンバーなど）は、本体の終わりまで。本体を渡さないと、
+    「bool を返す関数である」としか述べられない。型の宣言は、メンバーが別の名前なので { で止める。
+    """
     start = n
     while start > 1 and n - start < COMMENT_LINES and COMMENT_RE.match(lines[start - 2]):
         start -= 1
@@ -149,6 +164,16 @@ def decl_range(lines: list[str], n: int) -> tuple[int, int]:
         if not code.endswith("\\") if macro else re.search(r"[;{]$" if depth > 0 else r"[;{},]$", code):
             break
         end += 1
+    code = code_of(lines[end - 1])
+    head = " ".join(code_of(x) for x in lines[n - 1 : end])
+    if macro or not code.endswith("{") or "(" not in head or TYPE_HEAD_RE.match(head):
+        return start, end
+    braces = head.count("{") - head.count("}")
+    limit = min(len(lines), n + DEF_LINES - 1)
+    while braces > 0 and end < limit:
+        end += 1
+        code = code_of(lines[end - 1])
+        braces += code.count("{") - code.count("}")
     return start, end
 
 
