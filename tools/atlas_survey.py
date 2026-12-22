@@ -844,6 +844,36 @@ def survey_matrix(found: Found, rel: str, lines: list[str], at: int) -> None:
 NOT_CONDITIONS = {"defined", "__has_include", "__has_feature", "__has_attribute", "__has_builtin", "BUILDFLAG"}
 
 
+# GN の target_os の値と、その OS だけの枝を尋ねるマクロ（Chromium の build/build_config.h の書き方）
+GN_TARGETS = (("win", "WIN"), ("mac", "MAC"), ("ios", "IOS"), ("android", "ANDROID"), ("chromeos", "CHROMEOS"))
+GN_TARGETS += (("fuchsia", "FUCHSIA"),)
+
+
+def survey_gn_targets(found: Found, count: Counter, first: dict[str, str]) -> None:
+    """コードが OS のマクロで分かれているとき、GN の target_os を候補に出す（#235）。
+
+    既定の gn gen が作るのは、動かした機械の OS の構成だけである。ほかの OS の枝は「どの構成でも通らない」に見えるので、
+    対象にするか外すかを人に決めてもらう。SDK が要ることが多いので、おすすめにはしない。
+    """
+    for rel in found.tree.named(".gn"):
+        base = posixpath.dirname(rel)
+        for target, suffix in GN_TARGETS:
+            names = [n for n in (f"IS_{suffix}", f"OS_{suffix}") if count.get(n)]
+            if not names:
+                continue
+            total = sum(count[n] for n in names)
+            where, _, line = first[max(names, key=lambda n: count[n])].rpartition(":")
+            found.candidate(
+                f"gn-target:{posixpath.join(base, target)}",
+                "gn",
+                [f'--args=target_os="{target}"'],
+                where,
+                int(line),
+                why=f"{'・'.join(names)} で分かれる #if が {total} か所ある",
+                note="その OS の SDK と、target_os の対応が要る",
+            )
+
+
 def survey_macros(found: Found) -> list[dict]:
     """#if・#ifdef によく出るマクロの上位と、値を決めている所（ビルドのファイルで名前が出る最初の行）。"""
     tree = found.tree
@@ -866,6 +896,7 @@ def survey_macros(found: Found) -> list[dict]:
             for name in names - NOT_CONDITIONS:
                 count[name] += 1
                 first.setdefault(name, f"{rel}:{i + 1}")
+    survey_gn_targets(found, count, first)
     top = sorted(count.items(), key=lambda x: (-x[1], x[0]))[:TOP_MACROS]
     decided = decided_at(found, [name for name, _ in top])
     return [{"name": n, "count": c, "evidence": first[n], "decided": decided.get(n, "")} for n, c in top]

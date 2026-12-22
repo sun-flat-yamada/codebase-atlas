@@ -1,0 +1,229 @@
+{
+ "note": "docs/evaluations/2026-12-22-s1-mojo.md §4 の文（完全でない要点の一覧）から起こし直した判定。判定に使った事実の ID は、採点のときに残していなかったので空（#237）。次の採点からは facts も書く。",
+ "grades": {
+  "pipe-bidirectional": {
+   "grade": "full",
+   "facts": []
+  },
+  "pipe-carries-handles": {
+   "grade": "full",
+   "facts": []
+  },
+  "msg-append-commit": {
+   "grade": "full",
+   "facts": []
+  },
+  "msg-lazy-serialize": {
+   "grade": "full",
+   "facts": []
+  },
+  "msg-write-ownership": {
+   "grade": "full",
+   "facts": []
+  },
+  "msg-read-shouldwait": {
+   "grade": "full",
+   "facts": []
+  },
+  "msg-getdata-numhandles": {
+   "grade": "full",
+   "facts": []
+  },
+  "dp-unidirectional": {
+   "grade": "full",
+   "facts": []
+  },
+  "dp-element-capacity": {
+   "grade": "full",
+   "facts": []
+  },
+  "dp-two-phase": {
+   "grade": "full",
+   "facts": []
+  },
+  "dp-shm-ring": {
+   "grade": "full",
+   "facts": []
+  },
+  "dp-peek-discard-query": {
+   "grade": "full",
+   "facts": []
+  },
+  "shm-duplicate-ro": {
+   "grade": "full",
+   "facts": []
+  },
+  "shm-map-multi": {
+   "grade": "full",
+   "facts": []
+  },
+  "shm-wrap-platform": {
+   "grade": "full",
+   "facts": []
+  },
+  "sig-satisfied-satisfiable": {
+   "grade": "partial",
+   "facts": []
+  },
+  "sig-peer-closed": {
+   "grade": "full",
+   "facts": []
+  },
+  "trap-arm-oneshot": {
+   "grade": "full",
+   "facts": []
+  },
+  "trap-arm-blocked": {
+   "grade": "full",
+   "facts": []
+  },
+  "trap-cancelled-last": {
+   "grade": "full",
+   "facts": []
+  },
+  "trap-within-api-call": {
+   "grade": "full",
+   "facts": []
+  },
+  "scoped-handles": {
+   "grade": "full",
+   "facts": []
+  },
+  "simplewatcher-policy": {
+   "grade": "full",
+   "facts": []
+  },
+  "wait-blocks": {
+   "grade": "full",
+   "facts": []
+  },
+  "waitset-persistent": {
+   "grade": "full",
+   "facts": []
+  },
+  "inv-outgoing-incoming": {
+   "grade": "full",
+   "facts": []
+  },
+  "inv-transport-os": {
+   "grade": "full",
+   "facts": []
+  },
+  "inv-isolated": {
+   "grade": "full",
+   "facts": []
+  },
+  "inv-target-process": {
+   "grade": "full",
+   "facts": []
+  },
+  "inv-leak-async-broker": {
+   "grade": "full",
+   "facts": []
+  },
+  "ph-types": {
+   "grade": "full",
+   "facts": []
+  },
+  "pc-local-remote": {
+   "grade": "full",
+   "facts": []
+  },
+  "pc-os-primitive": {
+   "grade": "full",
+   "facts": []
+  },
+  "pc-command-line": {
+   "grade": "full",
+   "facts": []
+  },
+  "npc-server-name": {
+   "grade": "full",
+   "facts": []
+  },
+  "npc-connect": {
+   "grade": "full",
+   "facts": []
+  },
+  "emb-init-once": {
+   "grade": "full",
+   "facts": []
+  },
+  "emb-ipc-support": {
+   "grade": "full",
+   "facts": []
+  },
+  "core-ipcz-driver": {
+   "grade": "partial",
+   "facts": []
+  },
+  "core-channel-queue": {
+   "grade": "full",
+   "facts": []
+  },
+  "core-channel-framing": {
+   "grade": "partial",
+   "facts": []
+  },
+  "core-fd-over-socket": {
+   "grade": "full",
+   "facts": []
+  },
+  "core-broker-shm": {
+   "grade": "partial",
+   "facts": []
+  },
+  "remote-typed-bind": {
+   "grade": "full",
+   "facts": []
+  },
+  "pending-inert": {
+   "grade": "partial",
+   "facts": []
+  },
+  "remote-sequence": {
+   "grade": "full",
+   "facts": []
+  },
+  "disconnect-handler": {
+   "grade": "partial",
+   "facts": []
+  },
+  "receiver-lifetime": {
+   "grade": "full",
+   "facts": []
+  },
+  "selfowned": {
+   "grade": "full",
+   "facts": []
+  },
+  "receiverset": {
+   "grade": "full",
+   "facts": []
+  },
+  "assoc-same-pipe": {
+   "grade": "partial",
+   "facts": []
+  },
+  "assoc-send-first": {
+   "grade": "full",
+   "facts": []
+  },
+  "assoc-other-sequence": {
+   "grade": "partial",
+   "facts": []
+  },
+  "sync-call-reentrancy": {
+   "grade": "partial",
+   "facts": []
+  },
+  "version-query": {
+   "grade": "full",
+   "facts": []
+  },
+  "bad-message": {
+   "grade": "partial",
+   "facts": []
+  }
+ }
+}

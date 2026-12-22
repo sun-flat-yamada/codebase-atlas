@@ -72,6 +72,12 @@ class SameCodeTest(unittest.TestCase):
     def test_a_table_without_kinds_uses_the_confirmed_configurations(self):
         table = {k: v for k, v in self.TABLE.items() if k != "kinds"}
         self.assertEqual(self.same("x", ("a.c", 1, 3), table=table), "all")
+        del table["unbuilt"]  # z を調べた跡が無い
+        self.assertEqual(self.same("x", ("a.c", 1, 3), table=table), "x || y")
+
+    def test_a_configuration_without_a_view_is_not_claimed(self):
+        table = {**self.TABLE, "kinds": {"x": "c", "y": "c"}}
+        self.assertEqual(self.same("x", ("a.c", 1, 3), table=table), "x || y")
 
 
 class ProjectionTest(ReviewCase):

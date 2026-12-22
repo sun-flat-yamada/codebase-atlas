@@ -1,0 +1,205 @@
+{
+ "note": "docs/evaluations/2026-12-22-s0-rocksdb.md §4 の文（完全でない要点の一覧）から起こし直した判定。判定に使った事実の ID は、採点のときに残していなかったので空（#237）。次の採点からは facts も書く。",
+ "grades": {
+  "wal-before-memtable": {
+   "grade": "full",
+   "facts": []
+  },
+  "funnel-writeimpl": {
+   "grade": "full",
+   "facts": []
+  },
+  "batch-header-12": {
+   "grade": "full",
+   "facts": []
+  },
+  "content-flags": {
+   "grade": "full",
+   "facts": []
+  },
+  "sync-disablewal": {
+   "grade": "full",
+   "facts": []
+  },
+  "prot-0-8": {
+   "grade": "full",
+   "facts": []
+  },
+  "pipelined-conflicts": {
+   "grade": "full",
+   "facts": []
+  },
+  "lowpri-throttle": {
+   "grade": "full",
+   "facts": []
+  },
+  "cas-leader": {
+   "grade": "full",
+   "facts": []
+  },
+  "group-compat": {
+   "grade": "full",
+   "facts": []
+  },
+  "group-size-heuristic": {
+   "grade": "full",
+   "facts": []
+  },
+  "spin-200": {
+   "grade": "full",
+   "facts": []
+  },
+  "yield-credit": {
+   "grade": "full",
+   "facts": []
+  },
+  "locked-waiting": {
+   "grade": "full",
+   "facts": []
+  },
+  "parallel-sqrt": {
+   "grade": "full",
+   "facts": []
+  },
+  "stall-dummy": {
+   "grade": "full",
+   "facts": []
+  },
+  "block-32k": {
+   "grade": "full",
+   "facts": []
+  },
+  "header-7-11": {
+   "grade": "full",
+   "facts": []
+  },
+  "type-crc": {
+   "grade": "full",
+   "facts": []
+  },
+  "safe-ignore": {
+   "grade": "full",
+   "facts": []
+  },
+  "frag-types": {
+   "grade": "full",
+   "facts": []
+  },
+  "async-precreate": {
+   "grade": "full",
+   "facts": []
+  },
+  "walset-manifest": {
+   "grade": "full",
+   "facts": []
+  },
+  "seqno-gap-filler": {
+   "grade": "full",
+   "facts": []
+  },
+  "memtable-key": {
+   "grade": "partial",
+   "facts": []
+  },
+  "rangedel-table": {
+   "grade": "full",
+   "facts": []
+  },
+  "concurrent-postprocess": {
+   "grade": "full",
+   "facts": []
+  },
+  "should-flush-06": {
+   "grade": "full",
+   "facts": []
+  },
+  "rangedel-limit-flush": {
+   "grade": "full",
+   "facts": []
+  },
+  "switch-memtable": {
+   "grade": "full",
+   "facts": []
+  },
+  "seq-assign": {
+   "grade": "partial",
+   "facts": []
+  },
+  "seq-per-batch": {
+   "grade": "full",
+   "facts": []
+  },
+  "fetch-add-alloc": {
+   "grade": "full",
+   "facts": []
+  },
+  "insert-failure": {
+   "grade": "partial",
+   "facts": []
+  },
+  "pipelined-two-phase": {
+   "grade": "full",
+   "facts": []
+  },
+  "pipelined-dummy": {
+   "grade": "full",
+   "facts": []
+  },
+  "unordered-pending": {
+   "grade": "partial",
+   "facts": []
+  },
+  "walonly": {
+   "grade": "full",
+   "facts": []
+  },
+  "stall-conditions": {
+   "grade": "full",
+   "facts": []
+  },
+  "token-raii": {
+   "grade": "full",
+   "facts": []
+  },
+  "delay-credit": {
+   "grade": "full",
+   "facts": []
+  },
+  "slowdown-ratios": {
+   "grade": "partial",
+   "facts": []
+  },
+  "wbm-7-8": {
+   "grade": "full",
+   "facts": []
+  },
+  "wbm-half": {
+   "grade": "full",
+   "facts": []
+  },
+  "wbm-stall": {
+   "grade": "full",
+   "facts": []
+  },
+  "max-total-wal": {
+   "grade": "full",
+   "facts": []
+  },
+  "preprocess-order": {
+   "grade": "partial",
+   "facts": []
+  },
+  "recovery-modes": {
+   "grade": "full",
+   "facts": []
+  },
+  "avoid-flush-recovery": {
+   "grade": "full",
+   "facts": []
+  },
+  "wal-truncate": {
+   "grade": "partial",
+   "facts": []
+  }
+ }
+}

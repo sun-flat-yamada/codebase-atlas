@@ -8,6 +8,15 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- Review of the RocksDB S0 and mojo S1 results (#34, #226-#238): `docs/evaluations/2026-12-22-results-review.md`. The effect
+  of the changes on a new run has not been measured.
+- `atlas_run.py units gaps` counts code no fact cites, without an LLM, and `plan gaps` adds units for just those ranges, including
+  lines built only in another configuration (#227, #238). `finish` records them in `facts/gaps.json`, and the AI entry tells readers.
+- `atlas_run.py plan mechanism` makes one unit from a question and ranges of several files (#233). `plan units --group-lines`
+  puts a small header and source of the same name in one unit (#234, off by default).
+- `survey scan` offers GN `target_os` candidates when the code branches on `IS_WIN` and the like (#235). The c-cpp Playbook reads
+  `install(DIRECTORY ...)` for public headers (#236).
+- `bench/*/score.py --grades` and `--sample`, with the recorded grades of both benchmarks (#237).
 - S1 pilot on part of Chromium's mojo (#34): `bench/s1-mojo/` (procedure and scoring) and
   `docs/evaluations/2026-12-22-s1-mojo.md`.
 - `atlas_view.py build` works when the build uses a newer clang than pp-trace (#34): warning flags are not passed, and unknown
@@ -249,6 +258,12 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- `atlas_view.py` keeps `-Xclang -D...` and expands `@response` files; a response file it cannot read makes the TU unknown (#226).
+- Projections and the knowledge index show in which configurations a claim holds, also when the code is the same in all of them
+  (#228), and the index carries titles and source files (#229).
+  After `upgrade-tool`, run `human render` (and `deliver render`) once and commit it, because the generated wording changes.
+- A claim whose evidence is only comments gets the prefix 「コメントでは、」 (#230). `#include` relations are added by the tool (#231).
+- `ask --redo` on unchanged sources shows the earlier output, and reports ranges no longer cited (#232).
 - `atlas_view.py` (#34): headers found through a relative `-I` (as GN writes them) are resolved against the entry's
   `directory` instead of being silently left out. A translation unit is UNKNOWN when pp-trace reports an unknown flag, even
   though it exits 0; its branches used to be recorded as if the flag had been given.

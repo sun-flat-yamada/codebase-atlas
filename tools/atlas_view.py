@@ -67,10 +67,12 @@ SOFT_FLAG_RE = re.compile(
 # ここに無いものは渡し、pp-trace の clang が知らなければその翻訳単位が UNKNOWN になる（黙って捨てない。#226）
 XCLANG_SOFT_RE = re.compile(
     r"-(?:load|plugin|add-plugin|plugin-arg-.+|mllvm)$"
-    r"|-(?:disable-|emit-|debug-info-kind=|debugger-tuning=|dwarf-|fdebug-|gcodeview|mrelocation-model$|no-opaque-)"
+    r"|-(?:disable-|emit-|debug-info-kind=|debugger-tuning=|dwarf-|fdebug-|gcodeview|mrelocation-model$|coverage-(?:notes|data)-file$|no-opaque-)"
     r"|-f(?:no-)?(?:use-ctor-homing|crash-diagnostics|coverage-|profile-)"
 )
-XCLANG_SOFT_VALUE_RE = re.compile(r"-(?:load|plugin|add-plugin|plugin-arg-.+|mllvm|mrelocation-model)$")  # 値が続くもの
+XCLANG_SOFT_VALUE_RE = re.compile(
+    r"-(?:load|plugin|add-plugin|plugin-arg-.+|mllvm|mrelocation-model|fdebug-compilation-dir|coverage-(?:notes|data)-file)$"
+)  # 値が続くもの
 RSP_DEPTH = 10  # 応答ファイルの入れ子の上限（輪で止まらなくならないように）
 SANITIZE_RE = re.compile(r"-f(?:no-)?sanitize(?:-trap|-recover)?=")  # 知らない値だけを外す
 WARN_FLAG_RE = re.compile(r"-W(?![pal],|no-)")  # -Wp, の中には -D・-I が入りうる
@@ -844,7 +846,7 @@ def presence(out: Path, configs: list[str]) -> dict:
       ほかの構成の行の集合にも、その構成は入れない。
     - `unbuilt`: ファイル → [ビルドに入らない構成]（#200）。`posix.c`・`win.c` のようにファイルごと分かれる条件と、
       一部の構成でしか読まないヘッダ。`files` の行の集合にも、その構成は入れない。
-    - `kinds`: 重ねた構成 → 種類（"c" か "ts"）。`unbuilt` があるときだけ。C/C++ の構成が .ts を読まないことは
+    - `kinds`: 重ねた構成 → 種類（"c" か "ts"）。C/C++ の構成が .ts を読まないことは
       構成の違いではないので、分かれているかは同じ種類の中で見る（`partly_built`）。
     """
     scopes = {cfg: view_scope(out / cfg) for cfg in configs}
@@ -952,9 +954,14 @@ def same_code_in(presence: dict, view: str, refs: Iterable[dict], configs: Itera
     単位は 1 つの構成のビューだけを読むので、事実の presence は「確かめた構成」になる。「その構成でだけ成り立つ」と
     見せると、構成で変わらないコードの知識まで狭く読まれる。ここで言うのは、根拠の行の通り方が同じことだけで、
     マクロの値の違いまでは見ない。通るか分からない構成（UNKNOWN・範囲の外）は入れない。決められなければ空。
+    確定した構成（configs）に表の無いものがあれば、"all" とは言わずに構成を並べる。
     """
-    kinds = presence.get("kinds") or dict.fromkeys(configs, "c")
-    refs = list(refs)
+    configs, refs = set(configs), list(refs)
+    kinds = presence.get("kinds")
+    if not kinds:  # 前の版の表。どこかに名前が出てくる構成だけを、調べたものとして扱う
+        rows = [r["configs"] for found in presence.get("files", {}).values() for r in found]
+        named = [*rows, *presence.get("unknown", {}).values(), *presence.get("unbuilt", {}).values()]
+        kinds = dict.fromkeys(configs & {c for cs in named for c in cs}, "c")
     if view not in kinds or not refs:
         return ""
     group = sorted(c for c, k in kinds.items() if k == kinds[view])
@@ -978,7 +985,7 @@ def same_code_in(presence: dict, view: str, refs: Iterable[dict], configs: Itera
     if mine is None:
         return ""
     same = [c for c in group if c == view or dead(c) == mine]
-    return "all" if same == group else " || ".join(same)
+    return "all" if same == group and configs <= set(kinds) else " || ".join(same)
 
 
 def never_built(presence: dict) -> list[tuple[str, int, int]]:

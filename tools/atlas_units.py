@@ -262,6 +262,29 @@ def claims_range(lines: Iterable[str]) -> list[int]:
     return [top // 2, top]
 
 
+HEADER_EXTS = (".h", ".hh", ".hpp", ".hxx")
+
+
+def same_name_groups(
+    texts: dict[str, list[str]], chosen: dict[str, str], most_lines: int, most_tokens: int
+) -> dict[str, list[str]]:
+    """同じ場所・同じ名前・同じ構成のヘッダと実装の組（実装 → [ヘッダ, 実装]）。合わせて上限までのものだけ（#234）。"""
+    by_stem: dict[tuple[str, str], list[str]] = {}
+    for f in sorted(texts):
+        by_stem.setdefault((posixpath.splitext(f)[0], chosen[f]), []).append(f)
+    out = {}
+    for members in by_stem.values():
+        headers = [f for f in members if ext_of(f) in HEADER_EXTS]
+        bodies = [f for f in members if f not in headers and ext_of(f) != ".inc"]
+        if len(headers) != 1 or len(bodies) != 1:
+            continue
+        pair = [*headers, *bodies]
+        size = sum(atlas_unit.approx_tokens(f"{n:>6}| {x}\n") for f in pair for n, x in enumerate(texts[f], 1))
+        if sum(len(texts[f]) for f in pair) <= most_lines and size <= most_tokens:
+            out[bodies[0]] = pair
+    return out
+
+
 def make_specs(
     files: list[str],
     source: Path,
@@ -269,8 +292,14 @@ def make_specs(
     part_of,
     graph_deps: dict[str, set[str]] | None,
     budget: int,
+    tree: list[str] | None = None,
+    group_lines: int = 0,
 ) -> tuple[list[dict], dict]:
-    """単位の定義と、作らなかったファイル・外した依存の記録を作る。graph_deps が None なら #include から依存を取る。"""
+    """単位の定義と、作らなかったファイル・外した依存の記録を作る。graph_deps が None なら #include から依存を取る。
+
+    tree は断面のすべてのファイル（#include の先を関係に残すため。#231）。group_lines が 0 でなければ、
+    同じ場所・同じ名前のヘッダと実装を、合わせてその行数までなら 1 つの単位にする（#234）。
+    """
     roots = {name: root for name, root, _ in views}
     chosen: dict[str, str] = {}
     left_out: dict[str, str] = {}
@@ -299,20 +328,37 @@ def make_specs(
                 unclear[f] = sorted(vague)
         else:
             deps[f] = graph_deps.get(f, set()) - {f}
-    deps, cut = break_cycles({f: {d for d in ds if d in texts} for f, ds in deps.items()})
+    groups = same_name_groups(texts, chosen, group_lines, (budget - HEAD_ROOM_TOKENS) // 2) if group_lines else {}
+    leader = {m: f for f, members in groups.items() for m in members}
+    joined: dict[str, set[str]] = {}
+    for f, ds in deps.items():
+        joined.setdefault(leader.get(f, f), set()).update(leader.get(d, d) for d in ds if d in texts)
+    deps, cut = break_cycles({f: ds - {f} for f, ds in joined.items()})
     skipped = {name: atlas_unit.load_skipped({"view": name}, root) for name, root, _ in views}
     ranges: dict[str, list[tuple[int, int]]] = {}
     excerpts: dict[str, list[str]] = {}
     for f in dependencies_first(deps):  # 要約に残す分は、分けた後の下位の単位の数で決まる
         summaries = SUMMARY_TOKENS * sum(len(ranges[d]) for d in deps[f])
         root = roots.get(chosen[f], source)
-        shown = atlas_unit.excerpt(root, {"path": f, "start": 1, "end": len(texts[f])}, skipped.get(chosen[f]))
+        shown = [
+            x
+            for m in groups.get(f, [f])
+            for x in atlas_unit.excerpt(root, {"path": m, "start": 1, "end": len(texts[m])}, skipped.get(chosen[f]))
+        ]
         excerpts[f] = shown
+        if f in groups:  # 要約の分を引いても収まる大きさの組だけを作ってある
+            ranges[f] = [(1, len(shown))]
+            continue
         room = budget - HEAD_ROOM_TOKENS - min(budget // 2, summaries)
         ranges[f] = split_lines(texts[f], room, shown)
 
     def names(f: str) -> list[str]:
         return [f"mod/{f}" if i == 0 else f"mod/{f}:{i + 1}" for i in range(len(ranges[f]))]
+
+    whole = set(tree or files)
+    names_in_tree: dict[str, list[str]] = {}
+    for f in sorted(whole):
+        names_in_tree.setdefault(posixpath.basename(f), []).append(f)
 
     specs = []
     for f in sorted(ranges):
@@ -332,6 +378,17 @@ def make_specs(
             wanted = claims_range(excerpts[f][start - 1 : end])
             if wanted:
                 spec["claims"] = wanted
+            if f in groups:
+                spec["sources"] = [{"path": m, "start": 1, "end": len(texts[m])} for m in groups[f]]
+            own = {s["path"] for s in spec["sources"]}
+            includes = set().union(
+                *(
+                    resolve_includes(s["path"], texts[s["path"]][s["start"] - 1 : s["end"]], whole, names_in_tree)[0]
+                    for s in spec["sources"]
+                )
+            )
+            if includes - own:
+                spec["includes"] = sorted(includes - own)
             if chosen[f]:
                 spec.update(view=chosen[f], presence=chosen[f], configs=[chosen[f]])
             specs.append(spec)
@@ -340,6 +397,7 @@ def make_specs(
         "units": len(specs),
         "split_files": {f: len(r) for f, r in sorted(ranges.items()) if len(r) > 1},
         "left_out": dict(sorted(left_out.items())),
+        "grouped_files": dict(sorted(groups.items())),
         "cut_dependencies": cut,
         "unclear_includes": unclear,
     }

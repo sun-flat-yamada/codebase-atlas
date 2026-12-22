@@ -17,7 +17,7 @@ Playbook が提供する「分母の定義」。init.sh が `spec-extraction/01-
 |-----------|-----------------|--------------|-----------|
 | NODE-MOD | **ビルドのターゲット**（CMake の `add_library`・`add_executable`。`IMPORTED`・`ALIAS`・`INTERFACE` を除く） | `bash 03-audit/gate-snippets.sh mod <src>` | ターゲット数 = MOD ノード数（テスト・サンプルのターゲットは ADR で処分） |
 | NODE-MOD（翻訳単位） | 構成の `compile_commands.json` の項目（`COMPILE_COMMANDS`） | `bash 03-audit/gate-snippets.sh tu <src>` | 項目の数 = 構成ビューの翻訳単位の数（`atlas_view.py build` の出力の「翻訳単位」） |
-| NODE-EP | **公開ヘッダの関数**（`PUBLIC_HEADERS`、未設定なら CMake の `install(FILES …)` のヘッダ。ファイルの外側の段の宣言・定義の名前） | `bash 03-audit/gate-snippets.sh ep <src>` | 関数の名前の数 = EP（公開 API）ノード数。アプリケーションは `main` の定義も足す |
+| NODE-EP | **公開ヘッダの関数**（`PUBLIC_HEADERS`、未設定なら CMake の `install(FILES …)`・`install(DIRECTORY …)` のヘッダ。ファイルの外側の段の宣言・定義の名前） | `bash 03-audit/gate-snippets.sh ep <src>` | 関数の名前の数 = EP（公開 API）ノード数。アプリケーションは `main` の定義も足す |
 | NODE-BND | **外から取り込むヘッダ**（`#include <…>` の名前） | `bash 03-audit/gate-snippets.sh bnd <src>` | ヘッダの名前の数 = 仕様化済み ＋ 対象外（標準ライブラリのヘッダをまとめるなら ADR） |
 
 ## 目印の系統（1 目印で数え切れるかの判定。GP-2 ルール8 / FB-9）
@@ -104,6 +104,7 @@ Playbook が提供する「分母の定義」。init.sh が `spec-extraction/01-
     下の検証記録の mimalloc の 259 件はこの前の値で、いまは `operator==`・`operator!=` を加えた 261 件になる。
 14. **`install(FILES …)` の CMake の変数。** `CMAKE_CURRENT_SOURCE_DIR`・`CMAKE_CURRENT_LIST_DIR`・`*_SOURCE_DIR` は展開する。
     展開できない変数（`${HDRS}` のような一覧の変数も）のヘッダは標準エラーに出すので、出たら `PUBLIC_HEADERS` に実際のパスを書く（生成ヘッダなら ADR で処分する）。
+    `install(DIRECTORY …)` は、`FILES_MATCHING`・`PATTERN`・`REGEX`・`EXCLUDE` に従ってヘッダを拾う。展開できない変数は同じく標準エラーに出す。
 15. **関数形式のマクロの API。** `#define mi_malloc_tp(tp) …` のように、呼び出す形がマクロの API がある。`ep`・`list-ep` は関数だけを数えるので出ない
     （mimalloc: 44 件の名前。S0 の答え合わせで漏れた API 98 件のうち 13 件）。`list-surface` は関数形式のマクロも `api` に数える。
     宣言を飾るだけのマクロ（`mi_attr_*`・`mi_decl_*`）も同じ形なので混ざる。API ではないものは ADR（`surface:api/mi_attr_*`）で外す。
@@ -127,7 +128,7 @@ Playbook が提供する「分母の定義」。init.sh が `spec-extraction/01-
 |---|---|---|---|---|---|
 | mimalloc（a959ed1）Release | 16 / 18 | 18 / 14 | 259 / 253（`EXPORT_MACRO=mi_decl_export`） | 97 / 90 | unity build（`src/static.c`）。clang の AST（C）で公開ヘッダの関数 255 ＝ 経路A − C++ の演算子 4 |
 | mimalloc（a959ed1）Debug＋`MI_SECURE` | 16 / 18 | 80 / 46 | 259 / 253 | 97 / 90 | ファイルごとの翻訳単位。ライブラリの 32 ファイルを共有と静的で 2 回ずつ |
-| RocksDB（886be24）Release、公開メンバ | — | — / 405 | クラスの公開メンバ 4,212（関数 2,685・データ 1,527）。選んだ 13 組（クラス・種類）を clang の AST と突き合わせて一致 | — | 上の 2 行と列の意味が違う（`list-members` の確認）。`install(DIRECTORY …)` は読まず、`include/` に落ちて数えた |
+| RocksDB（886be24）Release、公開メンバ | — | — / 405 | クラスの公開メンバ 4,212（関数 2,685・データ 1,527）。選んだ 13 組（クラス・種類）を clang の AST と突き合わせて一致 | — | 上の 2 行と列の意味が違う（`list-members` の確認）。この測定のときは `install(DIRECTORY …)` を読まず、`include/` に落ちて数えた（今は読む。#236） |
 
 ### 逆引き索引の分母（`SOURCE_EXCLUDE`）
 
