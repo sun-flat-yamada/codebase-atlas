@@ -19,6 +19,12 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   coverage of an LLM reading every header at about 1/9 of the cost; two identical arms of `atlas_ab.py` differ by 18% in
   cost (the six questions were too easy to measure correctness); `haiku` has about six times as many claims rejected as `sonnet`, so units stay on `sonnet`.
   `plan terms --top` now defaults to 200 (was 100).
+- `atlas_run.py survey scan` / `survey confirm` (#12): the first setup stage now finds the build system and the candidate
+  configurations by reading the snapshot, without running a build: CMake presets and build types, defconfigs, configure, Make,
+  Meson, GN, Bazel, SCons, MSBuild, Cargo, `tsconfig*.json`, Angular configurations, CI matrices and the most used condition
+  macros, each with `path:line`. A person answers in `00-setup/configurations.answers.json`; `confirm` writes
+  `configurations.md`, `configurations.lock.json` and an ADR for the candidates left out. Every candidate must be adopted or
+  excluded with a reason, and removing a configuration confirmed earlier needs one too (HOLD-1).
 - `ATLAS_VERIFY_REJECT=drop` (default for new installs, #34): when the verifier rejects some claims of a unit, only
   those claims are dropped and the rest are kept as verified, instead of redoing the whole unit. The dropped claims and
   reasons are recorded in `units.jsonl`. The unit is still redone when the verifier did not list every kept claim as
