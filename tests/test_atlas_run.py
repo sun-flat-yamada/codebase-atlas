@@ -319,6 +319,14 @@ class TwoStageInitTest(RunnerCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.branch(), f"run/legacy/explore-20261219-{self.sha7}")
 
+    def test_start_exports_the_snapshot(self):
+        # 構成ビューやコードグラフは、走行の最初に断面の写しから作る。sync の直後にも無ければならない
+        self.finish_setup_and_plan()
+        shutil.rmtree(atlas_run.state_path(self.repo).parent / "atlas-work", ignore_errors=True)
+        self.assertEqual(self.r("start", "explore")[0], 0)
+        commit = atlas_run.run_snapshot(self.repo, self.branch())
+        self.assertTrue((atlas_run.state_path(self.repo).parent / "atlas-work" / "source" / commit[:12]).is_dir())
+
     def test_plan_changed_after_approval_is_not_approved(self):
         self.init()
         self.finish_setup_and_plan()
