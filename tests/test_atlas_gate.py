@@ -534,6 +534,95 @@ class GateTest(GateCase):
         rc, out, _ = self.r("gate", "milestone")
         self.assertEqual(rc, 0, out)
 
+    def shift_lines(self, text: str | None = None) -> Path:
+        """調査を終えたあと、根拠の行が 1 行ずれるコミットを sync した状態にする（#245）。"""
+        spec = self.plan_with_unit()
+        self.assertEqual(self.ask(spec)[0], 0)
+        self.assertEqual(self.r("verify", "--unit-file", str(spec))[0], 0)
+        self.commit_all("unit")
+        self.assertEqual(self.r("finish")[0], 0)
+        old = (self.source / "src" / "net.c").read_text("utf-8")
+        self.team_commit("src/net.c", text if text is not None else "// 足した行\n" + old)
+        os.environ["ATLAS_TODAY"] = "20261220"
+        return spec
+
+    def test_plan_run_finishes_before_the_units_are_regenerated(self):
+        """計画の走行は、作り直しを待つ事実では止まらない。作り直しは update の finish が求める（#245）。"""
+        spec = self.shift_lines()
+        self.assertEqual(self.r("start", "plan")[0], 0)
+        # 新しい断面の表とは、前の行番号の事実を突き合わせない
+        rows = [{"lines": [1, 200], "configs": ["cfg-a"]}]
+        table = {"files": {"src/net.c": rows}, "unknown": {}}
+        self.commit(atlas_run.PRESENCE_FILE, json.dumps(table))
+        rc, out, err = self.r("gate", "finish")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("根拠のコードが変わった事実が", err)
+        self.commit(atlas_run.PRESENCE_FILE, json.dumps({"files": {}, "unknown": {}}))
+        rc, _, err = self.r("finish")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.r("start", "update")[0], 0)
+        for layer in ("milestone", "finish"):
+            rc, out, _ = self.r("gate", layer)
+            self.assertEqual(rc, 1)
+            self.assertIn("根拠の中身が変わりました", out)
+        self.assertEqual(self.ask(spec)[0], 0)
+        self.assertEqual(self.r("verify", "--unit-file", str(spec))[0], 0)
+        rc, _, err = self.r("finish")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("根拠のコードが変わった事実が", err)
+
+    def test_plan_run_still_stops_on_facts_it_changed(self):
+        """見逃すのは本線の台帳のままの事実だけ。走行で書き換えた事実は、種類を問わず止める（#245）。"""
+        self.shift_lines()
+        self.assertEqual(self.r("start", "plan")[0], 0)
+        ledger = self.repo / "facts" / "ledger.jsonl"
+        facts = [json.loads(x) for x in ledger.read_text("utf-8").splitlines()]
+        facts[0]["refs"][0]["sha256"] = "0" * 64
+        ledger.write_text("".join(atlas_run.dumps_line(f) + "\n" for f in facts), encoding="utf-8")
+        self.commit_all("tamper")
+        rc, out, _ = self.r("gate", "finish")
+        self.assertEqual(rc, 1)
+        self.assertIn(f"根拠の中身が変わりました（作り直す）: {facts[0]['id']}", out)
+        self.assertEqual(self.r("gate", "resume")[0], 1)
+
+    def test_plan_run_waits_when_the_cited_lines_are_gone(self):
+        """根拠のファイルが短くなり、引いた行が無くなったときも、計画の走行は止めない（#245）。"""
+        self.shift_lines("int x;\n")
+        self.assertEqual(self.r("start", "plan")[0], 0)
+        rc, out, _ = self.r("gate", "finish")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.r("abandon", "--reason", "next")[0], 0)
+        self.assertEqual(self.r("start", "update")[0], 0)
+        self.assertIn("根拠が実在しません", self.r("gate", "milestone")[1])
+
+    def test_evidence_mismatch_without_a_source_change_is_not_waived(self):
+        """解析対象が動いていないのに合わない根拠（設定の誤り・台帳の改変）は、計画の走行でも止める（#245）。"""
+        ref = {"path": "src/net.c", "start": 1, "end": 2}
+        sh(self.source, "git", "switch", "-q", "main")
+        head = sh(self.source, "git", "rev-parse", "HEAD")
+        self.commit("src/other.c", "int y;\n", where=self.source)
+        now = sh(self.source, "git", "rev-parse", "HEAD")
+        for fact, moved in (
+            ({"source_commit": head}, False),  # 引いたファイルは同じ
+            ({"source_commit": now, "view": "cfg-a"}, False),  # 断面が同じ
+            ({"source_commit": head, "view": "cfg-a"}, True),  # ビューの行は、ほかのファイルの変更でも変わる
+            ({"source_commit": "0" * 40}, False),
+            ({}, False),
+        ):
+            self.assertEqual(atlas_run.source_moved(self.source, fact, ref, now), moved, fact)
+
+    def test_paused_update_resumes_with_facts_waiting(self):
+        """update の途中で一時停止しても、まだ作り直していない事実を理由に resume を断らない（#245）。"""
+        self.shift_lines()
+        self.assertEqual(self.r("start", "update")[0], 0)
+        state = atlas_run.load_state(self.repo)
+        state["runs"][self.branch()].update(status="paused", paused_at="2026-12-01T00:00:00+00:00")
+        atlas_run.save_state(self.repo, state)
+        rc, out, err = self.r("resume")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("pending mod/net\tgenerate", out)
+        self.assertIn("根拠のコードが変わった事実が", err)
+
     def test_worklist_lists_only_units_whose_evidence_changed(self):
         """差分更新の作業リスト（#112）: 根拠に関係の無い変更では空、根拠の行の変更ではその単位だけが出る。"""
         spec = self.plan_with_unit()

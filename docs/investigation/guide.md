@@ -465,14 +465,18 @@ atlas start plan
 1. **構成ビューを作り直す**: `rm -rf $W/build` の後、手順 4-2 の `make_view` と `presence` をもう一度（C・C++）。
 2. **計画を作り直す**: 手順 5-2 を `plan init` を除いてもう一度。`plan mechanism` で作った単位の範囲が変わったと出たら、
    新しい行番号で `--force` を付けて作り直す。
-3. `atlas plan render --graph $G` → コミット → `atlas approve-plan --by …`。
-4. **`finish` の前に、この plan の走行の中で**手順 6 の `run_units.sh` を実行し、変わった単位を作り直す。それから `atlas finish`。
-   途中で `rc=75` になったら、ここでは `atlas resume` を使わず（古い根拠が残っていて止まる）、枠が戻ってから同じ命令をもう一度。
-5. `atlas start update` → `atlas analyze all --graph $G` → `atlas finish`。
+3. `atlas plan render --graph $G` → `atlas human render`（構成や依存の図を新しい断面に合わせる）→ コミット → `atlas approve-plan --by …`。
+   続けて `atlas finish`。「根拠のコードが変わった事実が … 件あります」と出るのは、次で作り直すものの数で、誤りではありません。
+4. `atlas start update` → 手順 6 の `run_units.sh` で、変わった単位を作り直す。ここで保留になった単位は、古い事実が残るので `finish` を止めます。手順 6 の
+   「保留の単位」のとおり、モデルを上げて作り直します。
+5. `atlas analyze all --graph $G` →（納品用の設計書があれば `atlas deliver render --format <様式>` → コミット）→ `atlas finish`。
 
-> **4 の順番に注意してください。** 先に `finish` すると「根拠の中身が変わりました（作り直す）」で止まります。一方、計画を直さずに
-> `start update` すると、名前の分母（公開 API など）の行がずれているときに始められません。
-> 道具の側の問題として [#245](https://github.com/sun-flat-yamada/codebase-atlas/issues/245) に記録しています。
+> 計画を直さずに `start update` すると、公開 API などの一覧の行がずれているとき、「名前の分母 … が、いまの断面の一覧と違います」で始められません。
+> 先に 1〜3 を行います。
+>
+> **単位が計画から無くなった**とき（ファイルが消えた・名前が変わった・短くなって分け方が減った、仕組みの単位を消した）は、その単位の
+> 古い事実を外す手段がまだ無く、update の `finish` が「根拠が実在しません」「根拠の中身が変わりました」で止まります
+> （[#247](https://github.com/sun-flat-yamada/codebase-atlas/issues/247)）。
 
 どの単位が作り直しになるかは、`atlas units worklist --head HEAD` で先に見られます。これが書く `01-plan/update/` は、次の
 `start` や `finish` の前にコミットするか消してください。
@@ -499,11 +503,12 @@ python3 $ATLAS/tools/atlas_run.py upgrade-tool .
 | `作業ツリーに未コミットの変更があります` | `git status` で見てコミットする。`plan measure`・`units worklist` が書いたファイルのこともある |
 | `進行中の走行があります` | 前の走行を `atlas finish` で終える。捨てるなら `atlas abandon --reason '…'`（ブランチは残る） |
 | `構成が確定していません`・`調査計画が承認されていません` | 手順 4・5 の `finish` がまだ。承認の後に計画を変えたなら、`approve-plan` からやり直す |
-| 終了コード 75 | 利用枠などの一時停止。枠が戻ってから `atlas resume`（手順 10 の 4 の途中なら、`resume` せずに同じ命令） |
+| 終了コード 75 | 利用枠などの一時停止。枠が戻ってから `atlas resume` |
 | 終了コード 3 | 認証や請求で断られた。待っても直らないので、`claude` を単独で動かしてサインインを確かめる |
 | 終了コード 4 | 出力が検査に合わなかった。`run_units.sh` なら自動でやり直す |
 | 検査器が無いので送らない | `gitleaks` が PATH に無い |
-| `根拠の中身が変わりました（作り直す）` | 断面が進んだ。手順 10 の 4 |
+| `根拠の中身が変わりました（作り直す）` | 断面が進んだのに、作り直していない単位（保留を含む）がある。手順 10 の 4 |
+| `根拠が実在しません` | 調べていたファイルが消えたか短くなった。手順 10 の 4。単位が計画に無ければ手順 10 の注意書き |
 | `構成ビュー … がこの機械にありません`・`走行の断面と合いません` | 手順 4-2 を、いまの断面の写しで作り直す |
 | `未消化の単位` | `run_units.sh` をもう一度 |
 | `…の分析がありません` | 手順 7。求めないなら、走行の中で `ATLAS_ANALYSIS` から外す |
