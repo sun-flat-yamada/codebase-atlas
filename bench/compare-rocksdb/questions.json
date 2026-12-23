@@ -1,0 +1,461 @@
+{
+ "subject": {
+  "name": "facebook/rocksdb",
+  "commit": "886be2417a8c4e1382f543f1d61ddfd8aaa67b1d"
+ },
+ "questions": [
+  {
+   "id": "U01",
+   "kind": "understand",
+   "source": "doc",
+   "question": "範囲削除のトゥームストーンが重なっているとき、読み取りのためにどう作り直してから検索に使うか。作り直した 1 つ 1 つの区間は sequence をどう持つか。",
+   "key": [
+    "重なりの無い区間（断片）に分ける（FragmentedRangeTombstoneList）。境目は開始・終了キー",
+    "1 つの断片は、それを覆う全部の sequence を降順で持つ（読み取り用は 1 つも捨てない）"
+   ],
+   "where": "db/range_tombstone_fragmenter.cc FragmentTombstones"
+  },
+  {
+   "id": "U02",
+   "kind": "understand",
+   "source": "code",
+   "question": "範囲削除のトゥームストーンを断片にするとき、コンパクション用では読み取り用と何が違うか。ユーザー定義タイムスタンプが有効なときはどうなるか。",
+   "key": [
+    "コンパクション用は、スナップショットの区切りごとに見える最大の sequence だけを残し、ほかを捨てる",
+    "ユーザー定義タイムスタンプが有効なときは捨てず、全部残す"
+   ],
+   "where": "db/range_tombstone_fragmenter.cc FragmentTombstones (for_compaction && ts_sz == 0)"
+  },
+  {
+   "id": "U03",
+   "kind": "understand",
+   "source": "doc",
+   "question": "範囲削除が SST ファイルの境目を越えて隣のファイルのキーを消さないように、ファイルの最大キーで切り詰めるとき、最大キーの sequence をどう調整するか。調整しない場合は何か。",
+   "key": [
+    "ふつうは最大キーの sequence を 1 減らす",
+    "調整しないのは、(a) 最大キーが kTypeRangeDeletion で sequence が kMaxSequenceNumber（範囲削除で境目が人工的に広げられた）とき、(b) 最大キーの sequence が 0 のとき"
+   ],
+   "where": "db/range_del_aggregator.cc TruncatedRangeDelIterator"
+  },
+  {
+   "id": "U04",
+   "kind": "understand",
+   "source": "doc",
+   "question": "前向きの走査で、あるキーが範囲削除で消されているかを調べる仕組み（ForwardRangeDelIterator）は、どんな集まりを持ち、どの順で更新して、どう判定するか。",
+   "key": [
+    "有効な範囲（終わりのキーの順のヒープ）・まだ始まっていない範囲（始まりのキーの順のヒープ）・有効な範囲の sequence の降順の集合の 3 つを持つ",
+    "終わった範囲を進めて外し、始まった範囲を有効にしてから、最大の sequence がキーの sequence より大きければ消されていると判定する"
+   ],
+   "where": "db/range_del_aggregator.cc ForwardRangeDelIterator::ShouldDelete"
+  },
+  {
+   "id": "U05",
+   "kind": "understand",
+   "source": "doc",
+   "question": "RangeDelAggregator の読み取り用とコンパクション用の実装は、スナップショットの扱いがどう違うか。",
+   "key": [
+    "読み取り用（ReadRangeDelAggregator）は 1 つの区切り（読み取りの sequence まで）だけを持つ",
+    "コンパクション用（CompactionRangeDelAggregator）はスナップショットごとの区切り（StripeRep）を持ち、キーの sequence が属する区切りの範囲削除だけで判定する"
+   ],
+   "where": "db/range_del_aggregator.h/.cc"
+  },
+  {
+   "id": "U06",
+   "kind": "understand",
+   "source": "code",
+   "question": "CompactionRangeDelAggregator で、タイムスタンプの上限（full_history_ts_low）を、受け取った元のイテレータではなく、スナップショットで分けた後のイテレータに設定するのはなぜか。",
+   "key": [
+    "上限は ShouldDelete の判定だけに効かせたい（上限より新しい範囲削除で、まだ読めるキーを消さないため）",
+    "元のイテレータは後で NewIterator が範囲削除を書き出すのに使うので、そこに上限を付けると新しい範囲削除が書き出されずに失われる"
+   ],
+   "where": "db/range_del_aggregator.cc CompactionRangeDelAggregator::AddTombstones"
+  },
+  {
+   "id": "U07",
+   "kind": "understand",
+   "source": "doc",
+   "question": "点検索の GetContext::SaveValue で、見つけたキーが範囲削除で覆われているかは何と何を比べて決めるか。覆われているときの扱いは。キー自身が削除の印のときも比べるのはなぜか。",
+   "key": [
+    "max_covering_tombstone_seq がキーの sequence より大きければ（等しいときは含まない）覆われている。型を kTypeRangeDeletion とみなし、削除として扱う",
+    "削除の印でも比べるのは、ユーザーに返すタイムスタンプを、より新しい範囲削除のものにするため"
+   ],
+   "where": "table/get_context.cc SaveValue"
+  },
+  {
+   "id": "U08",
+   "kind": "understand",
+   "source": "doc",
+   "question": "GetContext がマージの途中（kMerge）のときに削除の印に当たると、状態はどうなり、値はどう決まるか。まだ何も見つけていないときに当たった場合とどう違うか。",
+   "key": [
+    "kMerge のときは kFound になり、土台の値なしで、集めたオペランドだけで完全マージする（MergeWithNoBaseValue）",
+    "kNotFound のときは kDeleted になる"
+   ],
+   "where": "table/get_context.cc SaveValue"
+  },
+  {
+   "id": "U09",
+   "kind": "understand",
+   "source": "code",
+   "question": "GetMergeOperands の API のために GetContext を使うとき（do_merge が false）、土台の値と削除の印はそれぞれどう扱われるか。",
+   "key": [
+    "土台の値はマージせず、オペランドの一覧に足して終わる（kFound）",
+    "削除の印はオペランドの一覧に足さない"
+   ],
+   "where": "table/get_context.cc SaveValue"
+  },
+  {
+   "id": "U10",
+   "kind": "understand",
+   "source": "code",
+   "question": "GetContext がマージのオペランドを集めている途中で、土台の値に届く前に検索を止める条件を 2 つ挙げよ。",
+   "key": [
+    "マージ演算子の ShouldMerge が真を返した（土台なしで完全マージして kFound）",
+    "GetMergeOperands の continue_cb が偽を返した（kFound にして止める）"
+   ],
+   "where": "table/get_context.cc SaveValue kTypeMerge"
+  },
+  {
+   "id": "U11",
+   "kind": "understand",
+   "source": "code",
+   "question": "GetContext で、値の実体（blob）の読み込みが Incomplete で失敗したときと、ほかの理由で失敗したときで、結果の状態はどう違うか。マージ演算子の失敗はどう区別されるか。",
+   "key": [
+    "Incomplete（I/O が許されない等）のときは「キーがあるかもしれない」の印を付けて（MarkKeyMayExist）その状態を返し、破損にしない。ほかの失敗は kCorrupt",
+    "マージの失敗は、subcode が kMergeOperatorFailed なら kMergeOperatorFailed、ほかは kCorrupt"
+   ],
+   "where": "table/get_context.cc GetBlobValue, PostprocessMerge"
+  },
+  {
+   "id": "U12",
+   "kind": "understand",
+   "source": "doc",
+   "question": "DBIter が前向きに進むとき、同じキーの古い版をたくさん読み飛ばした場合にどう速くするか。飛び先は状況によってどう違うか。",
+   "key": [
+    "読み飛ばした数が max_sequential_skip_in_iterations（max_skip_）を超えたら、1 つずつ進めずに Seek する",
+    "済んだキーの残りの版を飛ばすときは (キー, sequence 0, kTypeDeletion) へ。スナップショットより新しい版を飛ばすときは (キー, スナップショットの sequence) へ"
+   ],
+   "where": "db/db_iter.cc FindNextUserEntryInternal"
+  },
+  {
+   "id": "U13",
+   "kind": "understand",
+   "source": "code",
+   "question": "DBIter が前向きに進むときの Seek による飛ばしを、続けて 2 回は行わないようにしているのはなぜか。",
+   "key": [
+    "write unprepared（トランザクション）では、飛び先の sequence がスナップショットより大きくなり、着いた先をまた飛ばすことがある。無限に Seek を繰り返すのを防ぐため、1 回に限る（reseek_done）"
+   ],
+   "where": "db/db_iter.cc FindNextUserEntryInternal"
+  },
+  {
+   "id": "U14",
+   "kind": "understand",
+   "source": "code",
+   "question": "DBIter が、走査中に続けて見つけた点の削除を 1 つの範囲削除に変えて memtable に入れる機能がある。変換しない条件を 4 つ以上挙げよ。",
+   "key": [
+    "数が min_tombstones_for_range_conversion に届かない、または active な memtable が無い",
+    "イテレータの sequence が memtable の最も古い sequence 以下、または未コミットの書き込みの下限（min_uncommitted）以上",
+    "ユーザー定義タイムスタンプ・unordered_write・table_filter・kReadAllTier 以外の読み取り・完全さの保証されないプレフィックス走査では機能そのものが切れる",
+    "（4 つ以上が正しければ完全。2〜3 つなら一部）"
+   ],
+   "where": "db/db_iter.cc constructor, MaybeInsertRangeTombstone"
+  },
+  {
+   "id": "U15",
+   "kind": "understand",
+   "source": "code",
+   "question": "DBIter が続いた点の削除を範囲削除に変えるとき、範囲の終わりのキーには何を使うか（走査がデータの終わりや上限に着いたとき）。イテレータの上限や、いま指しているキーを使わないのはなぜか。",
+   "key": [
+    "最後に見た点の削除のキーを、含まない終わりとして使う（n 個のうち n-1 個を覆い、最後の 1 つは点の削除のまま残る）",
+    "上限はユーザーのメモリで変わりうる。いまのキーは、memtable が上限の先まで有効なために、SST にある生きているキーを飛び越えていることがある"
+   ],
+   "where": "db/db_iter.cc FindNextUserEntryInternal の末尾"
+  },
+  {
+   "id": "U16",
+   "kind": "understand",
+   "source": "code",
+   "question": "走査が memtable の隠れた要素をたくさん読み飛ばすと memtable のフラッシュを促す仕組みがある。2 種類の条件と、一度促した後の動きは。",
+   "key": [
+    "1 回の操作で読み飛ばした数が memtable_op_scan_flush_trigger に届いたとき",
+    "Seek からの合計が同じしきい値以上で、かつ 1 歩あたりの平均が memtable_avg_op_scan_flush_trigger 以上のとき",
+    "一度促すと両方の検査を切る（0 にする）"
+   ],
+   "where": "db/db_iter.h MarkMemtableForFlushFor*"
+  },
+  {
+   "id": "U17",
+   "kind": "understand",
+   "source": "doc",
+   "question": "MergingIterator は範囲削除をどうやって点のキーと一緒に扱い、先頭の点のキーが消されているかをどう判定するか。",
+   "key": [
+    "範囲削除の始まりと終わりのキーを、点のキーと同じヒープに入れ、始まりを取り出して終わりがまだある段を active_ に入れる",
+    "active_ の最も新しい段が点のキーの段より新しければ、sequence を比べずに消されていると判定する。同じ段なら sequence を比べる。古い段の範囲削除では消えない"
+   ],
+   "where": "table/merging_iterator.cc SkipNextDeleted"
+  },
+  {
+   "id": "U18",
+   "kind": "understand",
+   "source": "doc",
+   "question": "MergingIterator の Seek は、目的の位置が範囲削除で覆われているとき、古い段（level）の読み取りをどう減らすか。",
+   "key": [
+    "ある段の範囲削除が目的のキーを覆っていれば、目的のキーをその範囲の終わりに置き換え、それより古い段はそこから Seek する",
+    "置き換えは段を下るたびに重なりうる（連鎖する）"
+   ],
+   "where": "table/merging_iterator.cc SeekImpl"
+  },
+  {
+   "id": "U19",
+   "kind": "understand",
+   "source": "code",
+   "question": "MergingIterator が範囲削除の始まり・終わりのキーの型を kTypeMaxValid にしているのはなぜか。",
+   "key": [
+    "同じユーザーキー・同じ sequence の点のキーと区別し、ヒープから 始まり < 終わり < 点のキー の順に出るようにするため（終わりは含まない）",
+    "主に、ファイルの境目で切り詰められた範囲削除の端で要る"
+   ],
+   "where": "table/merging_iterator.cc Finish"
+  },
+  {
+   "id": "U20",
+   "kind": "understand",
+   "source": "doc",
+   "question": "コンパクションの MergeHelper::MergeUntil は、どんなときにオペランドを集めるのを止めるか（3 つ以上）。",
+   "key": [
+    "別のユーザーキーに当たった（またはタイムスタンプが古い版で GC の対象にならない）",
+    "前のスナップショットから見えうる sequence（stop_before 以下）に当たった",
+    "Put・Delete など、マージ以外の要素に当たった（そこで完全マージする）",
+    "壊れたキー・シャットダウン・フィルタの kRemoveAndSkipUntil（どれか 3 つで完全）"
+   ],
+   "where": "db/merge_helper.cc MergeUntil"
+  },
+  {
+   "id": "U21",
+   "kind": "understand",
+   "source": "doc",
+   "question": "MergeUntil が土台の値に当たらずに終わったとき、完全マージ・部分マージ・何もしない、はどう決まるか。",
+   "key": [
+    "最下層（at_bottom）で、次のキーか入力の終わりまで見たとき（タイムスタンプ付きなら GC の対象のとき）は、土台なしの完全マージで Put に変える",
+    "そうでなければ、オペランドが 2 つ以上（AllowSingleOperand なら 1 つ）あれば PartialMergeMulti を試す。成功しなければオペランドのまま残し MergeInProgress を返す"
+   ],
+   "where": "db/merge_helper.cc MergeUntil の末尾"
+  },
+  {
+   "id": "U22",
+   "kind": "understand",
+   "source": "code",
+   "question": "MergeUntil で土台の値との完全マージが失敗し、失敗の範囲が kMustMerge のとき、どうなるか。",
+   "key": [
+    "MergeInProgress に変え、出力はオペランドだけにする。イテレータは土台の要素に残し、その要素は後で別に出力される（コンパクションは失敗しない）"
+   ],
+   "where": "db/merge_helper.cc MergeUntil"
+  },
+  {
+   "id": "U23",
+   "kind": "understand",
+   "source": "code",
+   "question": "マージの結果の大きさに上限はあるか。超えたらどうなるか。",
+   "key": [
+    "uint32_t の最大（約 4GB）を超えると Status::Corruption になる（BlockBuilder の前提のため）"
+   ],
+   "where": "db/merge_helper.cc TimedFullMergeImpl"
+  },
+  {
+   "id": "U24",
+   "kind": "understand",
+   "source": "doc",
+   "question": "MergeContext はオペランドをどの順で集め、どの順で渡すか。オペランドの写しを作るのはどんなときか。",
+   "key": [
+    "新しい順に集め（PushOperand）、取り出すとき（GetOperands）に古い順へ反転する",
+    "ピン留めされていない（operand_pinned が false）ときだけ写しを作る"
+   ],
+   "where": "db/merge_context.h"
+  },
+  {
+   "id": "U25",
+   "kind": "understand",
+   "source": "doc",
+   "question": "BlockPrefetcher::PrefetchIfNeeded の自動の先読み（ユーザーが大きさを指定しないとき）は、いつ始まり、大きさはどう変わるか。連続でない読み取りが来たらどうなるか。",
+   "key": [
+    "連続した読み取りの数が num_file_reads_for_auto_readahead（既定 2）を超えたら始まる",
+    "先読みの大きさは 2 倍ずつ、max_auto_readahead_size まで増える",
+    "連続でない読み取りでは、大きさと回数を初めに戻す"
+   ],
+   "where": "table/block_based/block_prefetcher.cc"
+  },
+  {
+   "id": "U26",
+   "kind": "understand",
+   "source": "code",
+   "question": "BlockPrefetcher がコンパクションの読み取りを扱うとき、ファイルシステムの先読みと内部のバッファをどう使い分けるか。",
+   "key": [
+    "直接 I/O でなく compaction_readahead_size が 0 より大きく、ファイルシステムが対応していれば Prefetch を呼び、先読み済みの範囲なら何もしない",
+    "直接 I/O のとき、非対応のとき、NotSupported が返ったときは、内部の FilePrefetchBuffer（固定の大きさ）を使う。ほかのエラーでは何もせず戻る"
+   ],
+   "where": "table/block_based/block_prefetcher.cc"
+  },
+  {
+   "id": "U27",
+   "kind": "understand",
+   "source": "doc",
+   "question": "FilePrefetchBuffer のバッファが 1 つのときと 2 つ以上のときで、読み取りの仕方はどう違うか。PrefetchAsync は何を返すか。",
+   "key": [
+    "1 つのときは同期で、要る分と先読みの分をまとめて読む。2 つ以上のときは、要る分と先読みの半分を同期で読み、残りの半分を次のバッファに非同期で読む",
+    "PrefetchAsync は、データがすでにバッファにあれば OK、無ければ非同期の要求を出して TryAgain を返す"
+   ],
+   "where": "file/file_prefetch_buffer.cc"
+  },
+  {
+   "id": "U28",
+   "kind": "understand",
+   "source": "code",
+   "question": "FilePrefetchBuffer で、PrefetchAsync で要求を出した後に、別の位置を TryReadFromCache で読もうとするとどうなるか。",
+   "key": [
+    "出してある非同期の I/O を全部取り消し（AbortAllIOs）、バッファを全部空けて false を返す"
+   ],
+   "where": "file/file_prefetch_buffer.cc TryReadFromCacheUntracked"
+  },
+  {
+   "id": "U29",
+   "kind": "understand",
+   "source": "code",
+   "question": "FilePrefetchBuffer のメモリをブロックキャッシュの予約に数える機能で、予約を増やすのに失敗したら読み取りはどうなるか。",
+   "key": [
+    "読み取りは続く。増えた分は数えないまま（全部か無しか）で、次にバッファを確保するときにまた試す（最善努力）"
+   ],
+   "where": "file/file_prefetch_buffer.cc UpdateCacheReservation"
+  },
+  {
+   "id": "U30",
+   "kind": "understand",
+   "source": "doc",
+   "question": "ReadCallback::IsVisible は、sequence をどの範囲に分けて、見えるかどうかを決めるか。",
+   "key": [
+    "min_uncommitted より小さければ見える",
+    "max_visible_seq より大きければ見えない",
+    "その間は IsVisibleFullCheck に任せる"
+   ],
+   "where": "db/read_callback.h"
+  },
+  {
+   "id": "S01",
+   "kind": "structure",
+   "source": "code",
+   "question": "MergeHelper::MergeUntil を呼ぶのは、どのクラス（とファイル）か。",
+   "key": [
+    "CompactionIterator（db/compaction/compaction_iterator.cc）"
+   ],
+   "where": "grep"
+  },
+  {
+   "id": "S02",
+   "kind": "structure",
+   "source": "code",
+   "question": "ReadCallback を継承するクラスを、テストを除いて全部挙げよ。",
+   "key": [
+    "WritePreparedTxnReadCallback",
+    "WriteUnpreparedTxnReadCallback",
+    "InvalidSnapshotReadCallback（WriteUnpreparedTxnDB の中）",
+    "GetWithTimestampReadCallback（db/db_impl/db_impl.h）",
+    "（4 つで完全、2〜3 つで一部）"
+   ],
+   "where": "grep"
+  },
+  {
+   "id": "S03",
+   "kind": "structure",
+   "source": "code",
+   "question": "BlockPrefetcher をメンバに持つクラスを全部挙げよ。",
+   "key": [
+    "BlockBasedTableIterator",
+    "PartitionedIndexIterator"
+   ],
+   "where": "grep"
+  },
+  {
+   "id": "S04",
+   "kind": "structure",
+   "source": "code",
+   "question": "MergeIteratorBuilder を実際に組み立てている（インスタンスを作っている）関数やクラスを、テストを除いて全部挙げよ。",
+   "key": [
+    "DBImpl::NewInternalIterator（db/db_impl/db_impl.cc）",
+    "ColumnFamilyData::RangesOverlapWithMemtables（db/column_family.cc）"
+   ],
+   "where": "grep"
+  },
+  {
+   "id": "S05",
+   "kind": "structure",
+   "source": "code",
+   "question": "FragmentedRangeTombstoneIterator::MaxCoveringTombstoneSeqnum を呼んでいるファイルを、テストを除いて全部挙げよ。",
+   "key": [
+    "db/memtable.cc",
+    "db/table_cache.cc",
+    "db/table_cache_sync_and_async.h",
+    "（3 つで完全、1〜2 つで一部）"
+   ],
+   "where": "grep"
+  },
+  {
+   "id": "S06",
+   "kind": "structure",
+   "source": "code",
+   "question": "replayGetContextLog はどこから呼ばれ、何のために使われるか。",
+   "key": [
+    "TableCache::GetFromRowCache（db/table_cache.cc）。row cache に当たったとき、記録しておいた検索の結果を GetContext に再生するため"
+   ],
+   "where": "grep"
+  },
+  {
+   "id": "S07",
+   "kind": "structure",
+   "source": "code",
+   "question": "MergeHelper::TimedFullMerge を呼ぶファイルを、テストと merge_helper 自身を除いて全部挙げよ。",
+   "key": [
+    "db/db_iter.cc",
+    "db/memtable.cc と db/memtable.h",
+    "db/version_set_sync_and_async.h",
+    "db/write_batch.cc",
+    "table/get_context.cc",
+    "utilities/write_batch_with_index/write_batch_with_index_internal.h",
+    "（6 か所のうち 5 以上で完全、2〜4 で一部）"
+   ],
+   "where": "grep"
+  },
+  {
+   "id": "S08",
+   "kind": "structure",
+   "source": "code",
+   "question": "TruncatedRangeDelMergingIter はどのファイルにあり、どの関数が何のために使うか。",
+   "key": [
+    "db/range_del_aggregator.cc の無名名前空間",
+    "CompactionRangeDelAggregator::NewIterator が、子の範囲削除を始まりのキーの順に 1 本にまとめて断片化し、コンパクションの出力に書くために使う"
+   ],
+   "where": "grep"
+  },
+  {
+   "id": "S09",
+   "kind": "structure",
+   "source": "code",
+   "question": "FileIndexer を使っているのはどのクラスか。何のためか。",
+   "key": [
+    "VersionStorageInfo が持ち（GenerateFileIndexer で作る）、FilePicker・FilePickerMultiGet が使う（db/version_set.cc）",
+    "上の段で比べた結果から、次の段で二分探索する範囲を狭めるため"
+   ],
+   "where": "grep"
+  },
+  {
+   "id": "S10",
+   "kind": "structure",
+   "source": "code",
+   "question": "FragmentedRangeTombstoneList を新しく作っているファイルを、テストを除いて全部挙げよ。",
+   "key": [
+    "db/memtable.cc",
+    "db/range_del_aggregator.cc",
+    "table/block_based/block_based_table_reader.cc",
+    "table/external_table.cc",
+    "（4 つで完全、2〜3 つで一部）"
+   ],
+   "where": "grep"
+  }
+ ]
+}
