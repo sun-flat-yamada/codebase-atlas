@@ -5568,16 +5568,35 @@ def usage_pages(repo: Path) -> list[Path]:
     return sorted((repo / atlas_usage.USAGE_DIR).rglob("*.md"))
 
 
+def usage_languages(covered: Iterable[str]) -> Callable[[str], bool]:
+    """調べたファイルと同じ言語のソースか。"""
+    covered = list(covered)
+    exts = atlas_units.language_exts(covered)
+    c_family = any(atlas_units.matches(p, atlas_units.DEFAULT_GLOBS) for p in covered)
+    return lambda rel: (
+        atlas_units.ext_of(rel) in exts or (c_family and atlas_units.matches(rel, atlas_units.DEFAULT_GLOBS))
+    )
+
+
+def usage_covered(repo: Path) -> list[str]:
+    """使われ方を並べるファイル: 台帳の事実が根拠にしたソース。"""
+    paths = {r["path"] for f in read_ledger(repo) for r in f.get("refs", [])}
+    return sorted(filter(usage_languages(paths), paths))
+
+
 def usage_problems(repo: Path, snapshot: str) -> list[str]:
-    """G-USAGE: 使われている所の一覧が、走行の断面で作られていること（古い行番号を成果に残さない。#251）。"""
-    old = [
-        p for p in usage_pages(repo) if front_matter(p.read_text(encoding="utf-8"))[0].get("source-commit") != snapshot
-    ]
-    if not old:
+    """G-USAGE: 一覧が、走行の断面と、いま調べてあるファイルの全部で作られていること（#251）。"""
+    pages = usage_pages(repo)
+    if not pages:
+        return []
+    old = [p for p in pages if front_matter(p.read_text(encoding="utf-8"))[0].get("source-commit") != snapshot]
+    want = {atlas_usage.page_path(atlas_usage.stem_of(p)) for p in usage_covered(repo)}
+    differ = want ^ {p.relative_to(repo).as_posix() for p in pages}
+    if not old and not differ:
         return []
     return [
-        f"使われている所の一覧が、走行の断面と合いません（{len(old)} 件。usage --graph <graph.json> で作り直す。"
-        "使わないなら ai-knowledge/usage/ を消す。G-USAGE）"
+        f"使われている所の一覧が、走行の断面と合いません（古い {len(old)} 件・過不足 {len(differ)} 件。"
+        "usage --graph <graph.json> で作り直す。使わないなら ai-knowledge/usage/ を消す。G-USAGE）"
     ]
 
 
@@ -5587,17 +5606,18 @@ def cmd_usage(args: argparse.Namespace) -> int:
     branch = working_run(repo, load_state(repo))
     if own_dir(repo) != repo:
         raise InputError("使われている所の一覧は、区画のブランチではなく、区画を統合した解析用ブランチで作ります")
-    covered = {r["path"] for f in read_ledger(repo) for r in f.get("refs", [])}
+    covered = usage_covered(repo)
     if not covered:
-        raise InputError("台帳に事実がありません（調査の後に実行する）")
+        raise InputError("台帳に、ソースを根拠にした事実がありません（調査の後に実行する）")
+    cfg = load_config(repo)
     source = snapshot_tree(repo)
     graph = atlas_graph.load_graph(atlas_graph.resolve_graph_path(Path(args.graph)))
-    exts = atlas_units.language_exts(covered)
-    c_family = any(atlas_units.matches(p, atlas_units.DEFAULT_GLOBS) for p in covered)
+    same_language = usage_languages(covered)
+    outside = atlas_graph.compile_exclude(cfg.get("SOURCE_EXCLUDE", ""))  # 対象に数えないファイルは引用もしない
     tree = [
         rel
-        for rel in (p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file())
-        if atlas_units.ext_of(rel) in exts or (c_family and atlas_units.matches(rel, atlas_units.DEFAULT_GLOBS))
+        for rel in (p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file() and not p.is_symlink())
+        if same_language(rel) and not atlas_graph.is_excluded(rel, outside)
     ]
 
     def read(rel: str) -> list[str] | None:  # 断面の全体を読むので、覚えておかない
@@ -5610,13 +5630,16 @@ def cmd_usage(args: argparse.Namespace) -> int:
             stem, sorted(p for p in covered if atlas_usage.stem_of(p) == stem), rows, commit
         )
         for stem, rows in table.items()
-        if rows
     }
-    if not pages:
+    if not any(table.values()):
         raise InputError(f"調べたファイルの名前がコードグラフにありません（断面と違うグラフの疑い）: {args.graph}")
-    found = scan_text(load_config(repo), "\n".join(pages.values()))
-    if found:
-        raise InputError(f"秘密情報らしいものがあります（{', '.join(sorted({f['rule'] for f in found}))}）。書きません")
+    if scan_text(cfg, "\n".join(pages.values())):
+        for rel, text in pages.items():
+            pages[rel], hidden = atlas_unit.redact(text, scan_text(cfg, text))
+            for h in hidden:
+                print(f"note: 秘密情報らしいものを伏せました: {rel}:{h['line']}（{h['rule']}）", file=sys.stderr)
+        if scan_text(cfg, "\n".join(pages.values())):
+            raise InputError("秘密情報らしいものを伏せきれませんでした。書きません")
     shutil.rmtree(repo / atlas_usage.USAGE_DIR, ignore_errors=True)
     for rel, text in pages.items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)

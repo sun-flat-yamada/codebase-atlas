@@ -10,6 +10,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -111,6 +112,37 @@ class CollectTest(unittest.TestCase):
         self.assertTrue(any("z/last.h:9" in x for x in got))
         self.assertIn("ほか 6 ファイル", got[-1])
 
+    def collect_one(self, path: str, text: str, name: str = "Helper") -> list[tuple[int, str]]:
+        files = {**FILES, path: text.split("\n")}
+        table = au.collect(graph(), ["db/helper.h"], files, files.get)
+        return next(r for r in table["db/helper"] if r["name"] == name)["users"].get(path, [])
+
+    def test_comments_and_strings_are_not_uses(self):
+        text = 'f("Helper"); // Helper\n/* Helper\nHelper */ Helper h;\nchar c = \'"\'; Helper k;'
+        self.assertEqual([n for n, _ in self.collect_one("x.cc", text)], [3, 4])
+        self.assertEqual([n for n, _ in self.collect_one("x.py", "# Helper\nHelper()")], [2])
+
+    def test_a_definition_in_a_test_does_not_make_a_name_ambiguous(self):
+        extra = node("t", ".MergeAll()", "db/helper_test.cc", 1)
+        table = au.collect(graph([*NODES, extra]), ["db/helper.h"], FILES, FILES.get)
+        [row] = [r for r in table["db/helper"] if r["name"] == "MergeAll"]
+        self.assertTrue(row["sure"])
+        self.assertIn("db/caller.cc", row["users"])
+
+    def test_a_long_line_is_cut_around_the_name(self):
+        [(_, text)] = self.collect_one("min.cc", "a;" * 300000 + "Helper h;" + "b;" * 300000)
+        self.assertIn("Helper h;", text)
+        self.assertLess(len(text), au.LINE_CHARS + 3)
+
+    def test_quoted_code_and_file_names_do_not_break_the_page(self):
+        row = {"name": "x_yz", "defined": ("a.c", 1), "sure": True, "users": {"b.c": [(1, "x_yz(); a[[F-net-0]]")]}}
+        page = au.render_page('a/x,"y', ['a/x,"y.c'], [row], "abc")
+        self.assertEqual(atlas_run.REF_RE.findall(page), [])
+        meta = atlas_run.front_matter(page)[0]
+        self.assertEqual(meta["source-paths"], ['a/x,"y.c:1'])
+        self.assertEqual(meta["title"], '使われている所: a/x,"y')
+        self.assertNotEqual(au.page_path("a/we ird"), au.page_path("a/we_ird"))
+
     def test_labels_and_test_paths(self):
         self.assertEqual([au.bare(x) for x in (".Next()", "A::B::Run()", "Foo", "a b", "operator==()")],
                          ["Next", "Run", "Foo", "", ""])  # fmt: skip
@@ -156,8 +188,36 @@ class CommandTest(RunnerCase):
         self.assertEqual(atlas_run.usage_problems(self.repo, snap), [])
         [problem] = atlas_run.usage_problems(self.repo, "0" * 40)
         self.assertIn("G-USAGE", problem)
+        extra = {"id": "F-db-0000000002", "kind": "flow", "claim": "x", "refs": [{"path": "db/iter.h"}]}
+        ledger = self.repo / "facts/ledger.jsonl"
+        before = ledger.read_text("utf-8")
+        ledger.write_text(before + json.dumps(extra) + "\n", encoding="utf-8")
+        self.assertIn("過不足 1 件", atlas_run.usage_problems(self.repo, snap)[0])  # 後から調べたファイル
+        ledger.write_text(before, encoding="utf-8")
         self.assertEqual(self.r("usage", "--graph", str(self.graph))[0], 0)  # 何度でも同じ
         self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
+
+    def test_a_secret_in_a_quoted_line_is_hidden_and_does_not_stop_the_list(self):
+        self.cite()
+        key = "AKIA" + "Q3EGR7PNZ5XK2WTY"
+        found = [{"line": 0, "rule": "aws", "secret": key}]
+
+        def scan(_cfg: dict, text: str) -> list[dict]:
+            at = [n for n, x in enumerate(text.split("\n"), 1) if key in x]
+            return [{**found[0], "line": n} for n in at]
+
+        lines = {"src/main.c": [], **FILES, "db/caller.cc": ["Helper h(" + key + ");"]}
+        read = lambda _src, rel: lines[rel]  # noqa: E731
+        with (
+            mock.patch.object(atlas_run, "scan_text", scan),
+            mock.patch.object(atlas_run.atlas_unit, "read_lines", read),
+        ):
+            rc, _, err = self.r("usage", "--graph", str(self.graph))
+        self.assertEqual(rc, 0, err)
+        self.assertIn("伏せました", err)
+        page = (self.repo / au.page_path("db/helper")).read_text("utf-8")
+        self.assertNotIn(key, page)
+        self.assertIn("[REDACTED:aws]", page)
 
     def test_a_graph_of_something_else_is_refused(self):
         self.cite()

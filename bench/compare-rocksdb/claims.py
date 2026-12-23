@@ -64,13 +64,13 @@ def main() -> int:
         argv = ["claude", "-p", "--model", a.model, "--output-format", "json", "--setting-sources", ""]
         argv += ["--strict-mcp-config", "--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob"]
         argv += ["--allowedTools", "Read,Grep,Glob"]
-        r = subprocess.run(argv, input=PROMPT.format(body=body), capture_output=True, text=True, cwd=a.source)
+        r = subprocess.run(argv, input=PROMPT.format(body=body), capture_output=True, text=True, encoding="utf-8", cwd=a.source)
         o = json.loads(r.stdout)
         rows = json.loads(re.search(r"\[\s*\{.*\}\s*\]", o["result"], re.S).group(0))
         cost = round((o.get("total_cost_usd") or 0) / len(rows), 4)
         return [chunk[x["n"] - 1] | {k: x.get(k) for k in ("verdict", "note")} | {"cost_usd": cost} for x in rows]
 
-    with ThreadPoolExecutor(a.jobs) as ex, a.out.open("w", encoding="utf-8") as f:
+    with ThreadPoolExecutor(a.jobs) as ex, a.out.open("w", encoding="utf-8", newline="\n") as f:
         for rows in ex.map(one, [picks[i : i + 10] for i in range(0, len(picks), 10)]):
             f.writelines(json.dumps(x, ensure_ascii=False) + "\n" for x in rows)
             f.flush()

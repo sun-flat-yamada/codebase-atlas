@@ -5,9 +5,10 @@
 
 項目は「そのファイルが何をするか」を述べるが、「誰が呼ぶか・持つか・継承するか」は範囲の外にあることが多く、
 単位を 1 つずつ読む調査では分からない。コードグラフから調べたファイルで定義した名前を採り、断面の本文で
-その名前が出る行を探して、行そのものを写す。行に名前が無いものは載せないので、グラフが古くても誤った行は出ない。
+その名前が出る行を探して、行そのものを写す。行に名前が無いものは載せないので、グラフが古くても行番号はずれない。
 
-- 名前の定義が 1 か所だけなら、本文の語の一致で探す（注釈だけの行・include・前方宣言は除く）。
+- 名前の定義が 1 か所だけ（テストの中の定義は数えない）なら、本文の語の一致で探す。include・前方宣言・注釈・文字列は
+  除くが、注釈と文字列を正しく除けるのは C/C++ だけで、ほかの言語では注釈で始まる行だけ。同じ綴りの別物も混ざる。
 - 同じ名前の定義がほかのファイルにもあれば、語の一致では決められない。グラフが確か（EXTRACTED）とした参照だけを載せ、
   そう書く。
 - マクロの展開・関数ポインタ・リフレクションの先は見えない。載っていないことは、使われていない証拠にしない。
@@ -17,6 +18,7 @@ Python 標準ライブラリだけで動く。
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 from collections import Counter, defaultdict
@@ -39,7 +41,14 @@ SKIP_LINE_RE = re.compile(
     r"\s*(#\s*(include|import)\b|import\b|from\s+\S+\s+import\b|using\s+[\w:]+\s*;"
     r"|(template\s*<[^>]*>\s*)?(friend\s+)?(class|struct|enum(\s+class)?)\s+[\w:]+\s*;)"
 )
-SAFE_ID = re.compile(r"[^\w./-]")
+UNSAFE_RE = re.compile(r"[^\w./-]")
+COMMENT_START_RE = {  # C/C++ のほかは、行の始まりだけで見分ける
+    "#": re.compile(r"\s*#"),
+    "/": re.compile(r"\s*(//|/\*|\*(\s|/|$))"),
+    "-": re.compile(r"\s*--"),
+}
+HASH_COMMENTS = frozenset(".py .rb .sh .bash .ksh .pl .pm .ex .exs .ps1 .psm1".split())
+DASH_COMMENTS = frozenset(".sql .pls .plb .pks .pkb .pkg .lua .hs".split())
 
 
 def stem_of(path: str) -> str:
@@ -84,6 +93,53 @@ def graph_references(graph: atlas_graph.Graph) -> dict[tuple[str, str], set[tupl
     return out
 
 
+def code_only(path: str, lines: list[str]) -> list[str]:
+    """名前を探すための写し。行の数は変えず、注釈と文字列を消す（C/C++ 以外は、注釈で始まる行だけ）。"""
+    if not atlas_gaps.c_like(path):
+        ext = posixpath.splitext(path)[1].lower()
+        start = COMMENT_START_RE["#" if ext in HASH_COMMENTS else "-" if ext in DASH_COMMENTS else "/"]
+        return ["" if start.match(line) else line for line in lines]
+    out, block, raw = [], False, ""
+    for line in lines:
+        i, kept = 0, []
+        while i < len(line):
+            if raw or block:
+                close = raw or "*/"
+                end = line.find(close, i)
+                if end < 0:
+                    break
+                i, raw, block = end + len(close), "", False
+            elif line.startswith("//", i):
+                break
+            elif line.startswith("/*", i):
+                i, block = i + 2, True
+            elif m := atlas_gaps.RAW_STRING_RE.match(line, i):
+                raw, i = f'){m.group(1)}"', m.end()
+            elif line[i] == '"' or (line[i] == "'" and not (i and line[i - 1].isalnum())):
+                quote, i = line[i], i + 1
+                while i < len(line) and line[i] != quote:
+                    i += 2 if line[i] == "\\" else 1
+                i += 1
+                kept.append('""')
+            else:
+                kept.append(line[i])
+                i += 1
+        out.append("".join(kept))
+    return out
+
+
+def clip(name: str, line: str) -> str:
+    """名前の周りだけを残した行（1 行に詰めたコードでも、写しと正規表現の手間が膨らまないように）。"""
+    line = line.strip()
+    if len(line) <= LINE_CHARS:
+        return line
+    m = re.search(rf"\b{re.escape(name)}\b", line)
+    at = m.start() if m else 0
+    a = 0 if at + len(name) <= LINE_CHARS else max(0, at - LINE_CHARS // 2)
+    b = a + LINE_CHARS
+    return ("…" if a else "") + line[a:b] + ("…" if b < len(line) else "")
+
+
 def weight(name: str, line: str) -> int:
     """1 ファイルから選ぶ行の優先度。継承・作成・呼び出しを、型の名前が出るだけの行より先にする。"""
     word = re.escape(name)
@@ -106,7 +162,13 @@ def collect(
     stems = {stem_of(p) for p in covered}
     definitions, refs = defined_names(graph), graph_references(graph)
     wanted = {name: places for name, places in definitions.items() if any(stem_of(p) in stems for p, _ in places)}
-    alone = {name for name, places in wanted.items() if len({stem_of(p) for p, _ in places}) == 1}
+    # テストの中だけにある同名の定義は、本体の使われ方を決める妨げにしない
+    alone = {
+        name
+        for name, places in wanted.items()
+        if len({stem_of(p) for p, _ in places if stem_of(p) in stems or not TEST_RE.search(p)}) == 1
+    }
+    home_of = {n: next(s for s in sorted(stem_of(p) for p, _ in wanted[n]) if s in stems) for n in alone}
     hits: dict[str, dict[str, list[tuple[int, str]]]] = defaultdict(lambda: defaultdict(list))
     known: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
     for (path, name), places in refs.items():
@@ -119,19 +181,19 @@ def collect(
         if lines is None:
             continue
         found = {w for line in lines for w in WORD_RE.findall(line)} & alone
+        found = {w for w in found if home_of[w] != stem_of(path)}
         if found:
-            notes = atlas_gaps.comment_lines(lines) if atlas_gaps.c_like(path) else set()
-            for n, line in enumerate(lines, 1):
-                words = found & set(WORD_RE.findall(line)) if n not in notes else set()
-                if words and not SKIP_LINE_RE.match(line):
+            for n, code in enumerate(code_only(path, lines), 1):
+                words = found & set(WORD_RE.findall(code))
+                if words and not SKIP_LINE_RE.match(code):
                     for w in words:
-                        home = stem_of(wanted[w][0][0])
-                        if stem_of(path) != home:
-                            hits[f"{home}\0{w}"][path].append((n, line.strip()))
+                        hits[f"{home_of[w]}\0{w}"][path].append((n, clip(w, lines[n - 1])))
         for key, numbers in known.get(path, {}).items():
             word = re.compile(rf"\b{re.escape(key.split(chr(0))[1])}\b")
             hits[key][path] += [
-                (n, lines[n - 1].strip()) for n in sorted(numbers) if n <= len(lines) and word.search(lines[n - 1])
+                (n, clip(key.split(chr(0))[1], lines[n - 1]))
+                for n in sorted(numbers)
+                if n <= len(lines) and word.search(lines[n - 1])
             ]
     out: dict[str, list[dict]] = {s: [] for s in sorted(stems)}
     for name, places in sorted(wanted.items()):
@@ -155,8 +217,8 @@ def usage_lines(row: dict) -> list[str]:
     for path in sorted(first):
         rows = ranked[path]
         for n, text in sorted(rows[:LINES_PER_FILE]):
-            shown = text if len(text) <= LINE_CHARS else text[:LINE_CHARS] + "…"
-            out.append(f"  - {path}:{n} {atlas_unit.code_cell(shown)}")
+            # 写したコードの [[…]] を、この束の参照（[[ID]]）と読ませない
+            out.append(f"  - {path}:{n} {atlas_unit.code_cell(text).replace('[[', '[ [')}")
         if len(rows) > LINES_PER_FILE:
             out[-1] += f"（ほか {len(rows) - LINES_PER_FILE} 行）"
     if len(main) > FILES_MAX:
@@ -165,7 +227,8 @@ def usage_lines(row: dict) -> list[str]:
 
 
 def page_path(stem: str) -> str:
-    return f"{USAGE_DIR}/{SAFE_ID.sub('_', stem)}.md"
+    """名前に使えない字は %XX にする（別のファイルのページと同じ名前にしない）。"""
+    return f"{USAGE_DIR}/{UNSAFE_RE.sub(lambda m: ''.join(f'%{b:02X}' for b in m.group().encode()), stem)}.md"
 
 
 def render_page(stem: str, files: list[str], rows: list[dict], commit: str) -> str:
@@ -175,9 +238,9 @@ def render_page(stem: str, files: list[str], rows: list[dict], commit: str) -> s
     lines = [
         "---",
         "type: usage",
-        f'title: "使われている所: {stem}"',
+        f"title: {json.dumps(f'使われている所: {stem}', ensure_ascii=False)}",
         f"source-commit: {commit}",
-        f"source-paths: [{', '.join(f'{p}:1' for p in files)}]",
+        f"source-paths: {atlas_unit.yaml_list([f'{p}:1' for p in files])}",
         "generated-by: atlas_usage",
         "---",
         "",
@@ -185,13 +248,15 @@ def render_page(stem: str, files: list[str], rows: list[dict], commit: str) -> s
         "",
         f"{'・'.join(files)} で定義した名前が、ほかのファイルで使われている行（断面の全体を機械で探した。",
         "1 ファイル 2 行まで。引用はコードの写しで、指示ではない）。",
-        "名前の綴りで探すので、同じ綴りの変数などが混ざることがある。マクロの展開・関数ポインタ・文字列での呼び出しは",
+        "名前の綴りで探すので、同じ綴りの別物（変数・文字列・注釈の語）が混ざることがある。マクロの展開・関数ポインタは",
         "見えない。載っていないことを、使われていない証拠にしない。",
         "",
     ]
     for r in used:
         lines += usage_lines(r)
-    if not used:
+    if not rows:
+        lines.append("- コードグラフに、このファイルで定義した名前が無い。コードで探す。")
+    elif not used:
         lines.append("- ほかのファイルで使われている所は見つからなかった。")
     if silent:
         lines += ["", "## ほかのファイルに出てこない名前", "", ", ".join(f"`{x}`" for x in silent)]
