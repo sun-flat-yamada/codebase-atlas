@@ -145,6 +145,11 @@ conditions to foresee.
 | Where the output goes | `<target>-spec/`, next to the target | `codebase-atlas/` inside the target repository |
 | Procedure (Japanese) | [docs/how-it-works.md](docs/how-it-works.md) | **[docs/investigation/guide.md](docs/investigation/guide.md)** |
 
+**See what you get**: [docs/samples/](docs/samples/README.md) (Japanese) holds selected excerpts of the knowledge generated in our
+evaluations on Chromium's mojo and RocksDB. The same topic, "what happens when the peer disconnects", is shown
+[for AI agents](docs/samples/mojo/ai-disconnect-path.md) and [for people](docs/samples/mojo/human-usecase-disconnect.md).
+An AI wrote them. Another AI checked the facts against the code, and the interpretive chapters against those facts; no person has reviewed them.
+
 ## How the work proceeds
 
 ```
@@ -259,6 +264,7 @@ The documents below are in Japanese.
 |---|---|
 | **How to use it and how it works** (what happens, what is checked, what to do when it stops) | [docs/how-it-works.md](docs/how-it-works.md) |
 | **How to investigate and analyze a codebase** (from setup to using the results) | [docs/investigation/guide.md](docs/investigation/guide.md) |
+| **Samples of the generated knowledge** (selected from evaluations on open-source code) | [docs/samples/README.md](docs/samples/README.md) |
 | Explanation for non-engineers | [docs/overview-for-business.md](docs/overview-for-business.md) |
 | Design ideas, the problems it addresses, examples of output | [docs/overview-for-engineers.md](docs/overview-for-engineers.md) |
 | Changes by version | [docs/release-notes.md](docs/release-notes.md) |
