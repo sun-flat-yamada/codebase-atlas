@@ -142,6 +142,10 @@ Kiro IDE を使う場合は、開く前に `legacy-order-system-spec/HOST-SETUP.
 | 成果の置き場 | 隣にできる `<解析対象>-spec/` | 解析対象のリポジトリの中の `codebase-atlas/` |
 | 手順 | [docs/how-it-works.md](docs/how-it-works.md) | **[docs/investigation/guide.md](docs/investigation/guide.md)** |
 
+**どんなものができるか**: [docs/samples/](docs/samples/README.md) に、Chromium の mojo と RocksDB の評価で作ったナレッジの要所を置いています。
+「通信の相手が切れたとき、何が起きるか」を、[AI 向け](docs/samples/mojo/ai-disconnect-path.md)と[人間向け](docs/samples/mojo/human-usecase-disconnect.md)で見比べられます。
+AI が書き、事実は別の AI がコードと、解釈の章は引いた事実と照らしたものです。人の確認は受けていません。
+
 ## 作業の流れ
 
 ```
@@ -254,6 +258,7 @@ Playbook は、特定の技術について「何を数えれば全体を網羅�
 |---|---|
 | **使い方と仕組み**（何が起きるか・何が点検されるか・止まったときどうするか） | [docs/how-it-works.md](docs/how-it-works.md) |
 | **コードベースの調査・分析の実施手順**（準備から、結果を使うまで） | [docs/investigation/guide.md](docs/investigation/guide.md) |
+| **作られるナレッジの見本**（公開された OSS の評価から選んだもの） | [docs/samples/README.md](docs/samples/README.md) |
 | 非エンジニア向けの説明 | [docs/overview-for-business.md](docs/overview-for-business.md) |
 | 設計の考え方・解こうとしている課題・成果物の例 | [docs/overview-for-engineers.md](docs/overview-for-engineers.md) |
 | 版ごとの変更 | [docs/release-notes.md](docs/release-notes.md) |

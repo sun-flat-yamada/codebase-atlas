@@ -52,7 +52,8 @@ python3 codebase-atlas/tool/tools/atlas_run.py milestone | finish | sync | check
 
 `atlas_run.py init` は解析対象のリポジトリに本線 `atlas/<名前>` を切り、`codebase-atlas/`（ツールの写し・設定・成果）を置く。
 **調査の正本は解析対象のリポジトリに残し、このリポジトリには解析対象に固有の情報（成果・設定・状態）を一切置かない**
-（`.gitignore` の `/codebase-atlas/` と `tests/test_no_target_data.py` が守る。#65）。解析は `run/<名前>/<種類>-<日付>-<断面>` の
+（`.gitignore` の `/codebase-atlas/` と `tests/test_no_target_data.py` が守る。#65）。例外は、公開された OSS の評価から
+要所を選んだ見本 `docs/samples/` だけで、置く条件はその README が正本（`tests/test_samples.py` が検査する）。解析は `run/<名前>/<種類>-<日付>-<断面>` の
 ブランチで行い、本線へはマージコミットでだけ取り込む。解析対象のコードは**変更しない**（`codebase-atlas/` の外を変えた走行はゲートが止める）。
 
 ## 決定的に重要な役割分担（セッション境界）
