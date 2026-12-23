@@ -3724,30 +3724,19 @@ def all_unit_records(repo: Path, unit: str) -> list[dict]:
 RETIRED_FILE = "retired.json"  # runs/<走行>/ に置く、計画から無くなって成果を外した単位の記録（#247）
 
 
-def retirements(repo: Path) -> dict[str, tuple[str, str]]:
-    """単位 → 最後に成果を外した（時刻, 走行）。"""
-    out: dict[str, tuple[str, str]] = {}
+def retirements(repo: Path) -> dict[str, set[str]]:
+    """単位 → 成果を外す前にあった走行。時刻で比べると、同じ秒に終わる短い走行の前後を取り違える。"""
+    out: dict[str, set[str]] = {}
     for path in repo.glob(f"runs/*/{RETIRED_FILE}"):
         data = json.loads(path.read_text(encoding="utf-8"))
         for u in data["units"]:
-            out[u["unit"]] = max(out.get(u["unit"], ("", "")), (data["at"], path.parent.name))
+            out.setdefault(u["unit"], set()).update(data["runs_before"])
     return out
 
 
-def after_retirement(records: list[dict], retired: dict[str, tuple[str, str]]) -> list[dict]:
+def after_retirement(records: list[dict], retired: dict[str, set[str]]) -> list[dict]:
     """成果を外す前の記録を除く。計画に戻った単位は、事実が台帳に無いので、前の記録で「終わった」とみなさない。"""
-    out = []
-    for r in records:
-        if r.get("unit") not in retired:
-            out.append(r)
-            continue
-        at, run = retired[r["unit"]]
-        made = str(r.get("at", ""))
-        if made > at or (
-            made == at and r.get("run") in ("", run)
-        ):  # 外すのは走行の最初なので、その走行の記録は後のもの
-            out.append(r)
-    return out
+    return [r for r in records if r.get("run", "") not in retired.get(str(r.get("unit", "")), ())]
 
 
 def dropped_units(repo: Path) -> list[str]:
@@ -3791,6 +3780,7 @@ def retire_units(repo: Path, branch: str) -> None:
         "at": now_iso(),
         "units": [{"unit": u, "facts": [f["id"] for f in ledger if f.get("unit") == u]} for u in units],
         "items": sorted(i["id"] for i in removed),
+        "runs_before": sorted(p.name for p in (repo / "runs").iterdir() if p.is_dir() and p.name != run_id(branch)),
     }
     write_json(repo / "runs" / run_id(branch) / RETIRED_FILE, record)
     if len(gone) == len(ledger):  # 事実が 1 件も残らないときは、章を作り直す処理が前の章を消さない
