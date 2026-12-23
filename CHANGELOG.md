@@ -9,7 +9,7 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 ### Added
 
 - `docs/investigation/guide.md`: a step-by-step procedure for the investigation workflow, from setup to using the results, with
-  costs measured so far, the order that works when the code changes (#245), and what to do when a run stops.
+  costs measured so far, how to update when the code changes, and what to do when a run stops.
   `tests/test_guide.py` checks its commands and links.
 - `atlas_run.py analyze` adds three chapters to the human-facing knowledge (#240): use cases (`08-usecases.md`), components and
   responsibilities seen through Clean Architecture and DDD (`09-architecture.md`), and conditions to foresee found with the NLR
@@ -276,6 +276,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- After `sync` moves lines, a plan run can finish before the affected units are regenerated, and a paused update run can `resume`
+  (#245). Both used to stop on stale evidence, while `start update` asked for the plan first. Setup runs, plan runs and `resume`
+  now only report facts carried over unchanged from the mainline whose cited code has moved; facts the run changed, and any `finish` or `milestone` of a run
+  that makes knowledge, are checked as before.
 - `atlas_run.py start` writes the snapshot copy of the source. After `sync`, a target without a Playbook had none, so rebuilding
   the graph failed and the plan went on with the old one.
 - `bench/s0-rocksdb/run_units.sh` stops at once when authentication or billing is refused (exit 3), does not retry input or

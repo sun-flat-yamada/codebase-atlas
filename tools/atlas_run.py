@@ -602,7 +602,10 @@ def check_completion(repo: Path, kind: str, commit: str = "") -> None:
 
 def run_gate(repo: Path, cfg: dict[str, str], layer: str) -> None:
     """調査用のゲート（#37）。組み込みの検査のあと、ATLAS_GATE_CMD があれば走らせる。失敗なら取り込まない。"""
-    problems = gate_problems(repo, cfg, layer)
+    notes: list[str] = []
+    problems = gate_problems(repo, cfg, layer, notes)
+    for note in notes:
+        print(f"note: {note}", file=sys.stderr)
     if problems:
         shown = "\n  ".join(problems[:20])
         more = f"\n  ほか {len(problems) - 20} 件" if len(problems) > 20 else ""
@@ -6454,8 +6457,36 @@ def source_lines_at(source: Path, commit: str, rel: str, cache: dict) -> list[st
     return None if text is None else text.lines
 
 
-def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
-    """2 層のゲート（#37）。milestone・resume: 取り込む中身の検査。finish: それに加えて分母と判断待ち。"""
+def mainline_facts(repo: Path, cfg: dict[str, str]) -> set[str]:
+    """本線の台帳の行（事実そのもの）。走行が手を付けていない事実かを、ID ではなく中身で見分ける。"""
+    ref = f"{mainline(cfg)}:{ATLAS_DIR}/facts/ledger.jsonl"
+    if not git_ok(repo, "cat-file", "-e", ref):
+        return set()
+    return {dumps_line(json.loads(x)) for x in git(repo, "show", ref).split("\n") if x.strip()}
+
+
+def source_moved(source: Path, fact: dict, ref: dict, snapshot: str) -> bool:
+    """事実を作った断面から、根拠のコードが動いたか。動いていないのに中身が合わなければ、設定の誤りか改変。
+
+    構成ビューの行は、同じファイルのままでも、ヘッダやビルドの設定の変更で変わる。ビューの事実は断面の違いだけを見る。
+    """
+    made = str(fact.get("source_commit", "") or "")
+    if not made or made == snapshot:
+        return False
+    if fact.get("view"):
+        return git_ok(source, "cat-file", "-e", f"{made}^{{commit}}")
+    old = git(source, "rev-parse", "--verify", "-q", f"{made}:{ref['path']}", check=False)
+    new = git(source, "rev-parse", "--verify", "-q", f"{snapshot}:{ref['path']}", check=False)
+    return bool(old) and old != new
+
+
+def gate_problems(repo: Path, cfg: dict[str, str], layer: str, notes: list[str] | None = None) -> list[str]:
+    """2 層のゲート（#37）。milestone・resume: 取り込む中身の検査。finish: それに加えて分母と判断待ち。
+
+    本線から引き継いだままの事実は、sync で断面が進むと、作り直すまで根拠が古い。setup・plan の走行と resume は
+    作り直す前に通る道なので、その古さでは止めず、notes で知らせる（#245）。作り直したかは、ナレッジを作る走行の
+    milestone と finish が見る。走行で足した・変えた事実は、どこでも止める。
+    """
     state = load_state(repo)
     branch = current_branch(repo)
     run = state["runs"].get(branch, {})
@@ -6485,7 +6516,9 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
         [json.loads(x) for x in ledger.read_text(encoding="utf-8").split("\n") if x.strip()] if ledger.is_file() else []
     )
     presence_by_fact = {f["id"]: f.get("presence", "") for f in facts}
-    problems += presence_problems(repo, facts)  # 構成で変わる根拠には presence（G-PRESENCE。#140）
+    ahead = layer == "resume" or run.get("kind") in ("setup", "plan")
+    inherited = mainline_facts(repo, cfg) if ahead else set()
+    waiting: set[str] = set()  # 根拠が古くなり、作り直しを待つ事実
     missing_views: set[str] = set()
     stale_views: set[str] = set()
     table = load_presence(repo)
@@ -6511,19 +6544,38 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
                 text = original
             lines = None if text is None else text.lines
             where = f"{f['id']} {ref['path']}:{ref['start']}-{ref['end']}"
-            if lines is None or int(ref["end"]) > len(lines) or int(ref["start"]) < 1:
+            gone = lines is None or int(ref["end"]) > len(lines) or int(ref["start"]) < 1
+            changed = not gone and (
+                ref.get("sha256")
+                and atlas_unit.sha256_text("\n".join(lines[ref["start"] - 1 : ref["end"]])) != ref["sha256"]
+            )
+            lossy = text is not None and any(int(ref["start"]) <= n <= int(ref["end"]) for n in text.lossy)
+            if (
+                (gone or changed)
+                and not lossy
+                and dumps_line(f) in inherited
+                and source_moved(source, f, ref, snapshot)
+            ):
+                waiting.add(f["id"])
+            elif gone:
                 problems.append(f"根拠が実在しません: {where}")
-            elif text is not None and any(int(ref["start"]) <= n <= int(ref["end"]) for n in text.lossy):
+            elif lossy:
                 problems.append(
                     f"根拠の行を文字コードで読めません（置換した）: {where}"
                     f"（{text.encoding}。ATLAS_SOURCE_ENCODINGS か ATLAS_SOURCE_ENCODING_MAP で指定する。"
                     "atlas_run.py encodings で調べられる）"
                 )
-            elif (
-                ref.get("sha256")
-                and atlas_unit.sha256_text("\n".join(lines[ref["start"] - 1 : ref["end"]])) != ref["sha256"]
-            ):
+            elif changed:
                 problems.append(f"根拠の中身が変わりました（作り直す）: {where}")
+    if waiting and notes is not None:
+        shown = ", ".join(sorted(waiting)[:5]) + (" ほか" if len(waiting) > 5 else "")
+        notes.append(
+            f"根拠のコードが変わった事実が {len(waiting)} 件あります: {shown}"
+            "（本線から引き継いだもの。ここでは止めない。"
+            "ナレッジを作る走行（update など）は、作り直すまで finish できない）"
+        )
+    # 構成で変わる根拠には presence（G-PRESENCE。#140）。作り直しを待つ事実の行番号は前の断面のもの
+    problems += presence_problems(repo, [f for f in facts if f["id"] not in waiting])
     for view in sorted(missing_views):  # 根拠の捏造とは分けて知らせる（機械を変えたら作り直せばよい）
         problems.append(
             f"構成ビュー {view} がこの機械にありません（構成ビューを作るか、{PRESENCE_FILE} をコミットしてから"
@@ -6591,7 +6643,10 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str) -> list[str]:
 
 def cmd_gate(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
-    problems = gate_problems(repo, load_config(repo), args.layer)
+    notes: list[str] = []
+    problems = gate_problems(repo, load_config(repo), args.layer, notes)
+    for note in notes:
+        print(f"note: {note}", file=sys.stderr)
     for problem in problems:
         print(problem)
     if not problems:
