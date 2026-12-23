@@ -20,7 +20,8 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-MERGE = """大きな C++ のコードベースについて「{task}」という課題への答えの項目を整理する。
+ABOUT = "C++ のコードベース（RocksDB）"
+MERGE = """大きな{about}について「{task}」という課題への答えの項目を整理する。
 「一覧」はこれまでに集めた項目、「新しい項目」は 1 人の回答者の答えである。新しい項目それぞれについて、
 一覧の中に**同じ中身**の項目があればその id を、無ければ "new" を返す。
 同じ中身とは、同じ仕組みについての同じ条件・約束・注意点を述べていること（言い回し・詳しさ・結果の書き方の違いは問わない）。
@@ -33,7 +34,7 @@ MERGE = """大きな C++ のコードベースについて「{task}」という�
 新しい項目:
 {items}
 """
-VERIFY = """このフォルダは RocksDB のソースコード（読むだけ）。下の項目は、課題「{task}」への答えとして集めたものである。
+VERIFY = """このフォルダは{about}のソースコード（読むだけ）。下の項目は、課題「{task}」への答えとして集めたものである。
 それぞれを、必ずソースを開いて確かめ、verdict と importance を付ける。書いた人の自信や書き方に引きずられない。
 - verdict: "ok" = 中心の主張も細部もソースと合う / "minor" = 中心は合うが、細部（名前・条件の一部・結果）に誤りか言い過ぎがある / "wrong" = 中心の主張がソースと合わない、または確かめられない
 - importance: 3 = 知らずに直すと、誤ったデータ・クラッシュ・解放済みの参照・誤った状態の返却が起き、その行だけを見ても気付きにくい / 2 = 知っていると直すのに役立つ / 1 = 見れば分かる、または課題とほとんど関係ない
@@ -41,6 +42,11 @@ VERIFY = """このフォルダは RocksDB のソースコード（読むだけ�
 
 {items}
 """
+
+
+def load(path: Path) -> dict:
+    """課題。`_about` は対象の説明で、課題ではない。"""
+    return {"_about": ABOUT} | json.loads(path.read_text("utf-8"))
 
 
 def rows(path: Path) -> list[dict]:
@@ -82,14 +88,18 @@ def fmt(items: list[dict], key: str) -> str:
 
 
 def merge(a) -> None:
-    text = json.loads(a.tasks.read_text("utf-8"))[a.task]
+    tasks = load(a.tasks)
+    text = tasks[a.task]
     runs = sorted((r for r in rows(a.runs) if r["task"] == a.task and r["items"]), key=lambda r: (r["cond"], r["rep"]))
     random.Random(20261223).shuffle(runs)
     pool: list[dict] = []
     total = 0.0
     for r in runs:
         new = [x | {"i": i} for i, x in enumerate(r["items"])]
-        got, cost = call(MERGE.format(task=text, pool=fmt(pool, "id") or "（まだ無い）", items=fmt(new, "i")), a.model)
+        got, cost = call(
+            MERGE.format(about=tasks["_about"], task=text, pool=fmt(pool, "id") or "（まだ無い）", items=fmt(new, "i")),
+            a.model,
+        )
         total += cost
         to, byid, placed = {g["i"]: str(g["to"]) for g in got}, {p["id"]: p for p in pool}, {}
         for x in new:
@@ -111,14 +121,19 @@ def merge(a) -> None:
 
 
 def judge(a, out: Path, todo: dict[str, list[dict]], grader: str) -> None:
-    texts = json.loads(a.tasks.read_text("utf-8"))
+    texts = load(a.tasks)
     batches = []
     for task, items in todo.items():
         items.sort(key=lambda x: (x["file"] or "", x["id"]))  # 同じファイルの項目をまとめて、読む量を減らす
         batches += [(task, items[i : i + a.size]) for i in range(0, len(items), a.size)]
 
     def one(b):
-        got, cost = call(VERIFY.format(task=texts[b[0]], items=fmt(b[1], "id")), a.model, "Read,Grep,Glob", a.src)
+        got, cost = call(
+            VERIFY.format(about=texts["_about"], task=texts[b[0]], items=fmt(b[1], "id")),
+            a.model,
+            "Read,Grep,Glob",
+            a.src,
+        )
         ids = {x["id"] for x in b[1]}
         return [g | {"task": b[0], "grader": grader} for g in got if g.get("id") in ids], cost
 
@@ -163,7 +178,18 @@ def mean(xs) -> float | None:
 
 def report(a) -> None:
     runs = [r for r in rows(a.runs) if r["items"]]
-    verdict = {v["id"]: v for v in rows(a.verdicts) if v["grader"] == a.grader}
+    by: dict[str, dict] = defaultdict(dict)
+    for v in rows(a.verdicts):
+        by[v["id"]][v["grader"]] = v
+    names = a.grader.split("+")  # g1+g2 は、2 人とも重要とした項目だけを重要とし、どちらかが誤りとした項目を誤りとする
+    verdict = {
+        i: {
+            "verdict": "wrong" if any(d[n]["verdict"] == "wrong" for n in names) else d[names[0]]["verdict"],
+            "importance": min(d[n]["importance"] for n in names),
+        }
+        for i, d in by.items()
+        if all(n in d for n in names)
+    }
     pool = [p for p in rows(a.pool) if p["id"] in verdict]
     if a.unknown_to:  # 資料もコードも無い条件が挙げた項目を除く（覚えていたことの分を外して見る）
         pool = [p for p in pool if all(h[0] != a.unknown_to for h in p["hits"])]
@@ -194,6 +220,15 @@ def report(a) -> None:
                 "key_agree": mean(len(x & y & key) / len((x | y) & key) for x, y in pairs if (x | y) & key),
                 "key_every_run": round(len(set.intersection(*sets) & key) / len(key), 3) if key else None,
                 "key_any_run": round(len(set.union(*sets) & key) / len(key), 3) if key else None,
+                "wrong_in_pool": mean(
+                    mean(1.0 if verdict[p["id"]]["verdict"] == "wrong" else 0.0 for p in given)
+                    for r in rs
+                    if (
+                        given := [
+                            p for p in pool if p["task"] == task and [cond, r["rep"]] in [h[:2] for h in p["hits"]]
+                        ]
+                    )
+                ),
                 "strict_ok": mean(1.0 if c["verdict"] == "ok" else 0.0 for c in seen),
                 "wrong": mean(1.0 if c["verdict"] == "wrong" else 0.0 for c in seen),
                 "checked": len(seen),

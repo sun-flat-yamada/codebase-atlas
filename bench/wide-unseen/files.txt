@@ -1,0 +1,5 @@
+core/tools/aidlc-bolt.ts
+core/tools/aidlc-construction-checkpoints.ts
+core/tools/aidlc-guard-operation.ts
+core/tools/aidlc-swarm.ts
+core/tools/aidlc-swarm-checkpoints.ts

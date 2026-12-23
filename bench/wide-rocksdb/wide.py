@@ -16,7 +16,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-PROMPT = """あなたは、大きな C++ のコードベース（RocksDB）を保守する人を手伝う。
+ABOUT = "C++ のコードベース（RocksDB）"
+PROMPT = """あなたは、大きな {about}を保守する人を手伝う。
 
 {how}
 
@@ -29,9 +30,9 @@ PROMPT = """あなたは、大きな C++ のコードベース（RocksDB）を�
 - 範囲の全部のファイルを考えに入れる。どのファイルが済んだかを自分で管理する。
 - 確かめたことだけを書く。一般の知識だけで書かない。
 - 1 件は日本語で 1〜2 文。具体的に（名前・条件・結果）。場所はソースのファイルと関数の名前で書く。
-- 最大 60 件。重要なものから並べる。資料の名前や、資料を作った道具のことは書かない。
+- 最大 {top} 件。重要なものから並べる。資料の名前や、資料を作った道具のことは書かない。
 - 最後の返事は次の形の JSON の配列だけにする（前後に文を付けない）:
-  [{{"file": "db/db_iter.cc", "func": "DBIter::Next", "claim": "…"}}]
+  [{{"file": "<ファイルのパス>", "func": "<関数の名前>", "claim": "…"}}]
 """
 
 
@@ -105,11 +106,17 @@ def run(cond: Path, task: str, rep: int, a, text: str, files: list[str]) -> str:
     env |= {
         "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(a.window),
         "CLAUDE_CODE_DISABLE_1M_CONTEXT": "1",
+        "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS": str(a.read_max),
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
         "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS": "1",
     }
     prompt = PROMPT.format(
-        how=(cond / "how.txt").read_text("utf-8").strip(), n=len(files), files="\n".join(files), task=text
+        how=(cond / "how.txt").read_text("utf-8").strip(),
+        n=len(files),
+        files="\n".join(files),
+        task=text,
+        about=a.about,
+        top=a.top,
     )
     t = time.time()
     with out.open("w", encoding="utf-8", newline="\n") as f:
@@ -131,12 +138,15 @@ def main() -> int:
     p.add_argument("--only", default="")
     p.add_argument("--task", default="")
     p.add_argument("--window", type=int, default=60000)
+    p.add_argument("--read-max", type=int, default=25000, help="1 回の Read で返るトークンの上限")
+    p.add_argument("--top", type=int, default=60)
     p.add_argument("--cap", type=float, default=2.0)
     p.add_argument("--model", default="sonnet")
     a = p.parse_args()
     a.out = a.out.resolve()
     a.out.mkdir(parents=True, exist_ok=True)
     tasks, files = json.loads(a.tasks.read_text("utf-8")), a.files.read_text("utf-8").split()
+    a.about = tasks.pop("_about", ABOUT)
     conds = [
         c.resolve() for c in sorted(a.conds.iterdir()) if c.is_dir() and (not a.only or c.name in a.only.split(","))
     ]
