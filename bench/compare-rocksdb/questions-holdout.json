@@ -1,0 +1,130 @@
+{
+ "subject": "改善の後に足した確認用の問い（usage の実装を固めた後、どの条件でも走らせる前に作った。答えは grep で確かめ、usage の出力は見ていない）",
+ "questions": [
+  {
+   "id": "H01",
+   "kind": "structure",
+   "source": "code",
+   "question": "NewMergingIterator を呼んでいるファイルを、テストと merging_iterator 自身を除いて全部挙げよ。何のためか。",
+   "key": [
+    "db/flush_job.cc だけ",
+    "memtable を SST に書き出すとき（フラッシュ、memtable どうしのまとめ）に、複数の memtable のイテレータを合わせるため"
+   ],
+   "where": "断面の全体を grep で確かめた"
+  },
+  {
+   "id": "H02",
+   "kind": "structure",
+   "source": "code",
+   "question": "MergeHelper のオブジェクトを作っているファイルを、テストを除いて全部挙げよ。",
+   "key": [
+    "db/compaction/compaction_job.cc",
+    "db/builder.cc",
+    "db/flush_job.cc",
+    "（3 つで完全、1〜2 つで一部）"
+   ],
+   "where": "断面の全体を grep で確かめた"
+  },
+  {
+   "id": "H03",
+   "kind": "structure",
+   "source": "code",
+   "question": "PinnedIteratorsManager::StartPinning を呼んでいるファイルを、テストを除いて全部挙げよ。",
+   "key": [
+    "db/db_iter.cc と db/db_iter.h",
+    "db/compaction/compaction_iterator.cc",
+    "db/range_tombstone_fragmenter.cc",
+    "db/version_set_sync_and_async.h",
+    "（4 組で完全、2〜3 組で一部）"
+   ],
+   "where": "断面の全体を grep で確かめた"
+  },
+  {
+   "id": "H04",
+   "kind": "structure",
+   "source": "code",
+   "question": "DBIter::NewIter を呼んでいるファイルを、テストを除いて全部挙げよ。",
+   "key": [
+    "db/arena_wrapped_db_iter.cc",
+    "db/db_impl/db_impl.cc",
+    "（2 つで完全、1 つで一部）"
+   ],
+   "where": "断面の全体を grep で確かめた"
+  },
+  {
+   "id": "H05",
+   "kind": "structure",
+   "source": "code",
+   "question": "ReadRangeDelAggregator のオブジェクトを作っているファイルを、テストとベンチマークを除いて全部挙げよ。",
+   "key": [
+    "db/version_set.cc",
+    "db/forward_iterator.cc",
+    "db/column_family.cc",
+    "（3 つで完全、1〜2 つで一部）"
+   ],
+   "where": "断面の全体を grep で確かめた"
+  },
+  {
+   "id": "H06",
+   "kind": "structure",
+   "source": "code",
+   "question": "CompactionRangeDelAggregator のオブジェクトを新しく作っているファイルを、テストを除いて全部挙げよ。",
+   "key": [
+    "db/compaction/compaction_job.cc",
+    "db/builder.cc",
+    "db/flush_job.cc",
+    "（3 つで完全、1〜2 つで一部）"
+   ],
+   "where": "断面の全体を grep で確かめた"
+  },
+  {
+   "id": "H07",
+   "kind": "structure",
+   "source": "code",
+   "question": "TruncatedRangeDelIterator を新しく作っているファイルを、テストを除いて全部挙げよ。",
+   "key": [
+    "db/arena_wrapped_db_iter.cc",
+    "db/memtable_list.cc",
+    "db/table_cache.cc",
+    "db/range_del_aggregator.cc",
+    "db/db_impl/db_impl.cc",
+    "（5 つで完全、2〜4 つで一部）"
+   ],
+   "where": "断面の全体を grep で確かめた"
+  },
+  {
+   "id": "H08",
+   "kind": "structure",
+   "source": "code",
+   "question": "FilePrefetchBuffer をメンバとして所有するクラス（ポインタを借りるだけのものは除く）と、そのファイルを全部挙げよ（関数の中だけで使うものは除く）。",
+   "key": [
+    "PrefetchBufferCollection（db/blob/prefetch_buffer_collection.h）",
+    "BlockPrefetcher（table/block_based/block_prefetcher.h）",
+    "（2 つで完全、1 つで一部）"
+   ],
+   "where": "断面の全体を grep で確かめた"
+  },
+  {
+   "id": "H09",
+   "kind": "structure",
+   "source": "code",
+   "question": "GetContext::ReportCounters を呼んでいるファイルを、テストを除いて全部挙げよ。",
+   "key": [
+    "db/version_set_sync_and_async.h",
+    "table/sst_file_reader_sync_and_async.h",
+    "（2 つで完全、1 つで一部）"
+   ],
+   "where": "断面の全体を grep で確かめた"
+  },
+  {
+   "id": "H10",
+   "kind": "structure",
+   "source": "code",
+   "question": "FileIndexer::GetNextLevelIndex を呼んでいるファイルとクラスを挙げよ。",
+   "key": [
+    "db/version_set.cc の FilePicker と FilePickerMultiGet（両方で完全、片方で一部）"
+   ],
+   "where": "断面の全体を grep で確かめた"
+  }
+ ]
+}

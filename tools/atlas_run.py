@@ -99,6 +99,7 @@ import atlas_surface  # noqa: E402
 import atlas_survey  # noqa: E402
 import atlas_unit  # noqa: E402
 import atlas_units  # noqa: E402
+import atlas_usage  # noqa: E402
 import atlas_view  # noqa: E402
 from atlas_graph import native_path, read_gate_config  # noqa: E402
 
@@ -1757,6 +1758,15 @@ def render_ai_entry(repo: Path) -> str:
         "本体は items/<区画>/ にある。",
         "- コードのファイルから探すときは index.json の source_files を、言葉で探すときは title を引く。",
         *scope_lines(repo),
+        *(
+            [
+                "- 調べたファイルの関数や型を、どこが呼ぶか・持つか・継承するかは "
+                "usage/<ファイルのパス（拡張子なし）>.md にある（調べていないファイルも含めて機械で探した行。"
+                "使われていないことの証拠にはしない）。"
+            ]
+            if usage_pages(repo)
+            else []
+        ),
         "- 確認状態は ../review/states.json。withheld（否認）の項目は使わない。",
         "- 未確認・要再確認の項目は、根拠（path:行）のコードで裏を取ってから使い、使った単位を PR の説明に書く。",
         "- presence は確かめるのに読んだ構成。根拠の行が同じに通る構成は index.json の applies（all はすべて。"
@@ -5554,6 +5564,75 @@ def record_gaps(repo: Path, cfg: dict[str, str], branch: str) -> None:
         git(repo, "commit", "-q", "-m", f"atlas: gaps of {branch}")
 
 
+def usage_pages(repo: Path) -> list[Path]:
+    return sorted((repo / atlas_usage.USAGE_DIR).rglob("*.md"))
+
+
+def usage_problems(repo: Path, snapshot: str) -> list[str]:
+    """G-USAGE: 使われている所の一覧が、走行の断面で作られていること（古い行番号を成果に残さない。#251）。"""
+    old = [
+        p for p in usage_pages(repo) if front_matter(p.read_text(encoding="utf-8"))[0].get("source-commit") != snapshot
+    ]
+    if not old:
+        return []
+    return [
+        f"使われている所の一覧が、走行の断面と合いません（{len(old)} 件。usage --graph <graph.json> で作り直す。"
+        "使わないなら ai-knowledge/usage/ を消す。G-USAGE）"
+    ]
+
+
+def cmd_usage(args: argparse.Namespace) -> int:
+    """調べたファイルの名前が、断面のどこで使われているかの一覧を作る（LLM は使わない。#251）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    branch = working_run(repo, load_state(repo))
+    if own_dir(repo) != repo:
+        raise InputError("使われている所の一覧は、区画のブランチではなく、区画を統合した解析用ブランチで作ります")
+    covered = {r["path"] for f in read_ledger(repo) for r in f.get("refs", [])}
+    if not covered:
+        raise InputError("台帳に事実がありません（調査の後に実行する）")
+    source = snapshot_tree(repo)
+    graph = atlas_graph.load_graph(atlas_graph.resolve_graph_path(Path(args.graph)))
+    exts = atlas_units.language_exts(covered)
+    c_family = any(atlas_units.matches(p, atlas_units.DEFAULT_GLOBS) for p in covered)
+    tree = [
+        rel
+        for rel in (p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file())
+        if atlas_units.ext_of(rel) in exts or (c_family and atlas_units.matches(rel, atlas_units.DEFAULT_GLOBS))
+    ]
+
+    def read(rel: str) -> list[str] | None:  # 断面の全体を読むので、覚えておかない
+        return atlas_unit.read_lines(source, rel) if (source / rel).is_file() else None
+
+    table = atlas_usage.collect(graph, covered, tree, read)
+    commit = run_snapshot(repo, branch) or source_snapshot(repo.parent)
+    pages = {
+        atlas_usage.page_path(stem): atlas_usage.render_page(
+            stem, sorted(p for p in covered if atlas_usage.stem_of(p) == stem), rows, commit
+        )
+        for stem, rows in table.items()
+        if rows
+    }
+    if not pages:
+        raise InputError(f"調べたファイルの名前がコードグラフにありません（断面と違うグラフの疑い）: {args.graph}")
+    found = scan_text(load_config(repo), "\n".join(pages.values()))
+    if found:
+        raise InputError(f"秘密情報らしいものがあります（{', '.join(sorted({f['rule'] for f in found}))}）。書きません")
+    shutil.rmtree(repo / atlas_usage.USAGE_DIR, ignore_errors=True)
+    for rel, text in pages.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text, encoding="utf-8", newline="\n")
+    rebuild_index(repo)
+    if git(repo, "status", "--porcelain", "--", "ai-knowledge"):
+        git(repo, "add", "-A", "--", "ai-knowledge")
+        git(repo, "commit", "-q", "-m", f"atlas: usage of {branch}", "--", "ai-knowledge")
+    n = atlas_usage.summary(table)
+    print(
+        f"wrote {atlas_usage.USAGE_DIR}/（{len(pages)} 件・名前 {n['names']}・"
+        f"ほかのファイルで使われている {n['used']}・決められない {n['vague']}・探したファイル {len(tree)}）"
+    )
+    return 0
+
+
 def cmd_units_gaps(args: argparse.Namespace) -> int:
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     if args.min_lines < 1:
@@ -6261,7 +6340,7 @@ def adr_drops(text: str) -> tuple[set[str], list[str]]:
             drops |= {f"{k}:{v}" for k, v in found}
     dup = sorted(x for x, c in Counter(numbers).items() if c > 1)
     if dup:
-        problems.append(f"{DECISIONS_FILE}: ADR の番号が重複しています: {dup}")
+        problems.append(f"{DECISIONS_FILE}: ADR の番号が重複しています: {dup}（次の空き番号は {max(numbers) + 1}）")
     return drops, problems
 
 
@@ -6727,6 +6806,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str, notes: list[str] 
         # どの構成でも通らない範囲を黙って捨てない（#140）。ナレッジを作る走行だけで見る: setup・plan の走行は
         # まだ事実を作らないので、ここで求めると構成を確定した直後に全範囲の ADR を書かせることになる（#34 S0）。
         problems += never_built_problems(repo, facts)
+        problems += usage_problems(repo, snapshot)
         if facts and len(lock_configs(repo)) > 1 and load_presence(repo) is None:
             problems.append(  # 表が無いと、どの行が構成で変わるかを誰も確かめていない（#178）
                 f"構成が複数ありますが {PRESENCE_FILE} がありません（G-PRESENCE）。atlas_view.py presence で作って"
@@ -7628,6 +7708,12 @@ def build_parser() -> argparse.ArgumentParser:
     an.add_argument("--no-verify", action="store_true", help="独立検証を後にする（完了のゲートは検証を求める）")
     an.add_argument("--dry-run", action="store_true", help="渡す事実の数と大きさだけを出す（呼ばない・書かない）")
     an.set_defaults(func=cmd_analyze)
+
+    us = with_repo(
+        sub.add_parser("usage", help="調べたファイルの名前が、ほかのどこで使われているかの一覧を作る（#251）")
+    )
+    us.add_argument("--graph", required=True, help="graphify の graph.json")
+    us.set_defaults(func=cmd_usage)
 
     ag = with_repo(sub.add_parser("agree", help="NLR 法の要素について、人が合意した仕様分類と理由を残す（#240）"))
     ag.add_argument("id", help="要素の ID（human-knowledge/10-nlr.md の表）")
