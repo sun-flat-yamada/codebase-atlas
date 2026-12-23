@@ -8,6 +8,9 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- `docs/samples/`: selected knowledge from the evaluations on Chromium's mojo and RocksDB (AI items and human chapters), linked
+  from the READMEs, with the source commits, licenses and limits. `tests/test_samples.py` checks the notices, links and citations;
+  `tests/test_no_target_data.py` now rejects generated knowledge anywhere else in this repository.
 - `docs/investigation/guide.md`: a step-by-step procedure for the investigation workflow, from setup to using the results, with
   costs measured so far, the order that works when the code changes (#245), and what to do when a run stops.
   `tests/test_guide.py` checks its commands and links.
