@@ -321,6 +321,7 @@ class TwoStageInitTest(RunnerCase):
 
     def test_start_exports_the_snapshot(self):
         # 構成ビューやコードグラフは、走行の最初に断面の写しから作る。sync の直後にも無ければならない
+        self.init()
         self.finish_setup_and_plan()
         shutil.rmtree(atlas_run.state_path(self.repo).parent / "atlas-work", ignore_errors=True)
         self.assertEqual(self.r("start", "explore")[0], 0)
