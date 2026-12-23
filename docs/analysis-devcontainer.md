@@ -142,8 +142,9 @@ python3 codebase-atlas/tool/tools/atlas_run.py status                           
 
 本線 `atlas/my-system` は解析対象のリポジトリのブランチです。チームの既定のブランチへは、チームの PR で入れます。
 
-以降の進め方は [how-it-works.md](how-it-works.md) と同じです。仕様リポジトリは
-`/workspaces/work/target-spec`（PC では `ATLAS_WORK` の中の `target-spec`）にあります。
+以降の進め方は [investigation/guide.md](investigation/guide.md) の手順 4 からです。
+（上の 3 で始めた仕様生成の進め方は [how-it-works.md](how-it-works.md)。仕様リポジトリは
+`/workspaces/work/target-spec`、PC では `ATLAS_WORK` の中の `target-spec` にあります。）
 
 ### 4-1. ビルドの仕組みと構成を確定する
 
