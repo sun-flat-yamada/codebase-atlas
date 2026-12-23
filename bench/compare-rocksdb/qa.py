@@ -43,7 +43,7 @@ def ask(cond: Path, batch: list[dict], n: int, model: str) -> dict:
     if allowed:
         argv += ["--allowedTools", ",".join(allowed)]
     t = time.time()
-    r = subprocess.run(argv, input=PROMPT.format(how=how, questions=qs), capture_output=True, text=True, cwd=cond)
+    r = subprocess.run(argv, input=PROMPT.format(how=how, questions=qs), capture_output=True, text=True, encoding="utf-8", cwd=cond)
     row = {"cond": cond.name, "batch": n, "ids": [q["id"] for q in batch], "seconds": round(time.time() - t, 1)}
     try:
         out = json.loads(r.stdout)
@@ -72,7 +72,7 @@ def main() -> int:
         done = {(r["cond"], r["batch"]) for r in map(json.loads, a.out.open(encoding="utf-8")) if r.get("answers")}
     conds = [c for c in sorted(a.conds.iterdir()) if c.is_dir() and (not a.only or c.name in a.only.split(","))]
     todo = [(c, b, n) for n, b in enumerate(batches) for c in conds if (c.name, n) not in done]
-    with ThreadPoolExecutor(a.jobs) as ex, a.out.open("a", encoding="utf-8") as f:
+    with ThreadPoolExecutor(a.jobs) as ex, a.out.open("a", encoding="utf-8", newline="\n") as f:
         for row in ex.map(lambda t: ask(*t, a.model), todo):
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             f.flush()

@@ -58,7 +58,7 @@ def run(a) -> int:
                 body.append(f"[{lab}] {ans[q['id']][c].strip() or '（空）'}")
         argv = ["claude", "-p", "--model", a.model, "--output-format", "json", "--setting-sources", ""]
         argv += ["--strict-mcp-config", "--tools", ""]
-        r = subprocess.run(argv, input=PROMPT.format(body="\n".join(body)), capture_output=True, text=True)
+        r = subprocess.run(argv, input=PROMPT.format(body="\n".join(body)), capture_output=True, text=True, encoding="utf-8")
         out = json.loads(r.stdout)
         rows = json.loads(re.search(r"\[\s*\{.*\}\s*\]", out["result"], re.S).group(0))
         cost = (out.get("total_cost_usd") or 0) / max(1, len(rows))
@@ -72,7 +72,7 @@ def run(a) -> int:
         ]  # fmt: skip
 
     chunks = [need[i : i + 5] for i in range(0, len(need), 5)]
-    with ThreadPoolExecutor(a.jobs) as ex, a.grades.open("a", encoding="utf-8") as f:
+    with ThreadPoolExecutor(a.jobs) as ex, a.grades.open("a", encoding="utf-8", newline="\n") as f:
         for rows in ex.map(one, chunks):
             f.writelines(json.dumps(x, ensure_ascii=False) + "\n" for x in rows)
             f.flush()
@@ -111,7 +111,7 @@ def report(a) -> int:
     out["agreement"] = {"pairs": len(pairs), "same_grade": same}
     text = json.dumps(out, ensure_ascii=False, indent=1)
     if a.json:
-        a.json.write_text(text + "\n", encoding="utf-8")
+        a.json.write_text(text + "\n", encoding="utf-8", newline="\n")
     print(text)
     return 0
 
