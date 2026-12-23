@@ -20,7 +20,7 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
   sync          解析対象の新しいコードを、元のブランチから調査の本線へ取り込む
   start         本線から解析用ブランチを切って走行を始める（setup・plan・explore・update・audit）
   survey        初期化 1 段目: ビルドの仕組みと構成の候補を調べ（scan）、人の回答で確定する（confirm。#12）
-  approve-plan  初期化 2 段目: 人が調査計画（01-plan/plan.md）を承認した記録を書く
+  approve-plan  初期化 2 段目: 人が調査計画（01-plan/plan/model.json）を承認した記録を書く
   milestone     ゲートに合格した分を、解析用ブランチから本線へマージコミットで取り込む（走行は続く）
   finish        走行を終えて本線へ取り込む
   abandon       走行を取りやめる（ブランチは残す）
@@ -936,6 +936,7 @@ def begin_run(repo: Path, cfg: dict[str, str], kind: str, model: str) -> str:
     git(repo, "commit", "-q", "-m", f"atlas: start {branch}")
     state["runs"][branch] = {"status": "active", "kind": kind, "started_at": record["started_at"], "milestones": 0}
     save_state(repo, state)
+    source_export(repo, commit)  # 走行で読む断面の写し。構成ビューやコードグラフを作り直す前に要る
     print(f"started {branch}")
     return branch
 
