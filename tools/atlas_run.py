@@ -86,6 +86,7 @@ import atlas_c4  # noqa: E402
 import atlas_campaign  # noqa: E402
 import atlas_ci  # noqa: E402
 import atlas_deliver  # noqa: E402
+import atlas_digest  # noqa: E402
 import atlas_gaps  # noqa: E402
 import atlas_graph  # noqa: E402
 import atlas_human  # noqa: E402
@@ -146,7 +147,7 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHARD_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 DEFAULT_MAINLINE_PATHS = "review/ queue/ tool/"  # codebase-atlas/ からの相対
 # 確認状態から作る投影。確認の記録（review/status.review.jsonl）と同じコミットでなら本線に直接積める（#113・#117）
-REVIEW_PROJECTIONS = ("human-knowledge/", "ai-knowledge/skills/")
+REVIEW_PROJECTIONS = ("human-knowledge/", "ai-knowledge/skills/", "ai-knowledge/digest/")
 DEFAULT_ALLOWED_TOOLS = "Read Grep Glob"
 MERGE_MESSAGE_RE = re.compile(r"^atlas: ((milestone|finish) run/[a-z0-9-]+/|sync )")
 UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
@@ -694,7 +695,8 @@ def projection_problems_at(repo: Path, cfg: dict[str, str], sha: str) -> list[st
             write_blobs(repo.parent, atlas_entries(repo.parent, sha), tree)
             # 設定もそのコミットのもので（Skills を後から有効にしても、前のコミットを不合格にしない）
             then = load_config(tree / ATLAS_DIR)
-            found = human_problems(tree / ATLAS_DIR) + skills_problems(tree / ATLAS_DIR, then)
+            root = tree / ATLAS_DIR
+            found = human_problems(root) + skills_problems(root, then) + digest_problems(root)
         finally:
             git(repo, "worktree", "remove", "--force", str(tree), check=False)
     return [f"{sha[:7]} 本線の投影: {x}" for x in found]
@@ -1471,6 +1473,10 @@ def merge_into_mainline(repo: Path, cfg: dict[str, str], branch: str, what: str)
         git(repo, "merge", "--abort", check=False)
         git(repo, "switch", "-q", branch)
         raise InputError(f"本線へ取り込めませんでした（衝突）: {proc.stdout.strip()} {proc.stderr.strip()}")
+    if digest_problems(repo):  # 衝突しない併合でも、本線で否認された項目の事実が、走行で作った一覧に残りうる（#253）
+        write_digest(repo)
+        git(repo, "add", "-A", "--", atlas_digest.DIGEST_DIR)
+        git(repo, "commit", "-q", "--amend", "--no-edit")
 
 
 def settle_projections(repo: Path) -> bool:
@@ -1484,6 +1490,8 @@ def settle_projections(repo: Path) -> bool:
     if any(x.startswith(atlas_human.NOTES_DIR) for x in conflicts):  # 人が書いたメモは作り直せない
         return False
     write_review_states(repo)
+    if digest_on_disk(repo):
+        write_digest(repo)
     git(repo, "add", "-A", "--", ".")
     git(repo, "commit", "-q", "--no-edit")
     return True
@@ -1741,12 +1749,13 @@ def scope_lines(repo: Path) -> list[str]:
     return lines
 
 
-def render_ai_entry(repo: Path) -> str:
+def render_ai_entry(repo: Path, digest: dict[str, str] | None = None) -> str:
     """ai-knowledge/AGENTS.md（束の入口）。目次と使い方だけを書き、項目の中身は写さない（G-AIK-SIZE）。"""
     ledger = read_ledger(repo)
     commits = sorted({f.get("source_commit", "")[:12] for f in ledger} - {""})
     items = [front_matter(p.read_text(encoding="utf-8"))[0] for p in (repo / "ai-knowledge" / "items").glob("*/*.md")]
     parts = Counter(p.parent.name for p in (repo / "ai-knowledge" / "items").glob("*/*.md"))
+    item_bytes = sum(p.stat().st_size for p in (repo / "ai-knowledge" / "items").glob("*/*.md"))
     lines = [
         "# AI 用ナレッジの入口（codebase-atlas。atlas_run.py が作る。手で直さない）",
         "",
@@ -1757,6 +1766,7 @@ def render_ai_entry(repo: Path) -> str:
         f"- 項目: {sum(parts.values())}。一覧は index.json（id・種類・表題・調べたファイル・構成・パス）。"
         "本体は items/<区画>/ にある。",
         "- コードのファイルから探すときは index.json の source_files を、言葉で探すときは title を引く。",
+        *atlas_digest.entry_lines(rendered_digest(repo, set()) if digest is None else digest, item_bytes),
         *scope_lines(repo),
         *(
             [
@@ -1809,7 +1819,9 @@ def render_ai_entry(repo: Path) -> str:
 def rebuild_index(repo: Path) -> None:
     """ai-knowledge/index.json と入口（AGENTS.md）を、置いてある項目から決定的に作る。"""
     ai_root = repo / "ai-knowledge"
-    (ai_root / "AGENTS.md").write_text(render_ai_entry(repo), encoding="utf-8", newline="\n")
+    pages = rendered_digest(repo, set())  # 入口には、確認状態で外す前の大きさを書く
+    write_digest(repo, pages)
+    (ai_root / "AGENTS.md").write_text(render_ai_entry(repo, pages), encoding="utf-8", newline="\n")
     index = []
     applies_of = {i["path"]: i.get("applies", "") for i in read_items(repo)}
     for p in sorted(ai_root.rglob("*")):
@@ -1817,6 +1829,8 @@ def rebuild_index(repo: Path) -> None:
             continue
         if p.relative_to(repo).as_posix().startswith(atlas_skills.SKILLS_DIR + "/"):
             continue  # Skills は項目からの投影で、一覧には入れない
+        if p.relative_to(repo).as_posix().startswith(atlas_digest.DIGEST_DIR + "/"):
+            continue  # 確認状態で変わる投影。入れると、確認を記録するたびに一覧も変わる
         entry: dict[str, object] = {"path": p.relative_to(ai_root).as_posix(), "sha256": sha256_file(p)}
         if p.suffix == ".md":
             meta, _ = front_matter(p.read_text(encoding="utf-8"))
@@ -1836,6 +1850,50 @@ def rebuild_index(repo: Path) -> None:
         index.append(entry)
     write_json(ai_root / "index.json", index)
     write_skills(repo)
+
+
+# ---- 全体を見るための短い一覧（#253） ---------------------------------------------------------------
+
+
+def rendered_digest(repo: Path, withheld: set[str] | None = None) -> dict[str, str]:
+    if withheld is None:
+        withheld = set(withheld_in(rendered_review_states(repo)[REVIEW_STATES_JSON]) or [])
+    return atlas_digest.render(with_applies(repo, read_ledger(repo)), read_items(repo), withheld)
+
+
+def digest_on_disk(repo: Path) -> dict[str, str]:
+    root = repo / atlas_digest.DIGEST_DIR
+    return {p.relative_to(repo).as_posix(): p.read_text(encoding="utf-8") for p in sorted(root.glob("*.md"))}
+
+
+def withheld_in(states: str | None) -> list[str] | None:
+    """確認状態の表示にある、否認された項目。読めない（併合の衝突の印がある）ときは None。"""
+    try:
+        return json.loads(states).get("withheld", []) if states else []
+    except json.JSONDecodeError:
+        return None
+
+
+def write_digest(repo: Path, unfiltered: dict[str, str] | None = None) -> None:
+    """台帳・項目・確認状態から digest/ を作り直す。否認が無ければ、作ってある unfiltered をそのまま使う。"""
+    withheld = set(withheld_in(rendered_review_states(repo)[REVIEW_STATES_JSON]) or [])
+    pages = unfiltered if unfiltered is not None and not withheld else rendered_digest(repo, withheld)
+    shutil.rmtree(repo / atlas_digest.DIGEST_DIR, ignore_errors=True)
+    write_files(repo, pages)
+
+
+def digest_problems(repo: Path) -> list[str]:
+    """G-DIGEST: 置いてある一覧が、台帳・項目・確認状態から作ったものと合うこと（古い版で作った、無い束は止めない）。"""
+    have = digest_on_disk(repo)
+    if not have:
+        return []
+    want = rendered_digest(repo)
+    differ = sorted(k for k in have.keys() | want.keys() if have.get(k) != want.get(k))
+    if not differ:
+        return []
+    return [
+        f"digest/ が台帳・確認状態と合いません（{len(differ)} 件。例: {differ[0]}。human render で作り直す。G-DIGEST）"
+    ]
 
 
 # ---- Agent Skills（#117・D25） --------------------------------------------------------------------
@@ -1986,6 +2044,7 @@ def read_items(repo: Path) -> list[dict]:
                 "derived_from": as_list(meta.get("derived-from")),
                 "units": as_list(meta.get("units")),
                 "path": path.relative_to(repo).as_posix(),
+                "verified": GP16_FALSE not in text.partition("\n---\n")[0],
                 "source_paths": as_list(meta.get("source-paths")),
                 "sha256": atlas_unit.sha256_text(text),
             }
@@ -2870,11 +2929,15 @@ def rendered_review_states(repo: Path) -> dict[str, str]:
 
 
 def write_review_states(repo: Path) -> None:
+    before = read_if_file(repo / REVIEW_STATES_JSON)
     for rel, text in rendered_review_states(repo).items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text, encoding="utf-8", newline="\n")
     write_campaigns(repo)  # キャンペーンの進み具合も台帳から作る（#116）
     write_skills(repo)  # 確認状態が変わると Skills の表（否認を外す）も変わる
+    was, now = withheld_in(before), withheld_in(read_if_file(repo / REVIEW_STATES_JSON))
+    if was != now and (was or digest_on_disk(repo)):  # 全部を否認して空になった一覧も、否認が解けたら戻す
+        write_digest(repo)  # 否認した項目の事実を一覧から外す（#253）
     rebuild_human(repo)  # 人間用の章は確認状態の印を持つ（#113）
 
 
@@ -5109,6 +5172,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
             mark_verified(own)
         if base == repo:  # 区画では共有の投影を書かない（shard merge の組み立てで作り直す。#34）
             rebuild_human(repo)  # 人間用の「未検証」の印を外す（投影は台帳と単位の記録から決まる）
+            if digest_on_disk(repo):
+                write_digest(repo)  # 全体を見る一覧の「独立検証の前」の印も外す（#253）
     if status in ("verified", "rejected"):
         # すぐコミットする。残しておくと、次の ask が失敗して書きかけを捨てるときに一緒に消える（#34 S0）
         commit_unit(repo, branch, f"atlas: verify {unit} {status}")
@@ -6691,6 +6756,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str, notes: list[str] 
     problems += ops_problems(repo)  # 人・運用由来の根拠の形と、食い違いを判断待ちに積んだか（#119）
     problems += human_problems(repo)  # 人間用は台帳からの投影で、AI 用と一致する（#42・G-AIK-COVER）
     problems += review_problems(repo, cfg)  # 確認の台帳は追記だけで、表示と合う（#25・#38）
+    problems += digest_problems(repo)  # 全体を見る一覧は、台帳と確認状態からの投影（#253）
     problems += skills_problems(repo, cfg)  # Skills は項目からの投影で、形と大きさの上限に収まる（#117）
     done = layer == "finish" and run.get("kind") in ("explore", "update", "audit")
     problems += analysis_problems(repo, cfg, read_ledger(repo), done)  # 分析は台帳の事実だけを根拠にする（#240）
