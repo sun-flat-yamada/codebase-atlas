@@ -623,6 +623,126 @@ class GateTest(GateCase):
         self.assertIn("pending mod/net\tgenerate", out)
         self.assertIn("根拠のコードが変わった事実が", err)
 
+    def drop_unit(self, spec: Path) -> tuple[int, str, str]:
+        """計画の走行で単位を計画から消し、ADR を書いて finish する（#247）。"""
+        self.assertEqual(self.r("start", "plan")[0], 0)
+        spec.unlink()
+        self.write_plan()
+        self.assertIn("分母から unit:mod/net が減りました", self.r("finish")[2] + self.approve())
+        decisions = self.repo / atlas_run.DECISIONS_FILE
+        adr = "\n## ADR-1: ファイルが無くなった\n\n- **分母から外す**: unit:mod/net\n"
+        decisions.write_text(decisions.read_text("utf-8") + adr, encoding="utf-8")
+        self.commit_all("adr")
+        return self.r("finish")
+
+    def approve(self) -> str:
+        self.assertEqual(self.r("approve-plan", "--by", "reviewer")[0], 0)
+        return self.r("finish")[2]
+
+    def remove_source(self) -> None:
+        sh(self.source, "git", "switch", "-q", "main")
+        sh(self.source, "git", "rm", "-q", "src/net.c")
+        sh(self.source, "git", "commit", "-q", "-m", "rm")
+        sh(self.source, "git", "switch", "-q", "atlas/legacy")
+        self.assertEqual(run("sync", "--repo", str(self.repo))[0], 0)
+
+    def test_facts_of_a_dropped_unit_are_retired_at_start(self):
+        """ファイルが消えて計画から無くなった単位の事実と項目は、次のナレッジを作る走行の最初に外れる（#247）。"""
+        spec = self.shift_lines()
+        definition = spec.read_text("utf-8")
+        [fact] = atlas_run.read_ledger(self.repo)
+        self.remove_source()
+        rc, _, err = self.drop_unit(spec)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("計画から無くなった単位の事実が残っています: mod/net", err)
+        self.assertNotIn("根拠のコードが変わった事実が", err)
+        rc, out, err = self.r("start", "update")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("計画から無くなった単位の事実を外しました: mod/net（事実 1 件・項目 1 件）", out)
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
+        self.assertEqual(atlas_run.read_ledger(self.repo), [])
+        self.assertEqual(list((self.repo / "ai-knowledge" / "items").glob("*/*.md")), [])
+        self.assertNotIn(fact["claim"], "".join(atlas_run.human_on_disk(self.repo).values()))
+        record = json.loads(next(self.repo.glob("runs/update-*/retired.json")).read_text("utf-8"))
+        self.assertEqual(record["units"], [{"unit": "mod/net", "facts": [fact["id"]]}])
+        rc, _, err = self.r("finish")
+        self.assertEqual(rc, 0, err)
+        # ファイルと単位が元に戻ったら、入力が前と同じでも作り直す（事実は台帳に無い）
+        self.team_commit("src/net.c", NET_C)
+        os.environ["ATLAS_TODAY"] = "20261221"
+        self.assertEqual(self.r("start", "plan")[0], 0)
+        self.commit("01-plan/units/mod__net.json", definition)
+        self.write_plan()
+        self.assertEqual(self.approve(), "")
+        self.assertEqual(self.r("start", "update")[0], 0)
+        self.assertIn("未消化の単位: mod/net", self.r("gate", "finish")[1])
+        self.assertNotIn("skip", self.ask(spec)[1])
+        self.assertEqual(self.r("verify", "--unit-file", str(spec))[0], 0)
+        rc, _, err = self.r("finish")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(atlas_run.read_ledger(self.repo)), 1)
+
+    def test_only_the_dropped_unit_is_retired(self):
+        """残る単位の事実・項目・章はそのまま。定義のファイル名を人が変えた単位も外れる（#247）。"""
+        self.commit(atlas_run.PRESENCE_FILE, json.dumps({"files": {}, "unknown": {}}))
+        self.assertEqual(self.r("finish")[0], 0)
+        self.assertEqual(self.r("start", "plan")[0], 0)
+        units = self.repo / "01-plan" / "units"
+        self.commit("01-plan/units/network.json", self.spec().read_text("utf-8"))
+        self.commit("01-plan/units/mod__keep.json", self.spec("mod/keep").read_text("utf-8"))
+        self.write_plan()
+        self.assertEqual(self.approve(), "")
+        self.assertEqual(self.r("start", "explore")[0], 0)
+        for name in ("network", "mod__keep"):
+            path = units / f"{name}.json"
+            self.assertEqual(self.ask(path)[0], 0)
+            self.assertEqual(self.r("verify", "--unit-file", str(path))[0], 0)
+        facts = {f["unit"]: f for f in atlas_run.read_ledger(self.repo)}
+        items = {i["derived_from"][0]: i["path"] for i in atlas_run.read_items(self.repo)}
+        gone, keep = facts["mod/net"]["id"], facts["mod/keep"]
+        self.commit("human-knowledge/notes/memo.md", f"[[{gone}]]\n")
+        self.assertEqual(self.r("finish")[0], 0)
+        os.environ["ATLAS_TODAY"] = "20261220"
+        rc, _, err = self.drop_unit(units / "network.json")
+        self.assertEqual(rc, 0, err)
+        with unittest.mock.patch.object(atlas_run, "rebuild_index", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self.r("start", "explore")
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
+        self.assertEqual(self.branch(), "atlas/legacy")
+        rc, _, err = self.r("start", "explore")
+        self.assertEqual(rc, 0, err)
+        self.assertIn(f"notes/memo.md:1: [[{gone}]]", err)
+        self.assertEqual(atlas_run.read_ledger(self.repo), [keep])
+        self.assertEqual([i["path"] for i in atlas_run.read_items(self.repo)], [items[keep["id"]]])
+        self.assertIn(keep["claim"], "".join(atlas_run.human_on_disk(self.repo).values()))
+        self.commit("human-knowledge/notes/memo.md", "memo\n")
+        rc, _, err = self.r("finish")
+        self.assertEqual(rc, 0, err)
+
+    def test_records_before_a_retirement_do_not_count(self):
+        def rec(unit: str, at: str, run: str) -> dict:
+            return {"unit": unit, "at": at, "run": run}
+
+        retired = {"a": ("2026-12-20T00:00:05+00:00", "update-2")}
+        keep = [
+            rec("a", "2026-12-20T00:00:05+00:00", "update-2"),  # 同じ秒でも、外した走行の記録は後のもの
+            rec("a", "2026-12-20T00:00:05+00:00", ""),  # 区画の記録は、いまの走行のもの
+            rec("a", "2026-12-20T00:00:06+00:00", "update-3"),
+            rec("b", "", "explore-1"),
+        ]
+        drop = [rec("a", "2026-12-20T00:00:05+00:00", "explore-1"), rec("a", "2026-12-20T00:00:04+00:00", "update-2")]
+        self.assertEqual(atlas_run.after_retirement([*drop, *keep], retired), keep)
+
+    def test_facts_of_a_unit_never_planned_are_kept(self):
+        """計画に入ったことの無い単位の事実は、外すと決めた人がいないので残す（#247）。"""
+        self.shift_lines()
+        ledger = self.repo / "facts" / "ledger.jsonl"
+        [fact] = atlas_run.read_ledger(self.repo)
+        self.assertEqual(atlas_run.dropped_units(self.repo), [])
+        ledger.write_text(atlas_run.dumps_line({**fact, "unit": "by/hand"}) + "\n", encoding="utf-8")
+        self.assertEqual(atlas_run.dropped_units(self.repo), [])
+
     def test_worklist_lists_only_units_whose_evidence_changed(self):
         """差分更新の作業リスト（#112）: 根拠に関係の無い変更では空、根拠の行の変更ではその単位だけが出る。"""
         spec = self.plan_with_unit()

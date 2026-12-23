@@ -940,6 +940,15 @@ def begin_run(repo: Path, cfg: dict[str, str], kind: str, model: str) -> str:
     state["runs"][branch] = {"status": "active", "kind": kind, "started_at": record["started_at"], "milestones": 0}
     save_state(repo, state)
     source_export(repo, commit)  # 走行で読む断面の写し。構成ビューやコードグラフを作り直す前に要る
+    if kind in ("explore", "update", "audit"):
+        try:
+            retire_units(repo, branch)
+        except BaseException:  # 外しかけの台帳を残さない。走行を取りやめ、直してから start をやり直せるようにする
+            discard_partial(repo)
+            git(repo, "switch", "-q", mainline(cfg))
+            state["runs"][branch].update(status="abandoned", abandoned_at=now_iso(), reason="retire failed")
+            save_state(repo, state)
+            raise
     print(f"started {branch}")
     return branch
 
@@ -3709,7 +3718,95 @@ def require_source_untouched(repo: Path) -> None:
 
 def all_unit_records(repo: Path, unit: str) -> list[dict]:
     """これまでの走行すべてと、いまの区画の記録から、ある単位の記録を集める（記録した時刻の順）。"""
-    return [r for r in all_records(repo) if r.get("unit") == unit]
+    return after_retirement([r for r in all_records(repo) if r.get("unit") == unit], retirements(repo))
+
+
+RETIRED_FILE = "retired.json"  # runs/<走行>/ に置く、計画から無くなって成果を外した単位の記録（#247）
+
+
+def retirements(repo: Path) -> dict[str, tuple[str, str]]:
+    """単位 → 最後に成果を外した（時刻, 走行）。"""
+    out: dict[str, tuple[str, str]] = {}
+    for path in repo.glob(f"runs/*/{RETIRED_FILE}"):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for u in data["units"]:
+            out[u["unit"]] = max(out.get(u["unit"], ("", "")), (data["at"], path.parent.name))
+    return out
+
+
+def after_retirement(records: list[dict], retired: dict[str, tuple[str, str]]) -> list[dict]:
+    """成果を外す前の記録を除く。計画に戻った単位は、事実が台帳に無いので、前の記録で「終わった」とみなさない。"""
+    out = []
+    for r in records:
+        if r.get("unit") not in retired:
+            out.append(r)
+            continue
+        at, run = retired[r["unit"]]
+        made = str(r.get("at", ""))
+        if made > at or (
+            made == at and r.get("run") in ("", run)
+        ):  # 外すのは走行の最初なので、その走行の記録は後のもの
+            out.append(r)
+    return out
+
+
+def dropped_units(repo: Path) -> list[str]:
+    """台帳に事実があり、前は計画にあったのに、いまの計画に無い単位（#247）。
+
+    一度も計画に入っていない単位（手で定義を渡したもの）は、外すと決めた人がいないので数えない。
+    """
+    gone = {str(f.get("unit", "")) for f in read_ledger(repo)} - set(planned_units(repo)) - {""}
+    if not gone:
+        return []
+    # 完了した走行の分母には単位の名前がある（定義のファイル名は人が変えられる）。分母に入れない、名前の分母から
+    # 作った単位と、完了していない走行の計画は、定義のファイル名の履歴で見る
+    planned: set[str] = set()
+    for path in repo.glob(f"runs/*/{DENOMINATOR_FILE}"):
+        planned |= set(json.loads(path.read_text(encoding="utf-8")).get("units", []))
+    if gone <= planned:
+        return sorted(gone)
+    names = git(repo, "log", "--format=", "--name-only", "-z", "HEAD", "--", atlas_plan.UNITS_DIR).split("\0")
+    ever = {Path(n.strip()).stem for n in names if n.strip().endswith(".json")}
+    return sorted(u for u in gone if u in planned or atlas_unit.slug(u) in ever)
+
+
+def retire_units(repo: Path, branch: str) -> None:
+    """計画から無くなった単位の事実と項目を外し、走行に記録してコミットする（#247）。
+
+    台帳の事実は同じ単位を作り直したときにだけ入れ替わるので、外さないと古い根拠が残り、完了できない。計画から外す
+    決定は計画の承認で済んでいる。減ったことの ADR は G-HOLD-ADR が求める（名前の分母から作った単位は、名前で見る）。
+    """
+    units = dropped_units(repo)
+    if not units:
+        return
+    ledger = read_ledger(repo)
+    gone = {f["id"] for f in ledger if f.get("unit") in units}
+    text = "".join(dumps_line(f) + "\n" for f in ledger if f["id"] not in gone)
+    (repo / "facts" / "ledger.jsonl").write_text(text, encoding="utf-8", newline="\n")
+    kept = {f["id"] for f in ledger if f["id"] not in gone} | {str(r.get("id", "")) for r in read_ops(repo)[0]}
+    removed = [i for i in read_items(repo) if i["derived_from"] and not set(i["derived_from"]) & kept]
+    for item in removed:
+        (repo / item["path"]).unlink()
+    record = {
+        "at": now_iso(),
+        "units": [{"unit": u, "facts": [f["id"] for f in ledger if f.get("unit") == u]} for u in units],
+        "items": sorted(i["id"] for i in removed),
+    }
+    write_json(repo / "runs" / run_id(branch) / RETIRED_FILE, record)
+    if len(gone) == len(ledger):  # 事実が 1 件も残らないときは、章を作り直す処理が前の章を消さない
+        for rel in human_on_disk(repo):
+            (repo / rel).unlink()
+    rebuild_index(repo)
+    write_review_states(repo)
+    commit_unit(repo, branch, f"atlas: retire {len(units)} unit(s) no longer in the plan")
+    print(f"計画から無くなった単位の事実を外しました: {named(units)}（事実 {len(gone)} 件・項目 {len(removed)} 件）")
+    broken = [p for p in check_ids(repo) if any(x in p for x in gone | set(record["items"]))]
+    for problem in broken:  # 人の書いた文書は直さない。完了で止まる前に知らせる
+        print(f"note: 外した事実か項目を引いている所があります（直す）: {problem}", file=sys.stderr)
+
+
+def named(units: list[str]) -> str:
+    return ", ".join(units[:5]) + (f" ほか {len(units) - 5} 件" if len(units) > 5 else "")
 
 
 def all_records(repo: Path) -> list[dict]:
@@ -4557,7 +4654,7 @@ class UnitProgress:
         self.snapshot = run_snapshot(repo, run_branch(branch))
         self.impact = impact_units(repo)
         self.records: dict[str, list[dict]] = {}
-        for r in all_records(repo):
+        for r in after_retirement(all_records(repo), retirements(repo)):
             self.records.setdefault(str(r.get("unit", "")), []).append(r)
         self.specs: dict[str, dict] = {}
         for path in sorted((repo / atlas_plan.UNITS_DIR).glob("*.json")):
@@ -6567,6 +6664,14 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str, notes: list[str] 
                 )
             elif changed:
                 problems.append(f"根拠の中身が変わりました（作り直す）: {where}")
+    dropped = dropped_units(repo)
+    if dropped and notes is not None:
+        notes.append(
+            f"計画から無くなった単位の事実が残っています: {named(dropped)}"
+            "（ナレッジを作る走行の start で外す。いまの走行がそれなら、abandon して始め直す）"
+        )
+    skip = set(waiting)
+    waiting -= {f["id"] for f in facts if f.get("unit") in dropped}
     if waiting and notes is not None:
         shown = ", ".join(sorted(waiting)[:5]) + (" ほか" if len(waiting) > 5 else "")
         notes.append(
@@ -6575,7 +6680,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str, notes: list[str] 
             "ナレッジを作る走行（update など）は、作り直すまで finish できない）"
         )
     # 構成で変わる根拠には presence（G-PRESENCE。#140）。作り直しを待つ事実の行番号は前の断面のもの
-    problems += presence_problems(repo, [f for f in facts if f["id"] not in waiting])
+    problems += presence_problems(repo, [f for f in facts if f["id"] not in skip])
     for view in sorted(missing_views):  # 根拠の捏造とは分けて知らせる（機械を変えたら作り直せばよい）
         problems.append(
             f"構成ビュー {view} がこの機械にありません（構成ビューを作るか、{PRESENCE_FILE} をコミットしてから"
