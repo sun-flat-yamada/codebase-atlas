@@ -12,7 +12,7 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   fixed beforehand: `docs/evaluations/2026-12-23-three-way-rocksdb.md`, `bench/compare-rocksdb/` (#251). What it led to:
   - `atlas_run.py usage --graph <graph.json>` lists, without an LLM, where the names defined in the covered files are used across
     the whole snapshot (`ai-knowledge/usage/`). `finish` stops when the list belongs to another snapshot (`G-USAGE`).
-  - The guide makes the second round over code no fact cites (`plan gaps`) a standard step.
+  - The guide tells when the second round over code no fact cites (`plan gaps`) pays off, with its measured cost and effect.
   - New installs ask the generator to record the reason when a comment gives one (`01-plan/rules/conventions.md`; effect not measured).
     Older installs keep their file; editing it regenerates every unit.
   - The duplicate-ADR message names the next free number.

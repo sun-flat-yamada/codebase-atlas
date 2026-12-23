@@ -83,6 +83,7 @@ flowchart TB
 |---|---|---:|---:|---:|---|
 | mimalloc（C） | `src/`・`include/` | 78 | 1,105 | $38.3（道具を直しながらの作り直しを含む） | [S0](../evaluations/2026-12-21-s0-mimalloc.md) |
 | RocksDB（C++） | 39 ファイル・約 3.0 万行 | 67 | 1,411 | $37.7（作り直しを含む） | [S0](../evaluations/2026-12-22-s0-rocksdb.md) |
+| RocksDB の読み取り（C++。分析 3 章を含む） | 21 ファイル・約 1.3 万行 | 23 | 399 | $7.5 | [3 手法の比較](../evaluations/2026-12-23-three-way-rocksdb.md) |
 | Chromium の mojo（C++） | 103 ファイル・約 2.9 万行 | 134 | 2,031 | $23.3 | [S1](../evaluations/2026-12-22-s1-mojo.md) |
 | 同じ mojo への追加（仕組み 10・調べ残し 11） | — | 21 | 411 | $6.4 | [追加の調査](../evaluations/2026-12-22-s1-mojo-mechanisms.md) |
 | 同じ mojo の分析 3 章 | 事実 2,031 件 | — | — | 約 $3.5 | [分析](../designs/analysis-lenses.md#試した結果2026-12-22) |
@@ -344,26 +345,7 @@ atlas verify --unit-file codebase-atlas/01-plan/units/<定義>.json
 
 > 大きな調査では、区切りのよい所で `atlas milestone` を実行すると、終わった分だけを先に本線へ取り込めます。
 
-### 6-1. 調べ残しを埋める（標準の手順）
-
-1 周目が終わっても、**どの事実も触れていないコードが残ります**。RocksDB の読み取りの 21 ファイルでは、1 周目の事実が触れたのは
-コードの 61% で、質問に答えられなかった所の多くは残りの 39% の中にありました
-（[3 つの手法の比較](../evaluations/2026-12-23-three-way-rocksdb.md)）。`units gaps` に範囲が並んだら、調べ残しだけの単位を足して、もう 1 周します。
-
-```bash
-atlas units gaps                                     # どの事実も触れていない所。何も並ばなければ、この手順は要らない
-atlas analyze all --graph $G && atlas finish         # 1 周目を閉じる（手順 7・8）
-atlas start plan && atlas plan gaps && atlas plan render --graph $G && atlas human render
-git add codebase-atlas && git commit -m "plan: 調べ残しを足す"
-atlas approve-plan --by user:<承認した人> && atlas finish
-atlas start explore
-ONLY='^gap/' TARGET=$PWD OUT=$W/log BUDGET=5 bash $ATLAS/bench/s0-rocksdb/run_units.sh
-```
-
-2 周目が終わったら、手順 6-2・7・8 に進みます。材料の事実が増えるので、分析はもう一度作り直されます（この例では 1 回 約 1.5 ドル）。
-残してよいのは、定型の代入や記録の出力など、述べる価値の無い所だけです。残した範囲は `finish` が `facts/gaps.json` に書きます。
-
-### 6-2. 使われている所の一覧を作る
+### 使われている所の一覧を作る
 
 項目は「そのファイルが何をするか」を述べます。**誰が呼ぶか・持つか・継承するか**は範囲の外にあることが多いので、別の一覧にします。
 AI は呼ばないので、費用はかかりません。
@@ -413,7 +395,21 @@ git push origin atlas/<名前>      # 共有とバックアップ（成果には
 外したものに理由の記録があるか、分析がそろっているか、秘密情報が混ざっていないか、です。
 C・C++ では、どの構成でも通らない範囲も、調べるか、`decisions.md` に `never-built:<パス>` で外す理由を書くまで止まります。
 
-**`units gaps` に範囲が残っていたら**、手順 6-1 でもう 1 周します。
+**`units gaps` に大事なコードが出たら**、調べ残しだけの単位を足して、もう 1 周します。
+
+```bash
+atlas start plan && atlas plan gaps && atlas plan render --graph $G && atlas human render
+git add codebase-atlas && git commit -m "plan: 調べ残しを足す"
+atlas approve-plan --by user:<承認した人> && atlas finish
+atlas start explore
+ONLY='^gap/' TARGET=$PWD OUT=$W/log BUDGET=5 bash $ATLAS/bench/s0-rocksdb/run_units.sh
+atlas usage --graph $G && atlas analyze all --graph $G && atlas finish    # 材料の事実が増えたので、分析も新しくする
+```
+
+> **いつもやる必要はありません。** RocksDB の 21 ファイルで試すと、4.0 ドル（調査 2.2・分析の作り直し 1.8）で、事実が触れた
+> コードは 61% から 73% に増えましたが、理解を問う 30 問で良くなったのは 1 問だけでした
+> （[比較の結果](../evaluations/2026-12-23-three-way-rocksdb.md)）。一覧に**変えるつもりの所や、失敗の扱いが並んだとき**に行います。
+> 既定では 30 行以上続く所だけが出ます。短い関数の漏れは `atlas units gaps --min-lines 8` で見ます。
 
 ---
 
@@ -436,6 +432,10 @@ flowchart LR
 | 〔高影響: … 検証範囲: …〕 | 「すべて」「無い」などの言い切り。書いてある範囲の外では当てにしない |
 
 ### AI エージェントに使わせる
+
+> **ソースを読める AI への単発の質問なら、調査は要りません。** RocksDB の 40 問では、ソースだけで全問に答えられました
+> （[比較の結果](../evaluations/2026-12-23-three-way-rocksdb.md)）。このナレッジが向くのは、変える前に人が理解する、根拠つきで説明を残す、
+> 変更のときに要注意の所を知らせる、といった使い方です。
 
 ```bash
 atlas pointer                        # 解析対象の AGENTS.md・CLAUDE.md に貼る数行が出る
@@ -537,7 +537,7 @@ python3 $ATLAS/tools/atlas_run.py upgrade-tool .
 | `未消化の単位` | `run_units.sh` をもう一度 |
 | `…の分析がありません` | 手順 7。求めないなら、走行の中で `ATLAS_ANALYSIS` から外す |
 | `ADR の番号が重複しています` | `survey confirm` で候補を外すと、ADR が自動で足されている。メッセージの空き番号に直す |
-| `使われている所の一覧が、走行の断面と合いません` | `atlas usage --graph $G` で作り直す（手順 6-2） |
+| `使われている所の一覧が、走行の断面と合いません` | `atlas usage --graph $G` で作り直す（手順 6） |
 | `G-COVER`・`G-SURFACE`・`G-NEVER-BUILT` | 調べていないファイル・名前・範囲がある。単位を足すか、`00-setup/decisions.md` に外す理由を書く |
 | `finish` が、本線への直接のコミットを理由に止まる | 設定などを本線で変えた。設定は走行のブランチで変える |
 
