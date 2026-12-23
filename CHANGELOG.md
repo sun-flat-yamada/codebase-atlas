@@ -279,6 +279,8 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- `start explore`, `start update` and `start audit` remove the facts and items of units that left the approved plan, and record them in
+  `runs/<run>/retired.json` (#247). An update could not finish after an investigated file was deleted, renamed or split differently.
 - After `sync` moves lines, a plan run can finish before the affected units are regenerated, and a paused update run can `resume`
   (#245). Both used to stop on stale evidence, while `start update` asked for the plan first. Setup runs, plan runs and `resume`
   now only report facts carried over unchanged from the mainline whose cited code has moved; facts the run changed, and any `finish` or `milestone` of a run
