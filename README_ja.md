@@ -130,6 +130,18 @@ Kiro IDE を使う場合は、開く前に `legacy-order-system-spec/HOST-SETUP.
 | `--code-graph-tool <name>` | コードグラフの決定的な 2 つ目の数え方。`graphify`（既定）／`none` |
 | `--list-playbooks` ／ `--list-hosts` | 使える Playbook ／ AI ツールの一覧 |
 
+## もう 1 つの使い方: コードベースの調査・分析
+
+仕様書ではなく、いまのコードの**知識**（AI エージェント用と人間用）が欲しいときは、調査ワークフローを使います。
+事実ごとに根拠の `path:行` が付き、人間用にはユースケース・設計・想定しておくべき条件の分析の章も作ります。
+
+| | 仕様生成（上のクイックスタート） | 調査・分析 |
+|---|---|---|
+| 向いている目的 | 作り直しや保守の入力にする仕様書を作る | いまのコードを理解し、開発する AI と人に知識を渡す |
+| 入口 | `init.sh` | `tools/atlas_run.py init` |
+| 成果の置き場 | 隣にできる `<解析対象>-spec/` | 解析対象のリポジトリの中の `codebase-atlas/` |
+| 手順 | [docs/how-it-works.md](docs/how-it-works.md) | **[docs/investigation/guide.md](docs/investigation/guide.md)** |
+
 ## 作業の流れ
 
 ```
@@ -241,6 +253,7 @@ Playbook は、特定の技術について「何を数えれば全体を網羅�
 | 読みたいこと | ドキュメント |
 |---|---|
 | **使い方と仕組み**（何が起きるか・何が点検されるか・止まったときどうするか） | [docs/how-it-works.md](docs/how-it-works.md) |
+| **コードベースの調査・分析の実施手順**（準備から、結果を使うまで） | [docs/investigation/guide.md](docs/investigation/guide.md) |
 | 非エンジニア向けの説明 | [docs/overview-for-business.md](docs/overview-for-business.md) |
 | 設計の考え方・解こうとしている課題・成果物の例 | [docs/overview-for-engineers.md](docs/overview-for-engineers.md) |
 | 版ごとの変更 | [docs/release-notes.md](docs/release-notes.md) |

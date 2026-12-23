@@ -1,6 +1,7 @@
 # Proposal: コードベース調査を独立したワークフローにする
 
 **状態**: 方針は決定（2026-12-19）。置き場・入口・ゲートは実装済み（`tools/atlas_run.py`。下の各節に Issue 番号）
+**実施する手順**: [docs/investigation/guide.md](../investigation/guide.md)（この文書は設計と仕様）
 **関わる文書**: [knowledge-atlas-method.md](knowledge-atlas-method.md)（全体の方式）・[configuration-views.md](configuration-views.md)・[planned-exploration.md](planned-exploration.md)・[scale-and-autonomous-run.md](scale-and-autonomous-run.md)・[review-status-and-audit.md](review-status-and-audit.md)
 **追う Issue**: 決定事項 #12（D16）・ゲートの組み立て #37
 
@@ -158,7 +159,7 @@ Python 標準ライブラリだけで動く。解析対象のコードは読む�
 | `sync [--branch <ブランチ>]` | 解析対象の新しいコード（既定は `ATLAS_SOURCE_BRANCH`）を本線へマージする。差分更新の走行の前に |
 | `start setup\|plan\|explore\|update\|audit` | 本線から解析用ブランチを切る。最初のコミット（`runs/<走行>/run.json`）に断面・構成の lock・計画・道具の版・モデルを記録する。plan は構成の確定（`00-setup/configurations.lock.json`）の後、explore などは計画の承認の後でないと始めない |
 | `survey scan` / `survey confirm --by <人>` | 初期化 1 段目（`setup` の走行。#12）: 断面を読んでビルドの仕組みと構成の候補を根拠つきで書き、人の回答（`00-setup/configurations.answers.json`）から構成の一覧・lock・外した候補の ADR を書く。ビルドは走らせない（[configuration-views.md](configuration-views.md#セットアップ手順への組み込み)） |
-| `approve-plan --by <人>` | 初期化 2 段目: 人が `01-plan/plan.md` を承認した記録（`01-plan/plan-approval.json`。計画のハッシュつき）を書く。計画を書き換えると承認は外れる |
+| `approve-plan --by <人>` | 初期化 2 段目: 人が調査計画（`01-plan/plan/model.json`。資料は `01-plan/plan/overview.md`・`01-plan/work-plan.md`）を承認した記録（`01-plan/plan-approval.json`。計画のハッシュつき）を書く。計画を書き換えると承認は外れる |
 | `milestone` / `finish` | 調査用のゲート（`ATLAS_GATE_CMD`。#37）に合格したら、本線へマージコミットで取り込む。`finish` は種類ごとの成果（lock・計画の承認）もそろっていることを確かめる |
 | `check-mainline` | 本線に、解析用ブランチからのマージ・`sync` のマージ・`codebase-atlas/` の `review/`・`queue/`・`tool/` だけの変更のほかのコミットが無いかを調べる（導入のコミットより前は解析対象の履歴なので見ない。導入かどうかは件名ではなく、その前に調査の置き場の設定が無いことで決める。#159）。確認の記録と同じコミットで変わった投影は、台帳から作り直したものと一致するかも調べる。本線のコミットが確認台帳を変えていれば、1 つ前の本線と比べて追記だけかも確かめる（本線で台帳を直接書き換えたものは、本線の上の HEAD との比較では見つからないため。#25）。`start`・`milestone`・`finish` も先にこれを確かめる |
 | `shard add` / `shard merge` | 区画ごとに `git worktree` を割り当てる。区画は `shards/<区画>/` だけに書き、統合のときに事実の台帳（`facts/ledger.jsonl`）と `ai-knowledge/index.json` を 1 か所で決定的に組み立てる |

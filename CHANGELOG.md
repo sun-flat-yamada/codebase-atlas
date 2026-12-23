@@ -8,6 +8,9 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- `docs/investigation/guide.md`: a step-by-step procedure for the investigation workflow, from setup to using the results, with
+  costs measured so far, the order that works when the code changes (#245), and what to do when a run stops.
+  `tests/test_guide.py` checks its commands and links.
 - `atlas_run.py analyze` adds three chapters to the human-facing knowledge (#240): use cases (`08-usecases.md`), components and
   responsibilities seen through Clean Architecture and DDD (`09-architecture.md`), and conditions to foresee found with the NLR
   method (`10-nlr.md`), with Mermaid diagrams. They are interpretations: kept in `analysis/` apart from the fact ledger, every
@@ -273,6 +276,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- `atlas_run.py start` writes the snapshot copy of the source. After `sync`, a target without a Playbook had none, so rebuilding
+  the graph failed and the plan went on with the old one.
+- `bench/s0-rocksdb/run_units.sh` stops at once when authentication or billing is refused (exit 3), does not retry input or
+  environment errors, and ends with 1 and the list when units were left. It used to end with 0 and `DONE`.
 - `atlas_view.py` reads builds that pass `-Xclang -falloc-token-mode=...` (current Chromium) with an older pp-trace again (#34).
   Since #226 every such translation unit was UNKNOWN. The flag does not change any macro in clang 24.
 - `atlas_view.py` keeps `-Xclang -D...` and expands `@response` files; a response file it cannot read makes the TU unknown (#226).

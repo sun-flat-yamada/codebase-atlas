@@ -132,6 +132,19 @@ Main `init.sh` options:
 | `--code-graph-tool <name>` | The second, deterministic count of the code graph: `graphify` (default) / `none` |
 | `--list-playbooks` / `--list-hosts` | List the available Playbooks / AI tools |
 
+## The other workflow: investigating and analyzing a codebase
+
+When you want **knowledge** about the current code (for AI agents and for people) rather than specifications, use the
+investigation workflow. Every fact cites `path:line`, and the human-facing part adds analysis chapters: use cases, design, and
+conditions to foresee.
+
+| | Spec generation (quick start above) | Investigation and analysis |
+|---|---|---|
+| Good for | Specifications as input for reimagining or maintenance | Understanding the current code and handing that to the agents and people who work on it |
+| Entry point | `init.sh` | `tools/atlas_run.py init` |
+| Where the output goes | `<target>-spec/`, next to the target | `codebase-atlas/` inside the target repository |
+| Procedure (Japanese) | [docs/how-it-works.md](docs/how-it-works.md) | **[docs/investigation/guide.md](docs/investigation/guide.md)** |
+
 ## How the work proceeds
 
 ```
@@ -245,6 +258,7 @@ The documents below are in Japanese.
 | What you want to know | Document |
 |---|---|
 | **How to use it and how it works** (what happens, what is checked, what to do when it stops) | [docs/how-it-works.md](docs/how-it-works.md) |
+| **How to investigate and analyze a codebase** (from setup to using the results) | [docs/investigation/guide.md](docs/investigation/guide.md) |
 | Explanation for non-engineers | [docs/overview-for-business.md](docs/overview-for-business.md) |
 | Design ideas, the problems it addresses, examples of output | [docs/overview-for-engineers.md](docs/overview-for-engineers.md) |
 | Changes by version | [docs/release-notes.md](docs/release-notes.md) |
