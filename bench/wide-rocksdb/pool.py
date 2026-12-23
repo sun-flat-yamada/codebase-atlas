@@ -25,7 +25,7 @@ MERGE = """大きな C++ のコードベースについて「{task}」という�
 一覧の中に**同じ中身**の項目があればその id を、無ければ "new" を返す。
 同じ中身とは、同じ仕組みについての同じ条件・約束・注意点を述べていること（言い回し・詳しさ・結果の書き方の違いは問わない）。
 同じ関数の話でも、別の条件や別の約束なら別の項目とする。新しい項目どうしが同じ中身なら、後のほうに "same:<先の番号>" を返す。
-返事は JSON の配列だけ: [{{"i": 0, "to": "P012"}}, {{"i": 1, "to": "new"}}]
+返事は JSON の配列だけ: [{{"i": 0, "to": "skip-012"}}, {{"i": 1, "to": "new"}}]
 
 一覧:
 {pool}
@@ -98,7 +98,7 @@ def merge(a) -> None:
             if p is None:
                 p = {
                     "task": a.task,
-                    "id": f"{a.task[0].upper()}{len(pool):03d}",
+                    "id": f"{a.task}-{len(pool):03d}",
                     **{k: x.get(k) for k in ("file", "func", "claim")},
                     "hits": [],
                 }
@@ -165,6 +165,8 @@ def report(a) -> None:
     runs = [r for r in rows(a.runs) if r["items"]]
     verdict = {v["id"]: v for v in rows(a.verdicts) if v["grader"] == a.grader}
     pool = [p for p in rows(a.pool) if p["id"] in verdict]
+    if a.unknown_to:  # 資料もコードも無い条件が挙げた項目を除く（覚えていたことの分を外して見る）
+        pool = [p for p in pool if all(h[0] != a.unknown_to for h in p["hits"])]
     checks = {v["id"]: v for v in rows(a.checks)}
     out = {}
     for task in sorted({r["task"] for r in runs}):
@@ -243,6 +245,7 @@ def main() -> int:
     v.add_argument("--share", type=float, default=1.0)
     c.add_argument("--per-run", type=int, default=10)
     r.add_argument("--grader", default="g1")
+    r.add_argument("--unknown-to", default="", help="この条件が一度も挙げなかった項目だけで数える")
     for s in (m, v, c):
         s.add_argument("--model", default="sonnet")
     for s in (v, c):

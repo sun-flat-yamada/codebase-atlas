@@ -21,3 +21,10 @@
 
 `python3 wide.py tasks.json ../compare-rocksdb/files.txt <条件のフォルダ> <出力>` → `pool.py merge`・`verify`・`check`・`report`。
 条件のフォルダの作り方は `bench/compare-rocksdb/README.md` と同じ。
+
+## 走らせた後に分かったこと
+
+- 資料もコードも渡さない条件（`h0-none`）が、ほかと近い点を取った。`report --unknown-to h0-none` は、その条件が挙げなかった項目だけで数える
+  （予定に無く、結果を見てから足した）。
+- 2 つの課題の頭文字が同じで項目の番号が重なったため、番号に課題の名前を付けるように `pool.py` を直した。
+- 結果: [docs/evaluations/2026-12-23-wide-tasks-rocksdb.md](../../docs/evaluations/2026-12-23-wide-tasks-rocksdb.md)
