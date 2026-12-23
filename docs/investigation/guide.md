@@ -60,7 +60,7 @@ flowchart TB
 | 置き場（`codebase-atlas/` の中） | 中身 | 読む人 |
 |---|---|---|
 | `facts/ledger.jsonl` | 事実の台帳。1 件ごとに根拠の `path:行` が付く。下の 2 つの元 | 道具 |
-| `ai-knowledge/` | 入口 `AGENTS.md`・索引 `index.json`・項目 | AI エージェント |
+| `ai-knowledge/` | 入口 `AGENTS.md`・索引 `index.json`・項目・使われている所の一覧 `usage/` | AI エージェント |
 | `human-knowledge/` | 1〜7 章（事実）と 8〜10 章（分析）。図つき | 人 |
 | `review/` | 人の確認の記録 | 両方 |
 
@@ -244,11 +244,12 @@ atlas plan sample --graph $G                                # 先に読むとよ
 - C・C++ 以外では `--view` を付けず、`atlas plan units --include 'app/*.py' --graph $G` のように拡張子を指定します。
 - `plan surface` は、`list-surface` を持つ Playbook（`c-cpp` など）を選んだときだけ使えます。範囲を絞ったときは、`PLAYBOOK_PUBLIC_HEADERS` も
   範囲の中のヘッダだけに当たる正規表現にします（例: `PLAYBOOK_PUBLIC_HEADERS='^\./include/net\.h$'`）。範囲の外のヘッダが入ると止まります。
+  範囲に公開ヘッダが 1 つも無ければ、`plan surface` は飛ばします（`finish` が「名前の分母がありません」と知らせますが、止まりません）。
 - **範囲を絞ったときは**、`codebase-atlas/00-setup/decisions.md` の末尾に、次の形で理由を書きます。見出しが無いと読まれず、`finish` で止まります
-  （番号は、すでにある ADR の次）。
+  （番号は、すでにある ADR の次。手順 4 で候補を外していれば、ADR-1 はもう使われている）。
 
   ```markdown
-  ## ADR-1: 調査の範囲を通信の部分に絞る
+  ## ADR-2: 調査の範囲を通信の部分に絞る
 
   - 理由: 今回知りたいのは通信の失敗時の動きだけのため
   - **分母から外す**: scope:include
@@ -343,6 +344,37 @@ atlas verify --unit-file codebase-atlas/01-plan/units/<定義>.json
 
 > 大きな調査では、区切りのよい所で `atlas milestone` を実行すると、終わった分だけを先に本線へ取り込めます。
 
+### 6-1. 調べ残しを埋める（標準の手順）
+
+1 周目が終わっても、**どの事実も触れていないコードが残ります**。RocksDB の読み取りの 21 ファイルでは、1 周目の事実が触れたのは
+コードの 61% で、質問に答えられなかった所の多くは残りの 39% の中にありました
+（[3 つの手法の比較](../evaluations/2026-12-23-three-way-rocksdb.md)）。`units gaps` に範囲が並んだら、調べ残しだけの単位を足して、もう 1 周します。
+
+```bash
+atlas units gaps                                     # どの事実も触れていない所。何も並ばなければ、この手順は要らない
+atlas analyze all --graph $G && atlas finish         # 1 周目を閉じる（手順 7・8）
+atlas start plan && atlas plan gaps && atlas plan render --graph $G && atlas human render
+git add codebase-atlas && git commit -m "plan: 調べ残しを足す"
+atlas approve-plan --by user:<承認した人> && atlas finish
+atlas start explore
+ONLY='^gap/' TARGET=$PWD OUT=$W/log BUDGET=5 bash $ATLAS/bench/s0-rocksdb/run_units.sh
+```
+
+2 周目が終わったら、手順 6-2・7・8 に進みます。材料の事実が増えるので、分析はもう一度作り直されます（この例では 1 回 約 1.5 ドル）。
+残してよいのは、定型の代入や記録の出力など、述べる価値の無い所だけです。残した範囲は `finish` が `facts/gaps.json` に書きます。
+
+### 6-2. 使われている所の一覧を作る
+
+項目は「そのファイルが何をするか」を述べます。**誰が呼ぶか・持つか・継承するか**は範囲の外にあることが多いので、別の一覧にします。
+AI は呼ばないので、費用はかかりません。
+
+```bash
+atlas usage --graph $G                               # ai-knowledge/usage/<ファイル>.md
+```
+
+調べたファイルで定義した名前が、断面の全体（調べていないファイルも含む）のどの行に出るかを並べます。コードが変わったら作り直します
+（古いままだと、`finish` が `G-USAGE` で止めます）。
+
 ---
 
 ## 7. 分析する
@@ -381,16 +413,7 @@ git push origin atlas/<名前>      # 共有とバックアップ（成果には
 外したものに理由の記録があるか、分析がそろっているか、秘密情報が混ざっていないか、です。
 C・C++ では、どの構成でも通らない範囲も、調べるか、`decisions.md` に `never-built:<パス>` で外す理由を書くまで止まります。
 
-**`units gaps` に大事なコードが出たら**、調べ残しだけの単位を足して、もう一巡します。
-
-```bash
-atlas start plan && atlas plan gaps && atlas plan render --graph $G
-git add codebase-atlas && git commit -m "plan: 調べ残しを足す"
-atlas approve-plan --by user:<承認した人> && atlas finish
-atlas start explore &&
-ONLY='^gap/' TARGET=$PWD OUT=$W/log BUDGET=5 bash $ATLAS/bench/s0-rocksdb/run_units.sh &&
-atlas analyze all --graph $G && atlas finish        # 材料の事実が増えたので、分析も新しくする
-```
+**`units gaps` に範囲が残っていたら**、手順 6-1 でもう 1 周します。
 
 ---
 
@@ -469,7 +492,7 @@ atlas start plan
    続けて `atlas finish`。「根拠のコードが変わった事実が … 件あります」と出るのは、次で作り直すものの数で、誤りではありません。
 4. `atlas start update` → 手順 6 の `run_units.sh` で、変わった単位を作り直す。ここで保留になった単位は、古い事実が残るので `finish` を止めます。手順 6 の
    「保留の単位」のとおり、モデルを上げて作り直します。
-5. `atlas analyze all --graph $G` →（納品用の設計書があれば `atlas deliver render --format <様式>` → コミット）→ `atlas finish`。
+5. `atlas usage --graph $G`（使っていれば。グラフは手順 5-2 で新しい断面から作ったもの）→ `atlas analyze all --graph $G` →（納品用の設計書があれば `atlas deliver render --format <様式>` → コミット）→ `atlas finish`。
 
 > 計画を直さずに `start update` すると、公開 API などの一覧の行がずれているとき、「名前の分母 … が、いまの断面の一覧と違います」で始められません。
 > 先に 1〜3 を行います。
@@ -513,6 +536,8 @@ python3 $ATLAS/tools/atlas_run.py upgrade-tool .
 | `構成ビュー … がこの機械にありません`・`走行の断面と合いません` | 手順 4-2 を、いまの断面の写しで作り直す |
 | `未消化の単位` | `run_units.sh` をもう一度 |
 | `…の分析がありません` | 手順 7。求めないなら、走行の中で `ATLAS_ANALYSIS` から外す |
+| `ADR の番号が重複しています` | `survey confirm` で候補を外すと、ADR が自動で足されている。メッセージの空き番号に直す |
+| `使われている所の一覧が、走行の断面と合いません` | `atlas usage --graph $G` で作り直す（手順 6-2） |
 | `G-COVER`・`G-SURFACE`・`G-NEVER-BUILT` | 調べていないファイル・名前・範囲がある。単位を足すか、`00-setup/decisions.md` に外す理由を書く |
 | `finish` が、本線への直接のコミットを理由に止まる | 設定などを本線で変えた。設定は走行のブランチで変える |
 
