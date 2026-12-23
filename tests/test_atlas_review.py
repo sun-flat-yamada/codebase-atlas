@@ -72,6 +72,34 @@ class LedgerTest(ReviewCase):
         self.record("disputed", "--notes", "締め日が違う", "--action", "regenerate")
         self.assertEqual(self.states()["withheld"], [atlas_run.make_id("aik", "net", "module:mod/net")])
 
+    def digest(self) -> str:
+        return "".join(atlas_run.digest_on_disk(self.repo).values())
+
+    def test_digest_drops_a_disputed_item(self):
+        """全体を見る一覧に、否認した項目の事実を残さない（#253）。"""
+        self.assertIn("接続を張る", self.digest())
+        self.record("disputed", "--notes", "締め日が違う", "--action", "regenerate")
+        self.assertNotIn("接続を張る", self.digest())
+        self.assertEqual(atlas_run.digest_problems(self.repo), [])
+        self.record("confirmed")
+        self.assertIn("接続を張る", self.digest())
+
+    def test_merge_rebuilds_a_digest_that_ignores_a_dispute(self):
+        """衝突しない併合でも、本線の否認と合わない一覧を本線に残さない（#253）。"""
+        branch, cfg = sh(self.repo, "git", "branch", "--show-current"), atlas_run.load_config(self.repo)
+        atlas_run.merge_into_mainline(self.repo, cfg, branch, "milestone")
+        stale = atlas_run.digest_on_disk(self.repo)
+        self.record("disputed", "--notes", "締め日が違う", "--action", "regenerate")
+        atlas_run.write_files(self.repo, stale)
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "review")
+        sh(self.repo, "git", "switch", "-q", branch)
+        sh(self.repo, "git", "commit", "-q", "--allow-empty", "-m", "more")
+        atlas_run.merge_into_mainline(self.repo, cfg, branch, "finish")
+        self.assertNotIn("接続を張る", self.digest())
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
+        self.assertEqual(len(sh(self.repo, "git", "log", "-1", "--format=%P").split()), 2)
+
     def human(self, name: str) -> str:
         return (self.repo / "human-knowledge" / name).read_text("utf-8")
 
