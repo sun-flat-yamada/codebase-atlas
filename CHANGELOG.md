@@ -8,6 +8,13 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- `ai-knowledge/digest/`: the ledger's facts one line each, grouped by kind, for work that spans the whole scope (#253). Items are written
+  for reading one place in depth; on RocksDB's 21 files they add up to 54% of the source (263 KB). The digest is 157 KB, its page of invariants 32 KB. It is
+  rebuilt together with the items, without an LLM; the gate `G-DIGEST` stops when it differs from the ledger or the review state.
+  Facts of a disputed item are left out, also after a merge without conflicts.
+  Older installs get it from `human render` after `upgrade-tool`. Its effect on answers is not measured yet.
+- Compared the same three ways again with tasks that span the whole scope, a small context window and repeated runs, with
+  reverse-spec-flow's independent verification working: `docs/evaluations/2026-12-23-wide-tasks-rocksdb.md`, `bench/wide-rocksdb/` (#253).
 - Compared three ways to analyse RocksDB's read path (upstream reverse-spec-flow, upstream graphify, this workflow) on 40 questions
   fixed beforehand: `docs/evaluations/2026-12-23-three-way-rocksdb.md`, `bench/compare-rocksdb/` (#251). What it led to:
   - `atlas_run.py usage --graph <graph.json>` lists, without an LLM, where the names defined in the covered files are used across
