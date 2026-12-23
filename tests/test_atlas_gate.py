@@ -721,17 +721,12 @@ class GateTest(GateCase):
         self.assertEqual(rc, 0, err)
 
     def test_records_before_a_retirement_do_not_count(self):
-        def rec(unit: str, at: str, run: str) -> dict:
-            return {"unit": unit, "at": at, "run": run}
+        def rec(unit: str, run: str) -> dict:
+            return {"unit": unit, "at": "2026-12-20T00:00:05+00:00", "run": run}  # 同じ秒でも前後を分ける
 
-        retired = {"a": ("2026-12-20T00:00:05+00:00", "update-2")}
-        keep = [
-            rec("a", "2026-12-20T00:00:05+00:00", "update-2"),  # 同じ秒でも、外した走行の記録は後のもの
-            rec("a", "2026-12-20T00:00:05+00:00", ""),  # 区画の記録は、いまの走行のもの
-            rec("a", "2026-12-20T00:00:06+00:00", "update-3"),
-            rec("b", "", "explore-1"),
-        ]
-        drop = [rec("a", "2026-12-20T00:00:05+00:00", "explore-1"), rec("a", "2026-12-20T00:00:04+00:00", "update-2")]
+        retired = {"a": {"explore-1", "update-1"}}
+        keep = [rec("a", "update-2"), rec("a", ""), rec("a", "update-3"), rec("b", "explore-1")]  # "" は区画の記録
+        drop = [rec("a", "explore-1"), rec("a", "update-1")]
         self.assertEqual(atlas_run.after_retirement([*drop, *keep], retired), keep)
 
     def test_facts_of_a_unit_never_planned_are_kept(self):
