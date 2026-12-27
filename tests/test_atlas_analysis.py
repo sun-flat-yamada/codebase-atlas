@@ -15,6 +15,7 @@ import sys
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -670,6 +671,24 @@ class AnalyzeFlowTest(UnitPipelineCase):
         path = self.repo / atlas_weight.WEIGHTS
         path.write_text(path.read_text("utf-8").replace('"state"', '"all"'), encoding="utf-8")
         self.assertTrue(any("G-WEIGHT" in p for p in atlas_run.gate_problems(self.repo, self.cfg, "milestone")))
+
+    def test_merging_two_choices_leaves_one_row_and_a_clean_projection(self):
+        os.environ["FAKE_HEAVY"] = json.dumps({"heavy": [{"fact": "f0001", "breaks": "state"}]})
+        self.assertEqual(self.r("weigh")[0], 0)
+        here = atlas_run.current_branch(self.repo)
+        path = self.repo / atlas_weight.WEIGHTS
+        text = path.read_text("utf-8")
+        for branch, kind in (("other", "stuck"), (here, "contract")):
+            atlas_run.git(self.repo, "switch", "-q", *(["-c", branch] if branch == "other" else [branch]))
+            path.write_text(text.replace('"state"', f'"{kind}"'), encoding="utf-8")
+            atlas_run.rebuild_human(self.repo)
+            atlas_run.git(self.repo, "commit", "-qam", kind)
+        with mock.patch.object(atlas_run, "mainline", return_value=here):
+            atlas_run.merge_into_mainline(self.repo, self.cfg, "other", "merge")
+        self.assertEqual(path.read_text("utf-8").count("\n"), 1)
+        self.assertIn('"contract"', path.read_text("utf-8"))
+        self.assertEqual(atlas_run.human_problems(self.repo), [])
+        self.assertEqual(atlas_run.git(self.repo, "status", "--porcelain"), "")
 
     def test_weigh_stops_at_the_limit_and_refuses_numbers_not_in_the_list(self):
         os.environ["FAKE_HEAVY"] = json.dumps({"heavy": [{"fact": "f0009", "breaks": "state"}]})

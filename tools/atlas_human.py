@@ -241,8 +241,11 @@ class Places:
     def brief(self, rel: str, f: dict) -> str:
         """引用の 1 行: 文の頭と、全文へのリンク。"""
         text = " ".join(str(f["claim"]).split())
-        text = text if len(text) <= BRIEF else text[:BRIEF].replace("`", "") + "…"
-        return f"- {state_mark(f.get('review_state'))}[[{f['id']}]] {text}（{self.link(rel, f)}）"
+        if len(text) > BRIEF:
+            text = text[:BRIEF]
+            text += "`…" if text.count("`") % 2 else "…"  # コードの途中で切ったら閉じる
+        marks = condition_mark(f) + ("〔高影響〕" if f.get("impact") else "") + atlas_unit.caution_note(f)
+        return f"- {state_mark(f.get('review_state'))}[[{f['id']}]] {text}（{self.link(rel, f)}）{marks}"
 
 
 def partition_pages(
@@ -321,7 +324,7 @@ def first_chapter(make_id: Callable[[str, str, str], str], facts: list[dict], pl
         lines += [f"## {atlas_weight.BREAKS[kind]}", ""]
         for f in rows:
             text = " ".join(str(f["claim"]).split())
-            marks = condition_mark(f) + atlas_unit.caution_note(f)
+            marks = condition_mark(f) + atlas_unit.impact_note(f) + atlas_unit.caution_note(f)
             lines.append(f"- {state_mark(f.get('review_state'))}{text}{marks}（{places.link(FIRST, f)}）[[{f['id']}]]")
         lines.append("")
     return finish(lines)
@@ -381,9 +384,10 @@ def render(
             mark = state_mark(states.get(i["id"], "unreviewed")) if states is not None else ""
             head.append(f"- {mark}{i['title']}（{i['type']}）{cond}[[{i['id']}]]: {i['summary']}")
         out.update(partition_pages(make_id, part, [*head, ""], facts_of[part], places))
-    first = any(f.get("breaks") for f in facts)
+    usable = [f for f in facts if f.get("review_state") != "disputed"]  # 人が否認したものは、先に読ませない
+    first = any(f.get("breaks") for f in usable)
     if first:
-        out[FIRST] = first_chapter(make_id, facts, places)
+        out[FIRST] = first_chapter(make_id, usable, places)
 
     # 全体像: 区画の図と、区画間の依存の地図（コードグラフを区画で集計したもの。計画の段で作ったもの）。
     lines = chapter(make_id, OVERVIEW, "all", "全体像", [])

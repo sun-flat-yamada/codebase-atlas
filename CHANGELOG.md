@@ -8,7 +8,7 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
-- `atlas_run.py weigh`: picks at most 15% of the facts, those that break something when a person changes the code without knowing them, and
+- `atlas_run.py weigh`: picks up to 15% of the facts it is shown, those that break something when a person changes the code without knowing them, and
   puts them first in the human chapters: `human-knowledge/00-first.md`, grouped by what breaks (#256). Optional; the choice is the AI's
   judgement, kept in `facts/weights.jsonl` apart from the facts. Facts seen once are not judged again. A page for AI readers was
   tried too and dropped: they covered no more and cost more (`docs/evaluations/2026-12-27-first-facts.md`).
