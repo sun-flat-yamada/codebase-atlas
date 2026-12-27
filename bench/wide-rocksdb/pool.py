@@ -92,9 +92,10 @@ def merge(a) -> None:
     text = tasks[a.task]
     runs = sorted((r for r in rows(a.runs) if r["task"] == a.task and r["items"]), key=lambda r: (r["cond"], r["rep"]))
     random.Random(20261223).shuffle(runs)
-    pool: list[dict] = []
+    pool = [p for p in rows(a.pool) if p["task"] == a.task] if a.add else []
+    done = {tuple(h[:2]) for p in pool for h in p["hits"]}
     total = 0.0
-    for r in runs:
+    for r in (r for r in runs if (r["cond"], r["rep"]) not in done):
         new = [x | {"i": i} for i, x in enumerate(r["items"])]
         got, cost = call(
             MERGE.format(about=tasks["_about"], task=text, pool=fmt(pool, "id") or "（まだ無い）", items=fmt(new, "i")),
@@ -276,6 +277,7 @@ def main() -> int:
         for n in names.split():
             s.add_argument(n, type=Path)
     m.add_argument("--task", required=True)
+    m.add_argument("--add", action="store_true", help="前の母集団に、まだ入っていない回だけを足す")
     v.add_argument("--grader", default="g1")
     v.add_argument("--share", type=float, default=1.0)
     c.add_argument("--per-run", type=int, default=10)

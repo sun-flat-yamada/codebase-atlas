@@ -23,6 +23,7 @@ import atlas_analysis as aa  # noqa: E402
 import atlas_human  # noqa: E402
 import atlas_nlr  # noqa: E402
 import atlas_run  # noqa: E402
+import atlas_weight  # noqa: E402
 from test_atlas_run import run  # noqa: E402
 from test_atlas_unit import UnitPipelineCase  # noqa: E402
 
@@ -590,6 +591,8 @@ if "results" in schema["properties"]:
     skip = os.environ.get("FAKE_SKIP", "")
     result["structured_output"] = {"results": [
         {"key": k, "verdict": "unsupported" if k == bad else "supported", "reason": "x"} for k in keys if k != skip]}
+elif "heavy" in schema["properties"]:
+    result["structured_output"] = json.loads(os.environ["FAKE_HEAVY"])
 elif "usecases" in schema["properties"]:
     result["structured_output"] = json.loads(os.environ["FAKE_USECASES"])
 elif "candidates" in schema["properties"]:
@@ -650,6 +653,35 @@ class AnalyzeFlowTest(UnitPipelineCase):
         self.assertIn("skip usecases", out)
         rc, out, _ = run("units", "report", "--repo", str(self.repo))
         self.assertEqual(json.loads(out)["analysis"]["calls"], 6)
+
+    def test_weigh_puts_the_chosen_facts_first_and_looks_at_each_fact_once(self):
+        os.environ["FAKE_HEAVY"] = json.dumps({"heavy": [{"fact": "f0001", "breaks": "state"}]})
+        fid = atlas_run.read_ledger(self.repo)[0]["id"]
+        self.assertFalse((self.repo / atlas_human.FIRST).exists())
+        rc, out, err = self.r("weigh")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("1 / 1 件", out)
+        self.assertEqual(atlas_run.git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(atlas_run.gate_problems(self.repo, self.cfg, "milestone"), [])
+        self.assertIn(f"[[{fid}]]", (self.repo / atlas_human.FIRST).read_text("utf-8"))
+        self.assertIn("接続を張る", (self.repo / "ai-knowledge/digest/first.md").read_text("utf-8"))
+        self.assertIn("digest/first*.md", (self.repo / "ai-knowledge/AGENTS.md").read_text("utf-8"))
+        before = len(self.log.read_text("utf-8").splitlines())
+        self.assertEqual(self.r("weigh")[0], 0)
+        self.assertEqual(len(self.log.read_text("utf-8").splitlines()), before)  # 見た事実は見直さない
+        path = self.repo / atlas_weight.WEIGHTS
+        path.write_text(path.read_text("utf-8").replace('"state"', '"all"'), encoding="utf-8")
+        self.assertTrue(any("G-WEIGHT" in p for p in atlas_run.gate_problems(self.repo, self.cfg, "milestone")))
+
+    def test_weigh_stops_at_the_limit_and_refuses_numbers_not_in_the_list(self):
+        os.environ["FAKE_HEAVY"] = json.dumps({"heavy": [{"fact": "f0009", "breaks": "state"}]})
+        rc, _, err = self.r("weigh")
+        self.assertEqual(rc, atlas_run.EXIT_INVALID, err)
+        self.assertFalse((self.repo / atlas_weight.WEIGHTS).exists())
+        os.environ["FAKE_LIMIT"] = "1"
+        rc, _, err = self.r("weigh")
+        self.assertEqual(rc, atlas_run.EXIT_PAUSED, err)
+        self.assertIn("weigh で続ける", err)
 
     def test_hand_edits_of_chapters_and_records_are_found(self):
         self.assertEqual(self.analyze("usecases")[0], 0)

@@ -107,7 +107,7 @@ class LedgerTest(ReviewCase):
         """人間用の章に、項目と事実の確認状態の印と、入口に状態ごとの件数が出る（#113）。"""
         part = self.human("02-partitions/net.md")
         self.assertIn("- 〔未確認〕ネットワーク層", part)
-        self.assertIn("- 〔未確認〕接続を張る", part)
+        self.assertIn("</a>〔未確認〕接続を張る", part)
         self.assertIn("項目の確認状態: 未確認 1", self.human("README.md"))
         self.record()
         part = self.human("02-partitions/net.md")
@@ -118,7 +118,7 @@ class LedgerTest(ReviewCase):
         self.record("disputed", "--notes", "締め日が違う", "--action", "regenerate")
         part = self.human("02-partitions/net.md")
         self.assertIn("- 〔否認・使わない〕ネットワーク層", part)  # 否認も載せて、使わないと明示する
-        self.assertIn("- 〔否認・使わない〕接続を張る", part)
+        self.assertIn("</a>〔否認・使わない〕接続を張る", part)
         self.assertEqual(atlas_run.human_problems(self.repo), [])
         # 状態と合わない章（印を手で消した）は、人間用の検査が見つける
         path = self.repo / "human-knowledge" / "02-partitions" / "net.md"

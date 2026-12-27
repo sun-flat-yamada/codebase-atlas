@@ -102,6 +102,7 @@ import atlas_unit  # noqa: E402
 import atlas_units  # noqa: E402
 import atlas_usage  # noqa: E402
 import atlas_view  # noqa: E402
+import atlas_weight  # noqa: E402
 from atlas_graph import native_path, read_gate_config  # noqa: E402
 
 VERSION = "0.1.0"
@@ -1858,7 +1859,8 @@ def rebuild_index(repo: Path) -> None:
 def rendered_digest(repo: Path, withheld: set[str] | None = None) -> dict[str, str]:
     if withheld is None:
         withheld = set(withheld_in(rendered_review_states(repo)[REVIEW_STATES_JSON]) or [])
-    return atlas_digest.render(with_applies(repo, read_ledger(repo)), read_items(repo), withheld)
+    facts = atlas_weight.attach(with_applies(repo, read_ledger(repo)), read_weights(repo)[0])
+    return atlas_digest.render(facts, read_items(repo), withheld)
 
 
 def digest_on_disk(repo: Path) -> dict[str, str]:
@@ -1988,6 +1990,12 @@ def read_ops(repo: Path) -> tuple[list[dict], list[str]]:
     return atlas_ops.parse(path.read_text(encoding="utf-8")) if path.is_file() else ([], [])
 
 
+def read_weights(repo: Path) -> tuple[dict[str, dict], list[str]]:
+    """知らずに直すと壊れる事実の見立て（facts/weights.jsonl。#256）と、形の誤り。"""
+    path = repo / atlas_weight.WEIGHTS
+    return atlas_weight.parse(path.read_text(encoding="utf-8")) if path.is_file() else ({}, [])
+
+
 def with_applies(repo: Path, facts: list[dict]) -> list[dict]:
     """1 つの構成のビューで確かめた事実に、根拠の行が同じに通る構成（applies）を添える（#228）。台帳は変えない。"""
     table = load_presence(repo)
@@ -2072,6 +2080,7 @@ def rendered_human(repo: Path) -> dict[str, str]:
             model = None
     _, part_edges = read_graph_summary(repo)
     facts = with_applies(repo, with_verify_state(repo, read_ledger(repo)))
+    facts = atlas_weight.attach(facts, read_weights(repo)[0])
     states = json.loads(rendered_review_states(repo)[REVIEW_STATES_JSON])["items"]  # 確認状態を添える（#113）
     return atlas_human.render(
         facts,
@@ -2295,9 +2304,9 @@ def call_analyst(
     return status, error, resets_at, (result or {}).get("structured_output")
 
 
-def commit_analysis(repo: Path, branch: str, message: str) -> None:
+def commit_analysis(repo: Path, branch: str, message: str, *more: str) -> None:
     """分析の成果・章・呼び出しの記録だけをコミットする（人の書きかけを巻き込まない）。"""
-    rels = [atlas_analysis.ANALYSIS_DIR, atlas_human.HUMAN_DIR, f"runs/{run_id(branch)}/{ANALYSIS_LOG}"]
+    rels = [atlas_analysis.ANALYSIS_DIR, atlas_human.HUMAN_DIR, f"runs/{run_id(branch)}/{ANALYSIS_LOG}", *more]
     rels = [r for r in rels if (repo / r).exists()]
     if git(repo, "status", "--porcelain", "--", *rels):
         git(repo, "add", "-A", "--", *rels)
@@ -2309,6 +2318,7 @@ def stop_analysis(
 ) -> int:
     """呼び出しが終わらなかったとき。できた所までは残してあるので、同じコマンドで続けられる。"""
     commit_analysis(repo, branch, f"atlas: analysis {lens} {status}")
+    again = lens if lens == "weigh" else f"analyze {lens}"
     if status == "invalid":
         print(f"INVALID {lens} の分析が検査に合いません（やり直す）: {error}", file=sys.stderr)
         return EXIT_INVALID
@@ -2317,7 +2327,7 @@ def stop_analysis(
             status="paused", paused_at=now_iso(), resets_at=resets_at, reason=error, unit=f"analysis:{lens}"
         )
         save_state(repo, state)
-        print(f"PAUSED {error}: {lens} の分析は未完了。resume のあと、analyze {lens} で続ける", file=sys.stderr)
+        print(f"PAUSED {error}: {lens} の分析は未完了。resume のあと、{again} で続ける", file=sys.stderr)
         return EXIT_PAUSED
     print(f"FAILED {error}: 解析の提供元が断りました（待っても直らない）", file=sys.stderr)
     return EXIT_REFUSED
@@ -2489,6 +2499,63 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         if rc:
             return rc
     return 0
+
+
+def cmd_weigh(args: argparse.Namespace) -> int:
+    """知らずに直すと壊れる事実を選び、先に読む一覧と章を作る。まだ見ていない事実だけを見る（#256）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    state = load_state(repo)
+    branch = working_run(repo, state)
+    if own_dir(repo) != repo:
+        raise InputError("重さは区画のブランチではなく、区画を統合した解析用ブランチで付けます")
+    ledger, usable, _, _ = analysis_inputs(repo)
+    if not ledger:
+        raise InputError("事実の台帳が空です（単位を回してから重さを付ける）")
+    known, problems = read_weights(repo)
+    if problems and not args.redo:
+        raise InputError("重さの記録を読めません（直すか --redo で作り直す）:\n  " + "\n  ".join(problems))
+    live = {f["id"] for f in ledger}
+    rows = {} if args.redo else {i: r for i, r in known.items() if i in live}
+    budget = int(cfg.get("ATLAS_ANALYSIS_BUDGET_TOKENS", str(atlas_analysis.DEFAULT_BUDGET_TOKENS)))
+    todo = atlas_weight.batches([f for f in usable if f["id"] not in rows], fact_part, budget)
+    count = sum(map(len, todo))
+    if args.dry_run:
+        print(f"weigh: 見る事実 {count} / {len(ledger)} 件・呼び出し {len(todo)} 回")
+        return 0
+    model, effort, _ = choose_model(cfg, None, args.model or "", args.effort or "")
+
+    def save(message: str) -> None:
+        (repo / atlas_weight.WEIGHTS).write_text(atlas_weight.dump(rows), encoding="utf-8", newline="\n")
+        rebuild_human(repo)
+        rebuild_index(repo)
+        commit_analysis(repo, branch, message, atlas_weight.WEIGHTS, "ai-knowledge")
+
+    for n, batch in enumerate(todo, 1):
+        same = [f for f in atlas_weight.attach(usable, rows) if fact_part(f) == fact_part(batch[0])]
+        shown = sorted((f for f in same if f.get("breaks")), key=lambda f: (f["rank"], f["id"]))
+        body, aliases = atlas_weight.context(batch, shown[: atlas_weight.EXAMPLES])
+        status, error, resets_at, output = call_analyst(
+            repo, cfg, branch, "weigh", f"weigh-{n}", atlas_weight.PROMPT, body, atlas_weight.SCHEMA, model, effort
+        )
+        if status == "done":
+            try:
+                rows.update(atlas_weight.accept(output, aliases, model or "default"))
+                continue
+            except atlas_weight.WeightError as e:
+                status, error = "invalid", str(e)
+        if n > 1:  # 済んだ分は残す。続きは同じコマンド（--redo なし）で
+            save("atlas: weigh facts (partial)")
+        return stop_analysis(repo, state, branch, "weigh", status, error, resets_at)
+    if rows != known:
+        save("atlas: weigh facts")
+    chosen = sum(1 for r in rows.values() if r["breaks"])
+    print(f"weighed {count} 件・知らずに直すと壊れるもの {chosen} / {len(rows)} 件（{atlas_human.FIRST}）")
+    return 0
+
+
+def fact_part(f: dict) -> str:
+    return atlas_human.id_part(f["id"])
 
 
 def cmd_agree(args: argparse.Namespace) -> int:
@@ -6756,6 +6823,7 @@ def gate_problems(repo: Path, cfg: dict[str, str], layer: str, notes: list[str] 
     problems += ops_problems(repo)  # 人・運用由来の根拠の形と、食い違いを判断待ちに積んだか（#119）
     problems += human_problems(repo)  # 人間用は台帳からの投影で、AI 用と一致する（#42・G-AIK-COVER）
     problems += review_problems(repo, cfg)  # 確認の台帳は追記だけで、表示と合う（#25・#38）
+    problems += read_weights(repo)[1]  # 先に読む事実の見立ては、決まった形だけ（#256）
     problems += digest_problems(repo)  # 全体を見る一覧は、台帳と確認状態からの投影（#253）
     problems += skills_problems(repo, cfg)  # Skills は項目からの投影で、形と大きさの上限に収まる（#117）
     done = layer == "finish" and run.get("kind") in ("explore", "update", "audit")
@@ -7797,6 +7865,13 @@ def build_parser() -> argparse.ArgumentParser:
     an.add_argument("--no-verify", action="store_true", help="独立検証を後にする（完了のゲートは検証を求める）")
     an.add_argument("--dry-run", action="store_true", help="渡す事実の数と大きさだけを出す（呼ばない・書かない）")
     an.set_defaults(func=cmd_analyze)
+
+    wg = with_repo(sub.add_parser("weigh", help="知らずに直すと壊れる事実を選び、先に読む一覧と章を作る（#256）"))
+    wg.add_argument("--model")
+    wg.add_argument("--effort", choices=atlas_unit.EFFORTS)
+    wg.add_argument("--redo", action="store_true", help="見たことのある事実も、全部を選び直す")
+    wg.add_argument("--dry-run", action="store_true", help="見る事実の数だけを出す（呼ばない・書かない）")
+    wg.set_defaults(func=cmd_weigh)
 
     us = with_repo(
         sub.add_parser("usage", help="調べたファイルの名前が、ほかのどこで使われているかの一覧を作る（#251）")
