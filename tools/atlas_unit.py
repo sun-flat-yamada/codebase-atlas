@@ -50,6 +50,9 @@ IMPACT_PATTERNS = {
     ),
 }
 
+# 日本語や端の空白を含むものはコードの名前とみなさない（対にならない ` の間の地の文を、判定から外さないため）
+CODE_SPAN = re.compile(r"`(?!\s)[^`\n\u3000-\u30ff\u4e00-\u9fff]{1,80}(?<!\s)`")
+
 # 要注意の主張（SB-13・SB-4 の考え方。ATLAS_CAUTIONS=on のとき）: いまの動きだが、誤りや移行の途中に見える所。
 # 印が無いと、読む AI が「直すべき誤り」か「決まった仕様」かを文から見分けられない。
 CAUTION_LABEL = {
@@ -777,9 +780,14 @@ def claim_impact(claim: dict) -> str:
     if claim.get("impact"):
         return str(claim["impact"])
     for kind in IMPACT_KINDS:
-        if IMPACT_PATTERNS[kind].search(str(claim.get("text", ""))):
+        if impact_word(kind, claim):
             return kind
     return ""
+
+
+def impact_word(kind: str, claim: dict) -> re.Match | None:
+    """文の中の、言い切りの語。`…` の中は見ない（戻り値の型の `never` などは、言い切りではない。#253）。"""
+    return IMPACT_PATTERNS[kind].search(CODE_SPAN.sub("``", str(claim.get("text", ""))))
 
 
 def stage1_problems(output: object, spec: dict, included: list[dict], view_root: Path) -> list[str]:
@@ -803,7 +811,7 @@ def stage1_problems(output: object, spec: dict, included: list[dict], view_root:
         impact = claim_impact(claim)
         if impact and not str(claim.get("scope", "")).strip():
             # 文から拾ったときは拾った語を示す。示さないと、やり直しで別の主張の同じ語に引っかかり続ける（#34 S0）
-            hit = "" if claim.get("impact") else IMPACT_PATTERNS[impact].search(str(claim.get("text", "")))
+            hit = "" if claim.get("impact") else impact_word(impact, claim)
             word = f"。文の「{hit.group(0)}」で判定" if hit else ""
             problems.append(
                 f"claims[{i}]: 高影響の主張（{IMPACT_LABEL[impact]}{word}）に検証範囲（scope）がありません。"
