@@ -1,6 +1,6 @@
 """tools/atlas_weight.py（知らずに直すと壊れる事実を先に見せる。#256）と、事実の全文を 1 回だけ載せる章の単体テスト。
 
-選べる数に上限があること、見た事実を全部記録に残すこと、選んだ事実が短い一覧でも人間用の章でも先に来ること、
+選べる数に上限があること、見た事実を全部記録に残すこと、選んだ事実が人間用の章で先に来ること、
 どの事実の根拠つきの行も人間用の章に 1 回だけ載り、ほかの章からのリンクがその行に届くことを確かめる。
 """
 
@@ -16,7 +16,6 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
-import atlas_digest  # noqa: E402
 import atlas_human  # noqa: E402
 import atlas_run  # noqa: E402
 import atlas_weight as aw  # noqa: E402
@@ -122,14 +121,6 @@ class ViewTest(unittest.TestCase):
         out = self.render()
         self.assertNotIn(atlas_human.FIRST, out)
         self.assertNotIn("00-first.md", out[atlas_human.ENTRY])
-        self.assertNotIn("first", "".join(atlas_digest.render(self.facts, self.items, set())))
-
-    def test_digest_puts_them_on_their_own_page(self) -> None:
-        pages = atlas_digest.render(self.facts, self.items, set())
-        first = pages[f"{atlas_digest.DIGEST_DIR}/first.md"]
-        self.assertIn("- db/b.cc L7: 事実 7", first)
-        self.assertEqual(sum(t.count("の文。") for t in pages.values()), 7)  # どの事実も 1 回
-        self.assertIn("まず digest/first*.md", "\n".join(atlas_digest.entry_lines(pages, 0)))
 
 
 if __name__ == "__main__":

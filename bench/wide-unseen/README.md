@@ -45,6 +45,8 @@
 - 限界: 選ばせる指示を書いた人は、採点の基準（`pool.py` の importance）と 2 回目の結果を知っている。指示には対象に固有のことを書いていない。
   上がっても、ほかの種類の課題で効くことは示さない。
 
+結果: [docs/evaluations/2026-12-27-first-facts.md](../../docs/evaluations/2026-12-27-first-facts.md)。AI 用の一覧（`w3b-first`）は効かなかったので取りやめた。
+
 ## 使い方
 
 ```bash

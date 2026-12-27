@@ -1859,8 +1859,7 @@ def rebuild_index(repo: Path) -> None:
 def rendered_digest(repo: Path, withheld: set[str] | None = None) -> dict[str, str]:
     if withheld is None:
         withheld = set(withheld_in(rendered_review_states(repo)[REVIEW_STATES_JSON]) or [])
-    facts = atlas_weight.attach(with_applies(repo, read_ledger(repo)), read_weights(repo)[0])
-    return atlas_digest.render(facts, read_items(repo), withheld)
+    return atlas_digest.render(with_applies(repo, read_ledger(repo)), read_items(repo), withheld)
 
 
 def digest_on_disk(repo: Path) -> dict[str, str]:
@@ -2502,7 +2501,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
 
 def cmd_weigh(args: argparse.Namespace) -> int:
-    """知らずに直すと壊れる事実を選び、先に読む一覧と章を作る。まだ見ていない事実だけを見る（#256）。"""
+    """知らずに直すと壊れる事実を選び、人が先に読む章を作る。まだ見ていない事実だけを見る（#256）。"""
     repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
     cfg = load_config(repo)
     state = load_state(repo)
@@ -2528,8 +2527,7 @@ def cmd_weigh(args: argparse.Namespace) -> int:
     def save(message: str) -> None:
         (repo / atlas_weight.WEIGHTS).write_text(atlas_weight.dump(rows), encoding="utf-8", newline="\n")
         rebuild_human(repo)
-        rebuild_index(repo)
-        commit_analysis(repo, branch, message, atlas_weight.WEIGHTS, "ai-knowledge")
+        commit_analysis(repo, branch, message, atlas_weight.WEIGHTS)
 
     for n, batch in enumerate(todo, 1):
         same = [f for f in atlas_weight.attach(usable, rows) if fact_part(f) == fact_part(batch[0])]
@@ -7866,7 +7864,7 @@ def build_parser() -> argparse.ArgumentParser:
     an.add_argument("--dry-run", action="store_true", help="渡す事実の数と大きさだけを出す（呼ばない・書かない）")
     an.set_defaults(func=cmd_analyze)
 
-    wg = with_repo(sub.add_parser("weigh", help="知らずに直すと壊れる事実を選び、先に読む一覧と章を作る（#256）"))
+    wg = with_repo(sub.add_parser("weigh", help="知らずに直すと壊れる事実を選び、人が先に読む章を作る（#256）"))
     wg.add_argument("--model")
     wg.add_argument("--effort", choices=atlas_unit.EFFORTS)
     wg.add_argument("--redo", action="store_true", help="見たことのある事実も、全部を選び直す")

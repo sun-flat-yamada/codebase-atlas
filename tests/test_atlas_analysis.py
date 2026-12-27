@@ -664,8 +664,6 @@ class AnalyzeFlowTest(UnitPipelineCase):
         self.assertEqual(atlas_run.git(self.repo, "status", "--porcelain"), "")
         self.assertEqual(atlas_run.gate_problems(self.repo, self.cfg, "milestone"), [])
         self.assertIn(f"[[{fid}]]", (self.repo / atlas_human.FIRST).read_text("utf-8"))
-        self.assertIn("接続を張る", (self.repo / "ai-knowledge/digest/first.md").read_text("utf-8"))
-        self.assertIn("digest/first*.md", (self.repo / "ai-knowledge/AGENTS.md").read_text("utf-8"))
         before = len(self.log.read_text("utf-8").splitlines())
         self.assertEqual(self.r("weigh")[0], 0)
         self.assertEqual(len(self.log.read_text("utf-8").splitlines()), before)  # 見た事実は見直さない
