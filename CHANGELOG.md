@@ -8,6 +8,10 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- `atlas_run.py weigh`: picks at most 15% of the facts, those that break something when a person changes the code without knowing them, and
+  puts them first in the human chapters: `human-knowledge/00-first.md`, grouped by what breaks (#256). Optional; the choice is the AI's
+  judgement, kept in `facts/weights.jsonl` apart from the facts. Facts seen once are not judged again. A page for AI readers was
+  tried too and dropped: they covered no more and cost more (`docs/evaluations/2026-12-27-first-facts.md`).
 - `ai-knowledge/digest/`: the ledger's facts one line each, grouped by kind, for work that spans the whole scope (#253). Items are written
   for reading one place in depth; on RocksDB's 21 files they add up to 54% of the source (263 KB). The digest is 157 KB, its page of invariants 32 KB. It is
   rebuilt together with the items, without an LLM; the gate `G-DIGEST` stops when it differs from the ledger or the review state.
@@ -295,6 +299,12 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   template embeds, REST calls (`HttpClient`, URL-taking wrappers, `httpResource`) by two paths, workspace
   projects including Nx's string entries, and identifiers for G-IDENT. Measured on RealWorld (Angular 12, 17, 21)
   and angular-spotify (Angular 12, Nx).
+
+### Changed
+
+- Human chapters write each fact with its evidence once, in the partition chapter, split into pages of about 40 KB; the other chapters link
+  to it, and `03`–`05` keep the diagrams and show where the facts of each kind are (#256). On 9,344 lines the chapters shrank from 605 KB to
+  459 KB. After `upgrade-tool`, run `human render` once in a run.
 
 ### Fixed
 

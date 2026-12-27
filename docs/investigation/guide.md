@@ -364,6 +364,7 @@ atlas usage --graph $G                               # ai-knowledge/usage/<フ�
 **目的**: 集めた事実を 3 つの視点で読み解き、人間用の章にする。調査と同じ explore の走行の中で行います。
 
 ```bash
+atlas weigh                          # 知らずに直すと壊れる事実を 15% まで選び、人が先に読む章を作る（354 件で 0.2 ドル）
 atlas analyze all --dry-run          # 渡す事実の数と大きさだけを見る（費用はかからない）
 atlas analyze all --graph $G         # 作る・独立に検証する・章にする・コミットする
 ```
@@ -403,7 +404,7 @@ git add codebase-atlas && git commit -m "plan: 調べ残しを足す"
 atlas approve-plan --by user:<承認した人> && atlas finish
 atlas start explore
 ONLY='^gap/' TARGET=$PWD OUT=$W/log BUDGET=5 bash $ATLAS/bench/s0-rocksdb/run_units.sh
-atlas usage --graph $G && atlas analyze all --graph $G && atlas finish    # 材料の事実が増えたので、分析も新しくする
+atlas usage --graph $G && atlas weigh && atlas analyze all --graph $G && atlas finish    # 材料の事実が増えたので、分析も新しくする
 ```
 
 > **いつもやる必要はありません。** RocksDB の 21 ファイルで試すと、4.0 ドル（調査 2.2・分析の作り直し 1.8）で、事実が触れた
@@ -421,7 +422,7 @@ atlas usage --graph $G && atlas analyze all --graph $G && atlas finish    # 材�
 
 ```mermaid
 flowchart LR
-  a["01 全体像"] --> b["08 ユースケース"] --> c["09 コンポーネントと責務"] --> d["02 区画<br/>知りたい所だけ"] --> e["10 想定しておくべき条件<br/>関係者と話す"]
+  z["00 先に知っておくこと<br/>直す前に必ず"] --> a["01 全体像"] --> b["08 ユースケース"] --> c["09 コンポーネントと責務"] --> d["02 区画<br/>知りたい所だけ"] --> e["10 想定しておくべき条件<br/>関係者と話す"]
 ```
 
 | 印 | 読み方 |
@@ -499,7 +500,7 @@ atlas start plan
    続けて `atlas finish`。「根拠のコードが変わった事実が … 件あります」と出るのは、次で作り直すものの数で、誤りではありません。
 4. `atlas start update` → 手順 6 の `run_units.sh` で、変わった単位を作り直す。ここで保留になった単位は、古い事実が残るので `finish` を止めます。手順 6 の
    「保留の単位」のとおり、モデルを上げて作り直します。
-5. `atlas usage --graph $G`（使っていれば。グラフは手順 5-2 で新しい断面から作ったもの）→ `atlas analyze all --graph $G` →（納品用の設計書があれば `atlas deliver render --format <様式>` → コミット）→ `atlas finish`。
+5. `atlas usage --graph $G`（使っていれば。グラフは手順 5-2 で新しい断面から作ったもの）→ `atlas weigh`（使っていれば。増えた事実だけを見る）→ `atlas analyze all --graph $G` →（納品用の設計書があれば `atlas deliver render --format <様式>` → コミット）→ `atlas finish`。
 
 > 計画を直さずに `start update` すると、公開 API などの一覧の行がずれているとき、「名前の分母 … が、いまの断面の一覧と違います」で始められません。
 > 先に 1〜3 を行います。
