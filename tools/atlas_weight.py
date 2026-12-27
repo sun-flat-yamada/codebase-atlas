@@ -22,7 +22,7 @@ import atlas_unit
 from atlas_nlr import enum, listof, obj
 
 WEIGHTS = "facts/weights.jsonl"
-SHARE = 0.15  # 選んでよい割合の上限
+SHARE = 0.15  # 1 回に見せた数のうち、選んでよい割合の上限（端数は切り上げ）
 EXAMPLES = 20  # 追加の分を見るときに、物差しとして見せる、選んだことのある事実の数
 # この順に見せる。取り返しのつきにくいものと、気づきにくいものが先
 BREAKS = {
@@ -65,6 +65,10 @@ class WeightError(Exception):
     """重さの記録か、LLM の出力の不備。"""
 
 
+def _order(r: dict) -> tuple:
+    return (not r["breaks"], r["rank"], list(BREAKS).index(r["breaks"]) if r["breaks"] else 0, str(r.get("by", "")))
+
+
 def parse(text: str) -> tuple[dict[str, dict], list[str]]:
     """（事実の ID → 記録, 形の誤り）。"""
     rows: dict[str, dict] = {}
@@ -80,10 +84,10 @@ def parse(text: str) -> tuple[dict[str, dict], list[str]]:
             problems.append(f"{WEIGHTS}:{n}: 形が合いません（id と、決まった種類の breaks が要る。G-WEIGHT）")
         elif not isinstance(r.get("rank"), int):
             problems.append(f"{WEIGHTS}:{n}: rank が整数ではありません（G-WEIGHT）")
-        elif r["id"] in rows:
-            problems.append(f"{WEIGHTS}:{n}: 同じ事実が 2 行あります: {r['id']}（G-WEIGHT）")
-        else:
-            rows[r["id"]] = r
+        elif r["id"] not in rows or _order(r) < _order(rows[r["id"]]):
+            rows[r["id"]] = (
+                r  # 2 つのブランチで選ぶと、併合で同じ事実が 2 行になる（*.jsonl は union）。選んだほうを取る
+            )
     return rows, problems
 
 
@@ -123,15 +127,18 @@ def _text(f: dict) -> str:
     return " ".join(str(f["claim"]).split())
 
 
-def batches(facts: list[dict], part_of, budget: int) -> list[list[dict]]:
-    """1 回に見せる事実のまとまり。区画ごと・ファイルの順で、上限のトークンで切る（比べる相手を近くに置く）。"""
+def batches(facts: list[dict], budget: int) -> list[list[dict]]:
+    """1 回に見せる事実のまとまり。区画・ファイルの順に、上限のトークンで切る。
+
+    区画では切らない（小さい区画ごとに選ぶと、選ぶ数が増えすぎる）。
+    """
     out: list[list[dict]] = []
-    used, last = 0, None
-    for f in sorted(facts, key=lambda f: (part_of(f), _place(f), f["id"])):
+    used = 0
+    for f in sorted(facts, key=lambda f: (f["id"].rsplit("-", 1)[0], _place(f), f["id"])):
         size = atlas_unit.approx_tokens(_text(f)) + 12
-        if last != part_of(f) or used + size > budget:
+        if not out or used + size > budget:
             out.append([])
-            used, last = 0, part_of(f)
+            used = 0
         out[-1].append(f)
         used += size
     return out

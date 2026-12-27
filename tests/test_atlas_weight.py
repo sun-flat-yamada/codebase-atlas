@@ -54,13 +54,21 @@ class RecordTest(unittest.TestCase):
         rows = aw.accept({"heavy": [{"fact": "f0001", "breaks": "stuck"}]}, self.aliases, "m")
         self.assertEqual(aw.parse(aw.dump(rows)), (rows, []))
         line = aw.dump({k: rows[k] for k in list(rows)[:1]})
-        self.assertEqual(len(aw.parse(line + line + "{\n" + '{"id": "F-a", "breaks": "state"}\n')[1]), 3)
+        self.assertEqual(len(aw.parse(line + line + "{\n" + '{"id": "F-a", "breaks": "state"}\n')[1]), 2)
 
-    def test_batches_split_by_part_and_size(self) -> None:
+    def test_two_branches_that_chose_differently_merge_to_one_choice(self) -> None:
+        rows = [
+            aw.accept({"heavy": [{"fact": f, "breaks": b}]}, self.aliases, "m")
+            for f, b in (("f0001", "stuck"), ("f0002", "state"))
+        ]
+        one, two = (aw.parse(aw.dump(a) + aw.dump(b)) for a, b in (rows, rows[::-1]))
+        self.assertEqual(one, two)
+        self.assertEqual((one[1], sum(1 for r in one[0].values() if r["breaks"])), ([], 2))
+
+    def test_batches_split_by_size_only(self) -> None:
         facts = [*self.facts, fact(1, "net/x.cc", part="net")]
-        part = lambda f: atlas_human.id_part(f["id"])  # noqa: E731
-        self.assertEqual([len(b) for b in aw.batches(facts, part, 10**6)], [20, 1])
-        small = aw.batches(facts, part, 300)
+        self.assertEqual([len(b) for b in aw.batches(facts, 10**6)], [21])
+        small = aw.batches(facts, 300)
         self.assertGreater(len(small), 2)
         self.assertEqual(sum(map(len, small)), 21)
 
@@ -115,6 +123,21 @@ class ViewTest(unittest.TestCase):
         self.assertIn(f"{atlas_human.PARTITIONS_DIR}/db/02.md", out)
         self.assertIn("| [db/a.cc](db/01.md) | 5 | 1 |", out[f"{atlas_human.PARTITIONS_DIR}/db.md"])
         self.check(out)
+
+    def test_warnings_stay_and_disputed_facts_are_not_first(self) -> None:
+        self.facts[4].update(caution="suspicious", impact="unique", scope="db/")
+        first = self.render()[atlas_human.FIRST]
+        self.assertIn("〔要注意: 誤りの疑い〕", first)
+        self.assertIn("検証範囲: db/", first)
+        places = atlas_human.Places()
+        places.page[self.facts[4]["id"]] = "human-knowledge/02-partitions/db.md"
+        code = {**self.facts[4], "claim": "あ" * 55 + "`long_name<T>` を返す"}
+        line = places.brief("human-knowledge/10-nlr.md", code)
+        self.assertIn("`long`…", line)
+        self.assertIn("〔高影響〕〔要注意: 誤りの疑い〕", line)
+        states = {"AIK-db-1": "disputed"}
+        out = atlas_human.render(self.facts, self.items, None, [], Counter(), atlas_run.make_id, states)
+        self.assertNotIn(atlas_human.FIRST, out)
 
     def test_without_weights_nothing_is_called_first(self) -> None:
         self.facts = [{k: v for k, v in f.items() if k not in ("breaks", "rank")} for f in self.facts]

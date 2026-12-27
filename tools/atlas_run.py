@@ -38,6 +38,7 @@ Python 標準ライブラリだけで動く。解析対象のコード（codebas
   gate          調査用のゲート（milestone・finish・resume の 2 層。milestone・finish・resume も先に走らせる。#37）
   plan          調査計画（init・sync-units・sample・render・measure。正本は 01-plan/plan/model.json。#41 ほか）
   human         人間用ナレッジ（render: 台帳から章を作り直す。項目を書くたびにも作る。#42）
+  weigh         知らずに直すと壊れる事実を選び、人が先に読む章（00-first.md）を作る。任意（#256）
   analyze       台帳の事実を分析の視点で読み解く（usecases: ユースケース・architecture: コンポーネントと責務・
                 nlr: NLR 法。人の合意は agree で残す。
                 正本は analysis/<視点>.json、章は human-knowledge/08〜10。#240）
@@ -1474,6 +1475,14 @@ def merge_into_mainline(repo: Path, cfg: dict[str, str], branch: str, what: str)
         git(repo, "merge", "--abort", check=False)
         git(repo, "switch", "-q", branch)
         raise InputError(f"本線へ取り込めませんでした（衝突）: {proc.stdout.strip()} {proc.stderr.strip()}")
+    text = read_if_file(repo / atlas_weight.WEIGHTS)
+    if text and text != (
+        one := atlas_weight.dump(atlas_weight.parse(text)[0])
+    ):  # 両方で選ぶと同じ事実が 2 行になる（#256）
+        (repo / atlas_weight.WEIGHTS).write_text(one, encoding="utf-8", newline="\n")
+        rebuild_human(repo)
+        git(repo, "add", "-A", "--", atlas_weight.WEIGHTS, atlas_human.HUMAN_DIR)
+        git(repo, "commit", "-q", "--amend", "--no-edit")
     if digest_problems(repo):  # 衝突しない併合でも、本線で否認された項目の事実が、走行で作った一覧に残りうる（#253）
         write_digest(repo)
         git(repo, "add", "-A", "--", atlas_digest.DIGEST_DIR)
@@ -2313,11 +2322,11 @@ def commit_analysis(repo: Path, branch: str, message: str, *more: str) -> None:
 
 
 def stop_analysis(
-    repo: Path, state: dict, branch: str, lens: str, status: str, error: str, resets_at: int | None
+    repo: Path, state: dict, branch: str, lens: str, status: str, error: str, resets_at: int | None, again: str = ""
 ) -> int:
     """呼び出しが終わらなかったとき。できた所までは残してあるので、同じコマンドで続けられる。"""
     commit_analysis(repo, branch, f"atlas: analysis {lens} {status}")
-    again = lens if lens == "weigh" else f"analyze {lens}"
+    again = again or f"analyze {lens}"
     if status == "invalid":
         print(f"INVALID {lens} の分析が検査に合いません（やり直す）: {error}", file=sys.stderr)
         return EXIT_INVALID
@@ -2515,9 +2524,10 @@ def cmd_weigh(args: argparse.Namespace) -> int:
     if problems and not args.redo:
         raise InputError("重さの記録を読めません（直すか --redo で作り直す）:\n  " + "\n  ".join(problems))
     live = {f["id"] for f in ledger}
-    rows = {} if args.redo else {i: r for i, r in known.items() if i in live}
+    rows = {i: r for i, r in known.items() if i in live}
+    seen = set() if args.redo else set(rows)  # 選び直すときも、前の記録は新しい結果が出るまで残す
     budget = int(cfg.get("ATLAS_ANALYSIS_BUDGET_TOKENS", str(atlas_analysis.DEFAULT_BUDGET_TOKENS)))
-    todo = atlas_weight.batches([f for f in usable if f["id"] not in rows], fact_part, budget)
+    todo = atlas_weight.batches([f for f in usable if f["id"] not in seen], budget)
     count = sum(map(len, todo))
     if args.dry_run:
         print(f"weigh: 見る事実 {count} / {len(ledger)} 件・呼び出し {len(todo)} 回")
@@ -2530,8 +2540,8 @@ def cmd_weigh(args: argparse.Namespace) -> int:
         commit_analysis(repo, branch, message, atlas_weight.WEIGHTS)
 
     for n, batch in enumerate(todo, 1):
-        same = [f for f in atlas_weight.attach(usable, rows) if fact_part(f) == fact_part(batch[0])]
-        shown = sorted((f for f in same if f.get("breaks")), key=lambda f: (f["rank"], f["id"]))
+        judged = [f for f in atlas_weight.attach(usable, rows) if f["id"] in seen]
+        shown = sorted((f for f in judged if f.get("breaks")), key=lambda f: (f["rank"], f["id"]))
         body, aliases = atlas_weight.context(batch, shown[: atlas_weight.EXAMPLES])
         status, error, resets_at, output = call_analyst(
             repo, cfg, branch, "weigh", f"weigh-{n}", atlas_weight.PROMPT, body, atlas_weight.SCHEMA, model, effort
@@ -2539,21 +2549,19 @@ def cmd_weigh(args: argparse.Namespace) -> int:
         if status == "done":
             try:
                 rows.update(atlas_weight.accept(output, aliases, model or "default"))
+                seen |= {f["id"] for f in batch}
                 continue
             except atlas_weight.WeightError as e:
                 status, error = "invalid", str(e)
-        if n > 1:  # 済んだ分は残す。続きは同じコマンド（--redo なし）で
+        if n > 1:  # 済んだ分は残す
             save("atlas: weigh facts (partial)")
-        return stop_analysis(repo, state, branch, "weigh", status, error, resets_at)
+        again = "weigh --redo" if args.redo else "weigh"
+        return stop_analysis(repo, state, branch, "weigh", status, error, resets_at, again)
     if rows != known:
         save("atlas: weigh facts")
     chosen = sum(1 for r in rows.values() if r["breaks"])
     print(f"weighed {count} 件・知らずに直すと壊れるもの {chosen} / {len(rows)} 件（{atlas_human.FIRST}）")
     return 0
-
-
-def fact_part(f: dict) -> str:
-    return atlas_human.id_part(f["id"])
 
 
 def cmd_agree(args: argparse.Namespace) -> int:
