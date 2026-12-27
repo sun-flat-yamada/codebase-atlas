@@ -688,11 +688,11 @@ def render(
     agreements: dict[str, dict],
     usecases: dict[str, str],
     front: list[str],
-    fact_line: Callable[[dict], str],
+    cite: Callable[[str, dict], str],
     cited: list[str],
 ) -> list[str]:
     """章の行。v は atlas_analysis の _View、usecases は id → 名前（章があるものだけ）。"""
     p = _Page(v, agreements, usecases)
     lines = [*front, *v.banner(), *_intro(p), *_overview(p), *_candidate_map(p), *_candidate_table(p)]
     lines += [*_framework(p), *_segments(p), *_agreements(p), *v.dropped()]
-    return [*lines, "## 引用した事実", "", *v.evidence(cited, fact_line), ""]
+    return [*lines, "## 引用した事実", "", *v.evidence(cited, CHAPTER, cite), ""]

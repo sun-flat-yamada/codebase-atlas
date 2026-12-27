@@ -964,6 +964,9 @@ def _block(lines: list[str]) -> list[str]:
     return ["```mermaid", *lines, "```", ""]
 
 
+Cite = Callable[[str, dict], str]  # （載せる章のパス, 事実）→ 引用の 1 行
+
+
 class _View:
     """章を描くときに要る、台帳と分析の突き合わせ。"""
 
@@ -1037,8 +1040,8 @@ class _View:
             lines.append(f"| ほか {len(rows) - MAX_LIST} 件 | `{path_of(self.record['lens'])}` の dropped |")
         return [*lines, ""]
 
-    def evidence(self, ids: Iterable[str], fact_line: Callable[[dict], str]) -> list[str]:
-        return [fact_line(self.facts[i]) for i in dict.fromkeys(self.live(ids))]
+    def evidence(self, ids: Iterable[str], rel: str, cite: Cite) -> list[str]:
+        return [cite(rel, self.facts[i]) for i in dict.fromkeys(self.live(ids))]
 
 
 Chapter = Callable[[str, str, list[str]], list[str]]  # （パス, 題, 引用した事実）→ front-matter と見出し
@@ -1048,7 +1051,7 @@ def render(
     records: dict[str, dict],
     facts: list[dict],
     chapter: Chapter,
-    fact_line: Callable[[dict], str],
+    cite: Cite,
     agreements: dict[str, dict] | None = None,
 ) -> dict[str, str]:
     """分析の章（パス → 中身）。分析の無い視点の章は作らない。"""
@@ -1056,17 +1059,17 @@ def render(
     arch = records.get("architecture")
     components = arch["content"]["components"] if arch else []
     if "usecases" in records:
-        out.update(_render_usecases(_View(records["usecases"], facts), components, chapter, fact_line))
+        out.update(_render_usecases(_View(records["usecases"], facts), components, chapter, cite))
     if arch:
         view = _View(arch, facts)
-        text = _render_architecture(view, chapter, fact_line, "usecases" in records)
+        text = _render_architecture(view, chapter, cite, "usecases" in records)
         out[ARCHITECTURE] = "\n".join(text).rstrip() + "\n"
     if "nlr" in records:
         view = _View(records["nlr"], facts)
         names = {u["id"]: u["name"] for u in records.get("usecases", {}).get("content", {}).get("usecases", [])}
         cited = view.live(cited_ids(view.content))
         front = chapter(atlas_nlr.CHAPTER, "想定しておくべき条件（NLR 法）", cited)
-        text = atlas_nlr.render(view, agreements or {}, names, front, fact_line, cited)
+        text = atlas_nlr.render(view, agreements or {}, names, front, cite, cited)
         out[atlas_nlr.CHAPTER] = "\n".join(text).rstrip() + "\n"
     return out
 
@@ -1134,9 +1137,7 @@ def _usecase_facts(u: dict) -> list[str]:
     return cited_ids({"u": u})
 
 
-def _render_usecases(
-    v: _View, components: list[dict], chapter: Chapter, fact_line: Callable[[dict], str]
-) -> dict[str, str]:
+def _render_usecases(v: _View, components: list[dict], chapter: Chapter, cite: Cite) -> dict[str, str]:
     cell = atlas_unit.table_cell
     content = v.content
     usecases = content["usecases"]
@@ -1239,7 +1240,7 @@ def _render_usecases(
     out = {USECASES: "\n".join(lines).rstrip() + "\n"}
     for u in usecases:
         rel = f"{USECASE_DIR}/{u['id']}.md"
-        body = _render_usecase(v, u, actors, by_comp, chapter(rel, u["name"], v.live(_usecase_facts(u))), fact_line)
+        body = _render_usecase(v, u, actors, by_comp, chapter(rel, u["name"], v.live(_usecase_facts(u))), cite)
         out[rel] = "\n".join(body).rstrip() + "\n"
     return out
 
@@ -1254,7 +1255,7 @@ def _render_usecase(
     actors: dict[str, dict],
     components: dict[str, dict],
     front: list[str],
-    fact_line: Callable[[dict], str],
+    cite: Cite,
 ) -> list[str]:
     cell = atlas_unit.table_cell
 
@@ -1310,7 +1311,7 @@ def _render_usecase(
             a, b = (f"[{names[x]}]({x}.md)" for x in (r["from"], r["to"]))
             lines.append(f"- {a} —{UC_RELATIONS[r['kind']]}→ {b} {_prose(v.say(r, ''))} {v.refs(r)}")
         lines.append("")
-    return [*lines, "## 引用した事実", "", *v.evidence(_usecase_facts(u), fact_line), ""]
+    return [*lines, "## 引用した事実", "", *v.evidence(_usecase_facts(u), f"{USECASE_DIR}/{u['id']}.md", cite), ""]
 
 
 # ---- コンポーネントの章 -------------------------------------------------------------------------------------
@@ -1387,7 +1388,7 @@ def _component_diagram(
     return _block([*lines, *STYLES[2:]])
 
 
-def _render_architecture(v: _View, chapter: Chapter, fact_line: Callable[[dict], str], has_usecases: bool) -> list[str]:
+def _render_architecture(v: _View, chapter: Chapter, cite: Cite, has_usecases: bool) -> list[str]:
     cell = atlas_unit.table_cell
     content = v.content
     components = content["components"]
@@ -1499,7 +1500,7 @@ def _render_architecture(v: _View, chapter: Chapter, fact_line: Callable[[dict],
         roles = [LAYERS.get(c["layer"], ""), DDD_ROLES.get(c["ddd_role"], "")]
         shown = "・".join(x for x in roles if x)
         lines.append(f"- {'分類: ' + shown + '。' if shown else ''}そう読んだ理由: {_prose(c['rationale'])}")
-        lines += ["- 支える事実:", *[f"  {x}" for x in v.evidence(c["facts"], fact_line)], ""]
+        lines += ["- 支える事実:", *[f"  {x}" for x in v.evidence(c["facts"], ARCHITECTURE, cite)], ""]
     files = Counter(r["path"] for f in v.facts.values() for r in f.get("refs", [])[:1])
     loose = sorted(p for p in files if not component_of(p, components))
     if loose:

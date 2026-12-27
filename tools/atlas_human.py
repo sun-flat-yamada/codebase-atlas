@@ -7,10 +7,13 @@
 
 - 入口: ``human-knowledge/README.md``（章の一覧・断面・件数・読み方）
 - 全体像: ``01-overview.md``（区画の図・区画間の依存の地図・区画ごとの件数）
-- 区画: ``02-partitions/<区画>.md``（その区画の AI 用の項目と、すべての事実。事実は必ずどこかの区画の章に載る）
-- ドメイン: ``03-domain.md``（計画の正本の概念の図と、責務・不変条件の事実）
-- 振る舞い: ``04-behavior.md``（流れの事実）
-- 外部境界: ``05-boundaries.md``（外部境界の図と、API・依存の事実）
+- 先に知っておくこと: ``00-first.md``（知らずに直すと壊れる事実。重さを見立てたあとだけ。atlas_weight.py。#256）
+- 区画: ``02-partitions/<区画>.md``（その区画の AI 用の項目と、すべての事実）。大きければ
+  ``02-partitions/<区画>/<番号>.md`` に分ける。**根拠つきの事実の行は、ここに 1 回だけ載せる。** ほかの章からは
+  リンクで引く（#256。章ごとに載せ直すと、量が 2 倍を超えた）
+- ドメイン: ``03-domain.md``（計画の正本の概念の図と、責務・不変条件の事実がある所）
+- 振る舞い: ``04-behavior.md``（流れの事実がある所）
+- 外部境界: ``05-boundaries.md``（外部境界の図と、API・依存の事実がある所）
 - 分析（#240。あるときだけ）: ``08-usecases.md``・``09-architecture.md``・``10-nlr.md``（解釈。atlas_analysis.py）
 - 構成の違い: ``06-configurations.md``（構成ごとに効く事実の数と、presence 条件ごとの事実）
 
@@ -24,6 +27,7 @@ Python 標準ライブラリだけで動く。
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
@@ -34,11 +38,13 @@ import atlas_ops
 import atlas_plan
 import atlas_review
 import atlas_unit
+import atlas_weight
 
-GENERATOR = "atlas_human/1"  # 章立て・書式を変えたら上げる
+GENERATOR = "atlas_human/2"  # 章立て・書式を変えたら上げる
 HUMAN_DIR = "human-knowledge"
 NOTES_DIR = f"{HUMAN_DIR}/notes/"
 ENTRY = f"{HUMAN_DIR}/README.md"
+FIRST = f"{HUMAN_DIR}/00-first.md"
 OVERVIEW = f"{HUMAN_DIR}/01-overview.md"
 PARTITIONS_DIR = f"{HUMAN_DIR}/02-partitions"
 DOMAIN = f"{HUMAN_DIR}/03-domain.md"
@@ -49,7 +55,10 @@ REF_RE = re.compile(r"\[\[([A-Z]+-[a-z0-9][a-z0-9.-]*)\]\]")
 MERMAID_RE = re.compile(r"```mermaid\n(.*?)```", re.S)
 ID_HASH_LEN = atlas_c4.ID_HASH_LEN
 
-# 章ごとに載せる事実の種類（atlas_unit.CLAIM_KINDS）
+PAGE_BYTES = 40_000  # 事実を並べる 1 ページの大きさの目安。超える区画は分ける
+BRIEF = 60  # ほかの章から引くときに見せる、文の頭の長さ
+
+# 章ごとに引く事実の種類（atlas_unit.CLAIM_KINDS）
 DOMAIN_KINDS = ("responsibility", "invariant")
 BEHAVIOR_KINDS = ("flow",)
 BOUNDARY_KINDS = ("api", "dependency")
@@ -148,11 +157,16 @@ def state_mark(state: str | None) -> str:
     return STATE_MARK.get(state or "", "")
 
 
+def anchor(f: dict) -> str:
+    return f["id"].rsplit("-", 1)[-1]
+
+
 def fact_line(f: dict) -> str:
+    """根拠つきの 1 行。区画の章だけに載せる。"""
     refs = ", ".join(f"{r['path']}:{r['start']}-{r['end']}" for r in f.get("refs", []))
     cond = condition_mark(f)
     notes = f"{cond}{atlas_unit.impact_note(f)}{atlas_unit.caution_note(f)}"
-    return f"- {state_mark(f.get('review_state'))}{f['claim']}（{refs}）{notes}[[{f['id']}]]"
+    return f'- <a id="{anchor(f)}"></a>{state_mark(f.get("review_state"))}{f["claim"]}（{refs}）{notes}[[{f["id"]}]]'
 
 
 def chapter(make_id: Callable[[str, str, str], str], rel: str, part: str, title: str, facts: list[str]) -> list[str]:
@@ -176,16 +190,93 @@ def mermaid(diagram: str) -> list[str]:
     return ["```mermaid", diagram, "```", ""]
 
 
-def facts_by_kind(facts: list[dict], kinds: tuple[str, ...]) -> list[str]:
-    out: list[str] = []
-    for kind in kinds:
-        chosen = [f for f in facts if f["kind"] == kind]
-        if not chosen:
-            continue
-        out += [f"### {kind}", ""]
-        out += [fact_line(f) for f in sorted(chosen, key=lambda f: f["id"])]
-        out.append("")
+def place(f: dict) -> tuple[str, int]:
+    refs = f.get("refs") or []
+    return (str(refs[0]["path"]), int(refs[0]["start"])) if refs else ("（根拠のファイルなし）", 0)
+
+
+def fact_blocks(facts: list[dict]) -> list[list[str]]:
+    """ファイルごとのまとまり。知らずに直すと壊れるものを先に、あとは行の順。"""
+    by_file: dict[str, list[dict]] = defaultdict(list)
+    for f in facts:
+        by_file[place(f)[0]].append(f)
+    out = []
+    for path in sorted(by_file):
+        rows = sorted(by_file[path], key=lambda f: (place(f)[1], f["id"]))
+        first = [f for f in rows if f.get("breaks")]
+        lines = [f"### {path}", ""]
+        if first:
+            lines += ["**知らずに直すと壊れること**", "", *map(fact_line, first), "", "**そのほか**", ""]
+        lines += [*(fact_line(f) for f in rows if not f.get("breaks")), ""]
+        out.append(lines)
     return out
+
+
+def size(lines: list[str]) -> int:
+    return sum(len(x.encode("utf-8")) + 1 for x in lines)
+
+
+def pages_of(blocks: list[list[str]]) -> list[list[list[str]]]:
+    """まとまりをページへ詰める。1 つのファイルの事実は分けない（大きいファイルのページは目安を超える）。"""
+    pages: list[list[list[str]]] = [[]]
+    for block in blocks:
+        if pages[-1] and sum(map(size, pages[-1])) + size(block) > PAGE_BYTES:
+            pages.append([])
+        pages[-1].append(block)
+    return pages
+
+
+class Places:
+    """事実がどの章のどこにあるか。ほかの章からのリンクに使う。"""
+
+    def __init__(self) -> None:
+        self.page: dict[str, str] = {}
+
+    def link(self, rel: str, f: dict) -> str:
+        """rel の章から、事実の全文へのリンク。"""
+        path, start = place(f)
+        to = posixpath.relpath(self.page[f["id"]], posixpath.dirname(rel))
+        return f"[{path}{f':{start}' if start else ''}]({to}#{anchor(f)})"
+
+    def brief(self, rel: str, f: dict) -> str:
+        """引用の 1 行: 文の頭と、全文へのリンク。"""
+        text = " ".join(str(f["claim"]).split())
+        text = text if len(text) <= BRIEF else text[:BRIEF].replace("`", "") + "…"
+        return f"- {state_mark(f.get('review_state'))}[[{f['id']}]] {text}（{self.link(rel, f)}）"
+
+
+def partition_pages(
+    make_id: Callable[[str, str, str], str], part: str, head: list[str], facts: list[dict], places: Places
+) -> dict[str, str]:
+    """区画の章。事実が多ければ、章には一覧だけを置き、事実をファイルの順にページへ分ける。"""
+    rel = f"{PARTITIONS_DIR}/{part}.md"
+    ids = [f["id"] for f in facts]
+    title = f"区画 {part}"
+    blocks = fact_blocks(facts)
+    pages = pages_of(blocks)
+    if len(pages) == 1:
+        places.page.update(dict.fromkeys(ids, rel))
+        body = [x for b in blocks for x in b] or ["この区画の事実はまだありません。", ""]
+        return {rel: finish(chapter(make_id, rel, part, title, ids) + head + ["## 事実", "", *body])}
+    by_file: dict[str, list[dict]] = defaultdict(list)
+    for f in facts:
+        by_file[place(f)[0]].append(f)
+    out: dict[str, str] = {}
+    table = ["| ファイル | 事実 | うち、知らずに直すと壊れること |", "|---|---|---|"]
+    names = iter(sorted(by_file))
+    for n, page in enumerate(pages, 1):
+        sub = f"{PARTITIONS_DIR}/{part}/{n:02d}.md"
+        here = [next(names) for _ in page]
+        chosen = [f for name in here for f in by_file[name]]
+        places.page.update(dict.fromkeys((f["id"] for f in chosen), sub))
+        lines = chapter(make_id, sub, part, f"{title}の事実（{n}/{len(pages)}）", [f["id"] for f in chosen])
+        lines += [f"[区画 {part} の章へ](../{part}.md)", ""]
+        out[sub] = finish(lines + [x for b in page for x in b])
+        for name in here:
+            rows = by_file[name]
+            table.append(f"| [{name}]({part}/{n:02d}.md) | {len(rows)} | {sum(1 for f in rows if f.get('breaks'))} |")
+    lead = ["## 事実", "", "事実はファイルの順に、次のページに分けて載せる。", "", *table, ""]
+    return {rel: finish(chapter(make_id, rel, part, title, []) + head + lead), **out}
 
 
 def thematic(
@@ -195,19 +286,44 @@ def thematic(
     lead: str,
     facts: list[dict],
     kinds: tuple[str, ...],
+    places: Places,
     diagram: str = "",
 ) -> str:
+    """観点の章: 図と、その観点の事実がどのファイルに何件あるか。文は区画の章にある。"""
     chosen = [f for f in facts if f["kind"] in kinds]
-    lines = chapter(make_id, rel, "all", title, [f["id"] for f in chosen]) + [lead, ""]
+    lines = chapter(make_id, rel, "all", title, []) + [lead, ""]
     if diagram:
         lines += mermaid(diagram)
     if not chosen:
-        lines += ["該当する事実はまだありません。", ""]
-    by_part: dict[str, list[dict]] = defaultdict(list)
+        return finish([*lines, "該当する事実はまだありません。", ""])
+    rows: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     for f in chosen:
-        by_part[id_part(f["id"])].append(f)
-    for part in sorted(by_part):
-        lines += [f"## 区画 {part}", ""] + facts_by_kind(by_part[part], kinds)
+        rows[id_part(f["id"]), place(f)[0], places.page[f["id"]]].append(f)
+    lines += [f"| 区画 | ファイル | {' | '.join(kinds)} |", "|---|---|" + "---|" * len(kinds)]
+    for (part, path, page), found in sorted(rows.items()):
+        to = posixpath.relpath(page, HUMAN_DIR)
+        counts = " | ".join(str(sum(1 for f in found if f["kind"] == k)) for k in kinds)
+        lines.append(f"| {part} | [{path}]({to}) | {counts} |")
+    return finish(lines)
+
+
+def first_chapter(make_id: Callable[[str, str, str], str], facts: list[dict], places: Places) -> str:
+    """知らずに直すと壊れること。区画の章のほかに文を載せるのはここだけ（数に上限がある。atlas_weight.SHARE）。"""
+    groups = atlas_weight.heavy(facts)
+    chosen = [f for _, rows in groups for f in rows]
+    lines = chapter(make_id, FIRST, "all", "先に知っておくこと", [f["id"] for f in chosen])
+    lines += [
+        f"事実 {len(facts)} 件から、**知らずに周りを直すと何かを壊しやすいもの** {len(chosen)} 件を選んだ。",
+        "文はコードから確かめた事実で、どれを選ぶか・何が壊れるかは AI の見立て。ここに無いことが安全とは限らない。",
+        "",
+    ]
+    for kind, rows in groups:
+        lines += [f"## {atlas_weight.BREAKS[kind]}", ""]
+        for f in rows:
+            text = " ".join(str(f["claim"]).split())
+            marks = condition_mark(f) + atlas_unit.caution_note(f)
+            lines.append(f"- {state_mark(f.get('review_state'))}{text}{marks}（{places.link(FIRST, f)}）[[{f['id']}]]")
+        lines.append("")
     return finish(lines)
 
 
@@ -252,25 +368,22 @@ def render(
     items_of = {p: [i for i in items if i["part"] == p] for p in parts}
     out: dict[str, str] = {}
 
-    # 区画の章: その区画のすべての事実と項目（事実は必ずここに 1 回載る）。
+    # 区画の章: その区画のすべての事実と項目（事実の全文は必ずここに 1 回載る）。
+    places = Places()
     for part in parts:
-        rel = f"{PARTITIONS_DIR}/{part}.md"
-        lines = chapter(make_id, rel, part, f"区画 {part}", [f["id"] for f in facts_of[part]])
         summary = planned.get(part, {}).get("summary", "")
-        if summary:
-            lines += [summary, ""]
-        lines += ["## AI 用の項目", ""]
+        head = [summary, ""] if summary else []
+        head += ["## AI 用の項目", ""]
         if not items_of[part]:
-            lines += ["この区画の項目はまだありません。", ""]
+            head += ["この区画の項目はまだありません。", ""]
         for i in items_of[part]:
             cond = condition_mark(i)
             mark = state_mark(states.get(i["id"], "unreviewed")) if states is not None else ""
-            lines.append(f"- {mark}{i['title']}（{i['type']}）{cond}[[{i['id']}]]: {i['summary']}")
-        lines += ["", "## 事実", ""]
-        if not facts_of[part]:
-            lines += ["この区画の事実はまだありません。", ""]
-        lines += facts_by_kind(facts_of[part], tuple(sorted({f["kind"] for f in facts_of[part]})))
-        out[rel] = finish(lines)
+            head.append(f"- {mark}{i['title']}（{i['type']}）{cond}[[{i['id']}]]: {i['summary']}")
+        out.update(partition_pages(make_id, part, [*head, ""], facts_of[part], places))
+    first = any(f.get("breaks") for f in facts)
+    if first:
+        out[FIRST] = first_chapter(make_id, facts, places)
 
     # 全体像: 区画の図と、区画間の依存の地図（コードグラフを区画で集計したもの。計画の段で作ったもの）。
     lines = chapter(make_id, OVERVIEW, "all", "全体像", [])
@@ -296,20 +409,24 @@ def render(
         make_id,
         DOMAIN,
         "ドメイン",
-        "概念の名前と関係は計画の正本（01-plan/plan/model.json の domain）から、責務と不変条件は台帳から。",
+        "概念の名前と関係は計画の正本（01-plan/plan/model.json の domain）から。表は、責務と不変条件の事実がある所。",
         facts,
         DOMAIN_KINDS,
+        places,
         atlas_plan.domain_diagram(domain) if domain.get("concepts") else "",
     )
-    out[BEHAVIOR] = thematic(make_id, BEHAVIOR, "振る舞い", "処理の流れについての事実。", facts, BEHAVIOR_KINDS)
+    out[BEHAVIOR] = thematic(
+        make_id, BEHAVIOR, "振る舞い", "処理の流れについての事実がある所。", facts, BEHAVIOR_KINDS, places
+    )
     boundaries = atlas_c4.boundaries_of(c4)
     out[BOUNDARIES] = thematic(
         make_id,
         BOUNDARIES,
         "外部境界",
-        "外部との境界（API・依存）についての事実。",
+        "外部との境界（API・依存）についての事実がある所。",
         facts,
         BOUNDARY_KINDS,
+        places,
         atlas_plan.context_diagram(boundaries) if boundaries else "",
     )
 
@@ -328,7 +445,7 @@ def render(
     for f in conditional:
         by_cond[shown_presence(f)].append(f)
     for cond in sorted(by_cond):
-        lines += [f"## 〔{cond}〕", ""] + [fact_line(f) for f in by_cond[cond]] + [""]
+        lines += [f"## 〔{cond}〕", ""] + [places.brief(CONFIGURATIONS, f) for f in by_cond[cond]] + [""]
     if not conditional:
         lines += ["条件つきの事実はまだありません（すべての構成で同じ）。", ""]
     if everywhere:
@@ -351,6 +468,7 @@ def render(
         "",
         "## 章",
         "",
+        *(["0. **[先に知っておくこと](00-first.md)**（知らずに直すと壊れる事実。まずここを読む）"] if first else []),
         "1. [全体像](01-overview.md)",
         "2. 区画: " + (", ".join(f"[{p}](02-partitions/{p}.md)" for p in parts) or "（まだありません）"),
         "3. [ドメイン](03-domain.md)",
@@ -374,7 +492,7 @@ def render(
             else []
         ),
         *(
-            ["", "1〜7 は台帳の事実を並べたもの、8〜10 はその事実を分析の視点で読み解いた**解釈**。"]
+            ["", "0〜7 は台帳の事実を並べたもの、8〜10 はその事実を分析の視点で読み解いた**解釈**。"]
             if analysis
             else []
         ),
@@ -388,6 +506,7 @@ def render(
         "",
         "## 読み方",
         "",
+        "- 事実の全文と根拠は区画の章に 1 回だけ載せる。ほかの章の引用は、文の頭と、全文へのリンク。",
         "- 各事実の末尾の [[F-…]] は台帳の ID、[[AIK-…]] は AI 用の項目の ID。根拠は（path:開始-終了）。",
         "- 〔…〕は、根拠の行が通る構成の条件。無ければ、根拠の行はすべての構成で同じに通る"
         "（マクロの値の違いまでは見ていない。読んだ構成は「構成の違い」の章）。",
@@ -412,7 +531,7 @@ def render(
                 analysis,
                 facts,
                 lambda rel, title, ids: chapter(make_id, rel, "all", title, ids),
-                fact_line,
+                places.brief,
                 agreements,
             )
         )
