@@ -82,6 +82,15 @@ class HighImpactTest(GateCase):
         self.assertEqual(atlas_unit.claim_impact({"text": "すべての呼び出し元がロックを取る"}), "universal")
         self.assertEqual(atlas_unit.claim_impact({"text": "外部と通信しない"}), "boundary")
         self.assertEqual(atlas_unit.claim_impact({"text": "接続を張る"}), "")
+        # コードの名前は言い切りではない。名前の外にあれば拾う
+        self.assertEqual(
+            atlas_unit.claim_impact({"text": "`failJson` の戻り値の型は `never` で、終了コード 1 で終わる"}), ""
+        )
+        self.assertEqual(atlas_unit.claim_impact({"text": "`a` は `b` から never called"}), "absence")
+        self.assertEqual(atlas_unit.claim_impact({"text": "引用符 ` が 1 つでも never は拾う"}), "absence")
+        self.assertEqual(
+            atlas_unit.claim_impact({"text": "引用符`がある。すべての呼び出し元が `f` を呼ぶ"}), "universal"
+        )
         self.assertEqual(atlas_unit.claim_impact({"text": "接続を張る", "impact": "unique"}), "unique")
 
     def test_init_writes_lessons_file(self):
