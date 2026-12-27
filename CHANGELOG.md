@@ -12,9 +12,13 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   for reading one place in depth; on RocksDB's 21 files they add up to 54% of the source (263 KB). The digest is 157 KB, its page of invariants 32 KB. It is
   rebuilt together with the items, without an LLM; the gate `G-DIGEST` stops when it differs from the ledger or the review state.
   Facts of a disputed item are left out, also after a merge without conflicts.
-  Older installs get it from `human render` after `upgrade-tool`. Its effect on answers is not measured yet.
+  Older installs get it from `human render` after `upgrade-tool`. Measured on unseen code, it did not
+  improve the answers; readers without the source read most items again after it on one of the two tasks, so the entry now tells them not to.
 - Compared the same three ways again with tasks that span the whole scope, a small context window and repeated runs, with
   reverse-spec-flow's independent verification working: `docs/evaluations/2026-12-23-wide-tasks-rocksdb.md`, `bench/wide-rocksdb/` (#253).
+- The same comparison on 9,344 lines of code newer than the model: `docs/evaluations/2026-12-27-wide-tasks-unseen.md`,
+  `bench/wide-unseen/` (#253). Listing every contract with this workflow's knowledge took 1 context compaction instead of 3 and 40% of the
+  cost; coverage and run-to-run agreement did not improve.
 - Compared three ways to analyse RocksDB's read path (upstream reverse-spec-flow, upstream graphify, this workflow) on 40 questions
   fixed beforehand: `docs/evaluations/2026-12-23-three-way-rocksdb.md`, `bench/compare-rocksdb/` (#251). What it led to:
   - `atlas_run.py usage --graph <graph.json>` lists, without an LLM, where the names defined in the covered files are used across
@@ -294,6 +298,8 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Fixed
 
+- A claim that names the TypeScript type `never` (or any code in backticks) is no longer taken for an absolute statement. A unit was held
+  because the generator could not satisfy the demand for a scope (#253).
 - `start explore`, `start update` and `start audit` remove the facts and items of units that left the approved plan, and record them in
   `runs/<run>/retired.json` (#247). An update could not finish after an investigated file was deleted, renamed or split differently.
 - After `sync` moves lines, a plan run can finish before the affected units are regenerated, and a paused update run can `resume`
