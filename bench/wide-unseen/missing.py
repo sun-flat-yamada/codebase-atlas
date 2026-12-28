@@ -13,10 +13,9 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import cover  # noqa: I001  （tools/ を探す場所に足すので、先に読む）
+import atlas_analysis
 import atlas_cover
-import cover
-
-import atlas_analysis  # noqa: I001  （tools/ は atlas_cover が探す場所に足している）
 import atlas_weight
 
 COND, TASK = "w3-atlas", "contract"

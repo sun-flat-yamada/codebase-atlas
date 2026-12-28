@@ -8,6 +8,9 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
 
 ### Added
 
+- `atlas_run.py cover --task <file> --answer <file> [--out <file>]`: lists the facts chosen by `weigh` that a finished answer lacks (#260). Optional;
+  it changes neither the answer nor the knowledge and works on any branch. The person decides what to add. It was added by the owner's decision although
+  one of the four conditions fixed before measuring was not met on one of two codebases (`docs/evaluations/2026-12-28-missing-list.md`).
 - `atlas_run.py weigh`: picks up to 15% of the facts it is shown, those that break something when a person changes the code without knowing them, and
   puts them first in the human chapters: `human-knowledge/00-first.md`, grouped by what breaks (#256). Optional; the choice is the AI's
   judgement, kept in `facts/weights.jsonl` apart from the facts. Facts seen once are not judged again. A page for AI readers was
