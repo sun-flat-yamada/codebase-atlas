@@ -4,14 +4,17 @@
 順番を逆にし、答えを書いた後で、別の呼び出しに事実を番号つきで渡し、どれも「入っている・足す・関係ない」のどれかで
 答えさせる。答えの無い番号は機械で分かるので、聞き直せる。
 
-Python 標準ライブラリだけで動く。
+決めておいた線に届かなかったので、道具（tools/）には入れていない（docs/evaluations/2026-12-28-check-each-fact.md）。
 """
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterable
+from pathlib import Path
 
-from atlas_nlr import enum, listof, obj
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from atlas_nlr import enum, listof, obj  # noqa: E402
 
 VERDICTS = {
     "in": "同じ中身が、もう答えに入っている",

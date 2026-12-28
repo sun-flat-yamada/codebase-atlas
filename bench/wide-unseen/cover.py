@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""書き終えた答えを台帳の事実と 1 件ずつ突き合わせ、足りないものを足した答えを作る（tools/atlas_cover.py の測定用）。
+"""書き終えた答えを台帳の事実と 1 件ずつ突き合わせ、足りないものを足した答えを作る（atlas_cover.py の測定用）。
 
 使い方: python3 cover.py <tasks.json> <runs.jsonl> <ledger.jsonl> <weights.jsonl> <出力.jsonl> --plan w3-atlas:heavy,w3-atlas:all,w0-source:all
 もとの答えの文は変えない。項目の数は、もとの課題と同じ 60 件まで。1 つの答えで 2〜3 回呼ぶ（突き合わせ・聞き直し・選び直し）。
@@ -8,12 +8,10 @@
 import argparse
 import json
 import subprocess
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-import atlas_cover  # noqa: E402
+import atlas_cover
 
 TOP = 60
 PICK = """課題への答えを仕上げる。「いまの項目」（d で始まる番号）と「足す候補」（a で始まる番号。コードから確かめた事実）から、
@@ -82,9 +80,16 @@ def one(run: dict, kind: str, task: str, facts: list[dict], model: str) -> dict:
                 items.append({k: x.get(k, "") for k in ("file", "func", "claim")})
                 kept.append(x["id"])
         items, kept = items[:TOP], kept[:TOP]
+    said = {shown[a]["id"]: v for a, v in verdict.items()}
     counts = {k: sum(1 for v in verdict.values() if v == k) for k in atlas_cover.VERDICTS}
     done = {"task": run["task"], "cond": f"{run['cond']}+{kind}", "rep": run["rep"], "items": items, "from": kept}
-    return done | {"verdicts": counts, "asked_again": asked_again, "unanswered": len(missing), "check_cost": cost}
+    return done | {
+        "verdicts": counts,
+        "asked_again": asked_again,
+        "unanswered": len(missing),
+        "check_cost": cost,
+        "said": said,
+    }
 
 
 def main() -> int:
