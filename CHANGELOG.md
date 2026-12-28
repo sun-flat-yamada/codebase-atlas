@@ -16,7 +16,7 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   49% to 58%, just under the 10 points fixed beforehand, and nothing changed on "what does this change touch", so no command was added.
   `docs/evaluations/2026-12-28-check-each-fact.md`, `bench/wide-unseen/cover.py`.
 - Measured listing the chosen facts an answer lacks, apart from the answer, on two codebases (#260): with the list, coverage of the key items went
-  from 39% to 56% (RocksDB) and from 38% to 59% (aidlc-workflows), about as much as or more than reading the source again, for a tenth of the cost.
+  from 39% to 56% (RocksDB) and from 38% to 59% (aidlc-workflows), for about 0.12 USD per answer. The grading is partly unfinished, so these are not final.
   One of the four conditions fixed beforehand was not met on the second codebase. `docs/evaluations/2026-12-28-missing-list.md`, `bench/wide-unseen/missing.py`.
 - `ai-knowledge/digest/`: the ledger's facts one line each, grouped by kind, for work that spans the whole scope (#253). Items are written
   for reading one place in depth; on RocksDB's 21 files they add up to 54% of the source (263 KB). The digest is 157 KB, its page of invariants 32 KB. It is
