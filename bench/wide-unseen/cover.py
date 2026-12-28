@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""書き終えた答えを台帳の事実と 1 件ずつ突き合わせ、足りないものを足した答えを作る（atlas_cover.py の測定用）。
+"""書き終えた答えを台帳の事実と 1 件ずつ突き合わせ、足りないものを足した答えを作る（tools/atlas_cover.py の測定用）。
 
 使い方: python3 cover.py <tasks.json> <runs.jsonl> <ledger.jsonl> <weights.jsonl> <出力.jsonl> --plan w3-atlas:heavy,w3-atlas:all,w0-source:all
 もとの答えの文は変えない。項目の数は、もとの課題と同じ 60 件まで。1 つの答えで 2〜3 回呼ぶ（突き合わせ・聞き直し・選び直し）。
@@ -8,10 +8,12 @@
 import argparse
 import json
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import atlas_cover
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import atlas_cover  # noqa: E402
 
 TOP = 60
 PICK = """課題への答えを仕上げる。「いまの項目」（d で始まる番号）と「足す候補」（a で始まる番号。コードから確かめた事実）から、

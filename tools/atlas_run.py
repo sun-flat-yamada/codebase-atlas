@@ -86,6 +86,7 @@ import atlas_analysis  # noqa: E402
 import atlas_c4  # noqa: E402
 import atlas_campaign  # noqa: E402
 import atlas_ci  # noqa: E402
+import atlas_cover  # noqa: E402
 import atlas_deliver  # noqa: E402
 import atlas_digest  # noqa: E402
 import atlas_gaps  # noqa: E402
@@ -2255,29 +2256,27 @@ def analysis_inputs(repo: Path) -> tuple[list[dict], list[dict], list[dict], lis
     return facts, usable, [i for i in items if states.get(i["id"]) != "disputed"], planned
 
 
-def call_analyst(
+def ask_claude(
     repo: Path,
     cfg: dict[str, str],
-    branch: str,
-    lens: str,
-    phase: str,
+    work: Path,
+    name: str,
     prefix: str,
     body: str,
     schema: dict,
     model: str,
     effort: str,
-) -> tuple[str, str, int | None, object]:
-    """道具を持たせずに claude を 1 回呼び、記録を残す。返すのは（結末, 理由, 利用枠の戻る時刻, 構造化出力）。"""
+) -> tuple[str, str, int | None, dict, list]:
+    """道具を持たせずに claude を 1 回呼ぶ。返すのは（結末, 理由, 利用枠の戻る時刻, result, 伏せた秘密の記録）。"""
     prefix, _ = atlas_unit.redact(prefix, scan_text(cfg, prefix))
     body, red = atlas_unit.redact(body, scan_text(cfg, body))  # 秘密は伏せてから送る（#27）
-    work = repo / ".atlas-work" / run_id(branch) / f"analysis-{lens}"
     work.mkdir(parents=True, exist_ok=True)
-    (work / f"{phase}-prefix.md").write_text(prefix, encoding="utf-8", newline="\n")
-    (work / f"{phase}-body.md").write_text(body, encoding="utf-8", newline="\n")
+    (work / f"{name}-prefix.md").write_text(prefix, encoding="utf-8", newline="\n")
+    (work / f"{name}-body.md").write_text(body, encoding="utf-8", newline="\n")
     proc = subprocess.run(
         [
             *claude_argv(cfg, [], model, "", effort),
-            *("--append-system-prompt-file", str(work / f"{phase}-prefix.md")),
+            *("--append-system-prompt-file", str(work / f"{name}-prefix.md")),
             *("--json-schema", atlas_unit.canonical(schema)),
         ],
         cwd=session_dir(repo),
@@ -2291,6 +2290,24 @@ def call_analyst(
     status, error, resets_at = classify(result, retries, proc.returncode)
     if status == "failed" and proc.stderr:
         sys.stderr.write(proc.stderr)
+    return status, error, resets_at, result or {}, red
+
+
+def call_analyst(
+    repo: Path,
+    cfg: dict[str, str],
+    branch: str,
+    lens: str,
+    phase: str,
+    prefix: str,
+    body: str,
+    schema: dict,
+    model: str,
+    effort: str,
+) -> tuple[str, str, int | None, object]:
+    """ask_claude を呼び、走行に記録を残す。返すのは（結末, 理由, 利用枠の戻る時刻, 構造化出力）。"""
+    work = repo / ".atlas-work" / run_id(branch) / f"analysis-{lens}"
+    status, error, resets_at, result, red = ask_claude(repo, cfg, work, phase, prefix, body, schema, model, effort)
     record = {
         "lens": lens,
         "phase": phase,
@@ -2298,10 +2315,10 @@ def call_analyst(
         "error": error,
         "model": model,
         "effort": effort,
-        "cost_usd": (result or {}).get("total_cost_usd"),
-        "usage": (result or {}).get("usage"),
-        "metrics": usage_metrics(result),
-        "session_id": (result or {}).get("session_id", ""),
+        "cost_usd": result.get("total_cost_usd"),
+        "usage": result.get("usage"),
+        "metrics": usage_metrics(result or None),
+        "session_id": result.get("session_id", ""),
         "redactions": red,
         "at": now_iso(),
     }
@@ -2309,7 +2326,7 @@ def call_analyst(
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a", encoding="utf-8", newline="\n") as f:
         f.write(dumps_line(record) + "\n")
-    return status, error, resets_at, (result or {}).get("structured_output")
+    return status, error, resets_at, result.get("structured_output")
 
 
 def commit_analysis(repo: Path, branch: str, message: str, *more: str) -> None:
@@ -2561,6 +2578,70 @@ def cmd_weigh(args: argparse.Namespace) -> int:
         save("atlas: weigh facts")
     chosen = sum(1 for r in rows.values() if r["breaks"])
     print(f"weighed {count} 件・知らずに直すと壊れるもの {chosen} / {len(rows)} 件（{atlas_human.FIRST}）")
+    return 0
+
+
+def cmd_cover(args: argparse.Namespace) -> int:
+    """書き終えた答えに無い事実を一覧にする。ナレッジは読むだけで、どのブランチでも使える（#260）。"""
+    repo = find_repo(Path.cwd() if args.repo is None else Path(args.repo))
+    cfg = load_config(repo)
+    _, usable, _, _ = analysis_inputs(repo)
+    rows, problems = read_weights(repo)
+    if problems:
+        raise InputError("重さの記録を読めません（weigh --redo で作り直す）:\n  " + "\n  ".join(problems))
+    chosen = [f for f in atlas_weight.attach(usable, rows) if f.get("breaks")]
+    if not chosen:
+        raise InputError("知らずに直すと壊れる事実が選ばれていません（解析用ブランチで weigh を実行する）")
+    try:
+        task, answer = (Path(p).read_text(encoding="utf-8") for p in (args.task, args.answer))
+    except (OSError, UnicodeDecodeError) as e:
+        raise InputError(f"課題か答えのファイルを読めません: {e}") from e
+    if not task.strip() or not answer.strip():
+        raise InputError("課題か答えのファイルが空です")
+    budget = int(cfg.get("ATLAS_ANALYSIS_BUDGET_TOKENS", str(atlas_analysis.DEFAULT_BUDGET_TOKENS)))
+    room = budget - atlas_unit.approx_tokens(task + answer)
+    if room < budget // 4:
+        raise InputError("課題と答えが長すぎて、事実を渡せません（答えを分けて確かめる）")
+    todo = [atlas_cover.aliases(b) for b in atlas_weight.batches(chosen, room)]
+    if args.dry_run:
+        print(f"cover: 突き合わせる事実 {len(chosen)} 件・呼び出し {len(todo)} 回から")
+        return 0
+    model, effort, _ = choose_model(cfg, None, args.model or "", args.effort or "")
+    verdicts: dict[str, str] = {}
+    unanswered, cost = 0, 0.0
+    work = Path(tempfile.mkdtemp(prefix="atlas-cover-"))
+    try:
+        for n, shown in enumerate(todo, 1):
+            left = shown
+            for again in range(2):  # 答えの無かった番号だけを、1 度だけ聞き直す
+                body = atlas_cover.context(task, answer, left)
+                status, error, resets_at, result, _ = ask_claude(
+                    repo, cfg, work, f"{n}-{again}", atlas_cover.PROMPT, body, atlas_cover.SCHEMA, model, effort
+                )
+                cost += result.get("total_cost_usd") or 0
+                output = result.get("structured_output")
+                if status == "done" and atlas_unit.validate(output, atlas_cover.SCHEMA):
+                    status, error = "invalid", "出力がスキーマに合いません"
+                if status != "done":
+                    back = _dt.datetime.fromtimestamp(resets_at, _dt.timezone.utc).isoformat() if resets_at else ""
+                    when = f"（利用枠が戻る時刻: {back}）" if back else ""
+                    print(f"cover を終えられませんでした（{status}: {error}）{when}", file=sys.stderr)
+                    return {"invalid": EXIT_INVALID, "paused": EXIT_PAUSED}.get(status, 1)
+                got, missing = atlas_cover.accept(output, left)
+                verdicts |= {left[a]["id"]: v for a, v in got.items()}
+                left = {a: left[a] for a in missing}
+                if not left:
+                    break
+            unanswered += len(left)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    text = atlas_cover.report(chosen, verdicts, unanswered)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8", newline="\n")
+    else:
+        sys.stdout.write(text)
+    missing_count = sum(1 for v in verdicts.values() if v == "add")
+    print(f"cover: 答えに無い事実 {missing_count} / {len(chosen)} 件・{cost:.2f} ドル", file=sys.stderr)
     return 0
 
 
@@ -7878,6 +7959,14 @@ def build_parser() -> argparse.ArgumentParser:
     wg.add_argument("--redo", action="store_true", help="見たことのある事実も、全部を選び直す")
     wg.add_argument("--dry-run", action="store_true", help="見る事実の数だけを出す（呼ばない・書かない）")
     wg.set_defaults(func=cmd_weigh)
+    cv = with_repo(sub.add_parser("cover", help="書き終えた答えに無い事実を一覧にする（weigh で選んだものから。#260）"))
+    cv.add_argument("--task", required=True, help="課題を書いたファイル")
+    cv.add_argument("--answer", required=True, help="確かめる答えのファイル（書き換えない）")
+    cv.add_argument("--out", help="一覧を書くファイル（省くと標準出力）")
+    cv.add_argument("--model")
+    cv.add_argument("--effort", choices=atlas_unit.EFFORTS)
+    cv.add_argument("--dry-run", action="store_true", help="突き合わせる事実の数だけを出す（呼ばない）")
+    cv.set_defaults(func=cmd_cover)
 
     us = with_repo(
         sub.add_parser("usage", help="調べたファイルの名前が、ほかのどこで使われているかの一覧を作る（#251）")

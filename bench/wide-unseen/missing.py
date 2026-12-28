@@ -13,10 +13,9 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import cover  # noqa: I001  （tools/ を探す場所に足すので、先に読む）
+import atlas_analysis
 import atlas_cover
-import cover
-
-import atlas_analysis  # noqa: I001  （tools/ は atlas_cover が探す場所に足している）
 import atlas_weight
 
 COND, TASK = "w3-atlas", "contract"
@@ -124,9 +123,10 @@ def plan(a) -> None:
     tasks = json.loads(a.tasks.read_text("utf-8"))
     size = {r["rep"]: len(r["items"]) for r in rows(a.out) if r["cond"] == "+facts"}
     for run in drafts(a.runs):
-        more = MORE.format(task=tasks[TASK], now=answer(run))
+        one = {"_about": tasks.get("_about", a.about), f"reread{run['rep']}": ""}
+        one[f"reread{run['rep']}"] = MORE.format(task=tasks[TASK], now=answer(run))
         path = a.dir / f"reread{run['rep']}.json"
-        path.write_text(json.dumps({f"reread{run['rep']}": more}, ensure_ascii=False), encoding="utf-8", newline="\n")
+        path.write_text(json.dumps(one, ensure_ascii=False), encoding="utf-8", newline="\n")
         print(path.name, size[run["rep"]])
 
 
