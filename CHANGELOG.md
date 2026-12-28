@@ -12,6 +12,9 @@ Changes inherited from reverse-spec-flow are recorded in [docs/release-notes.md]
   puts them first in the human chapters: `human-knowledge/00-first.md`, grouped by what breaks (#256). Optional; the choice is the AI's
   judgement, kept in `facts/weights.jsonl` apart from the facts. Facts seen once are not judged again. A page for AI readers was
   tried too and dropped: they covered no more and cost more (`docs/evaluations/2026-12-27-first-facts.md`).
+- Tried having an AI check a finished answer against the facts one by one (#258): on "list every contract" the key items covered went from
+  49% to 58%, just under the 10 points fixed beforehand, and nothing changed on "what does this change touch", so no command was added.
+  `docs/evaluations/2026-12-28-check-each-fact.md`, `bench/wide-unseen/cover.py`.
 - `ai-knowledge/digest/`: the ledger's facts one line each, grouped by kind, for work that spans the whole scope (#253). Items are written
   for reading one place in depth; on RocksDB's 21 files they add up to 54% of the source (263 KB). The digest is 157 KB, its page of invariants 32 KB. It is
   rebuilt together with the items, without an LLM; the gate `G-DIGEST` stops when it differs from the ledger or the review state.
