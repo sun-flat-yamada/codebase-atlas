@@ -66,6 +66,8 @@
 
 結果: [docs/evaluations/2026-12-28-check-each-fact.md](../../docs/evaluations/2026-12-28-check-each-fact.md)。`key_recall` は 0.097 上がり、決めた 0.10 にわずかに届かなかった。
 決めたとおり道具には残さず、`atlas_cover.py` もこのフォルダへ移した。
+手順: `cover.py` で答えを作り、`cover_score.py pre` で足した項目だけを取り出し、`pool.py merge --add` で母集団に合わせ、`cover_score.py post` で
+もとの項目の対応を引き継ぐ。新しい項目を `pool.py verify` で採点し、`pool.py report` で集計する。
 
 ## 使い方
 
