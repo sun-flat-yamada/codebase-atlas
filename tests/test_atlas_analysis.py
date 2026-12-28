@@ -579,6 +579,7 @@ class NlrTest(unittest.TestCase):
 
 FAKE = """
 import json, os, re, sys
+from pathlib import Path
 argv = sys.argv[1:]
 stdin = sys.stdin.read()
 schema = json.loads(argv[argv.index("--json-schema") + 1])
@@ -592,6 +593,11 @@ if "results" in schema["properties"]:
     skip = os.environ.get("FAKE_SKIP", "")
     result["structured_output"] = {"results": [
         {"key": k, "verdict": "unsupported" if k == bad else "supported", "reason": "x"} for k in keys if k != skip]}
+elif list(schema["properties"]) == ["facts"]:
+    replies = Path(os.environ["FAKE_COVER"])  # 呼ばれるたびに 1 行ずつ返す
+    first, _, rest = replies.read_text("utf-8").partition("\\n")
+    replies.write_text(rest, encoding="utf-8", newline="\\n")
+    result["structured_output"] = {"facts": json.loads(first)}
 elif "heavy" in schema["properties"]:
     result["structured_output"] = json.loads(os.environ["FAKE_HEAVY"])
 elif "usecases" in schema["properties"]:
@@ -699,6 +705,61 @@ class AnalyzeFlowTest(UnitPipelineCase):
         rc, _, err = self.r("weigh")
         self.assertEqual(rc, atlas_run.EXIT_PAUSED, err)
         self.assertIn("weigh で続ける", err)
+
+    def cover(self, *replies: list, answer: str = "- 答え", more: tuple = ()) -> tuple[int, str, str]:
+        (self.tmp / "replies").write_text("\n".join(map(json.dumps, replies)), encoding="utf-8", newline="\n")
+        (self.tmp / "task.md").write_text("約束を全部挙げる", encoding="utf-8", newline="\n")
+        (self.tmp / "answer.md").write_text(answer, encoding="utf-8", newline="\n")
+        os.environ["FAKE_COVER"] = str(self.tmp / "replies")
+        return self.r("cover", "--task", str(self.tmp / "task.md"), "--answer", str(self.tmp / "answer.md"), *more)
+
+    def test_cover_lists_what_the_answer_lacks_and_leaves_the_repository_alone(self):
+        rc, _, err = self.cover()
+        self.assertEqual(rc, 2, err)  # 先に weigh が要る
+        self.assertIn("weigh", err)
+        os.environ["FAKE_HEAVY"] = json.dumps({"heavy": [{"fact": "f0001", "breaks": "state"}]})
+        self.assertEqual(self.r("weigh")[0], 0)
+        fact = atlas_run.read_ledger(self.repo)[0]
+        head = atlas_run.git(self.repo, "rev-parse", "HEAD")
+        rc, out, err = self.cover([{"fact": "f0001", "verdict": "add"}])
+        self.assertEqual(rc, 0, err)
+        self.assertIn(f"[[{fact['id']}]]", out)
+        self.assertIn(f"{fact['refs'][0]['path']}:{fact['refs'][0]['start']}", out)
+        self.assertEqual(json.loads(self.log.read_text("utf-8").splitlines()[-1])["argv"].count("--tools"), 1)
+        rc, out, err = self.cover([{"fact": "f0001", "verdict": "in"}])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(fact["id"], out)
+        self.assertEqual(atlas_run.git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(atlas_run.git(self.repo, "rev-parse", "HEAD"), head)
+
+    def test_cover_refuses_a_bad_out_before_calling_and_shows_the_review_mark(self):
+        os.environ["FAKE_HEAVY"] = json.dumps({"heavy": [{"fact": "f0001", "breaks": "state"}]})
+        self.assertEqual(self.r("weigh")[0], 0)
+        before = len(self.log.read_text("utf-8").splitlines())
+        for bad in ("answer.md", "task.md", "none/list.md", "."):
+            self.assertEqual(self.cover([], more=("--out", str(self.tmp / bad)))[0], 2, bad)
+        self.assertEqual(len(self.log.read_text("utf-8").splitlines()), before)
+        self.assertEqual((self.tmp / "answer.md").read_text("utf-8"), "- 答え")
+        reply = [{"fact": "f0001", "verdict": "add"}]
+        rc, _, err = self.cover(reply, more=("--out", str(self.tmp / "list.md")))
+        self.assertEqual(rc, 0, err)
+        mark = atlas_human.state_mark("unreviewed")
+        self.assertTrue(mark)
+        self.assertIn(f"- {mark}", (self.tmp / "list.md").read_text("utf-8"))
+
+    def test_cover_asks_again_once_and_says_what_stayed_unanswered(self):
+        os.environ["FAKE_HEAVY"] = json.dumps({"heavy": [{"fact": "f0001", "breaks": "state"}]})
+        self.assertEqual(self.r("weigh")[0], 0)
+        rc, out, err = self.cover([], [{"fact": "f0001", "verdict": "add"}])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("のは 1 件", out)
+        rc, out, err = self.cover([], [{"fact": "f0009", "verdict": "add"}])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("1 件は、聞き直しても判定が返らなかった", out)
+        self.assertIn("選んだ事実 1 件", out)
+        self.assertEqual(self.cover(answer=" ")[0], 2)
+        os.environ["FAKE_LIMIT"] = "1"
+        self.assertEqual(self.cover([])[0], atlas_run.EXIT_PAUSED)
 
     def test_hand_edits_of_chapters_and_records_are_found(self):
         self.assertEqual(self.analyze("usecases")[0], 0)
