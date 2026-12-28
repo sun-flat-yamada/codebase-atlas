@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """cover.py が足した項目だけを母集団に合わせ、もとの項目の対応は引き継ぐ。1 つのフォルダの中で実行する。
 
-  python3 cover_score.py pre    runs0.jsonl（もとの答え）と out.jsonl（cover.py の出力）から pseudo.jsonl（足した項目）を作る
+  python3 cover_score.py pre    runs0.jsonl（もとの答え）と out.jsonl（cover.py の出力）から pseudo.jsonl を作る
   （課題ごとに pool.jsonl を pool.<課題>.jsonl へ写し、pool.py merge --add で pseudo.jsonl を加える）
-  python3 cover_score.py post   pool.jsonl・runs.jsonl と、まだ採点していない new.jsonl を作る（採点済みは v.report.jsonl）
+  python3 cover_score.py post   pool.jsonl・runs.jsonl と、まだ採点していない new.jsonl を作る（済みは v.report.jsonl）
 やり直した答えを数えるときは、前の回の「条件+…」の対応を、先に pool から除く。
 """
 
