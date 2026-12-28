@@ -32,7 +32,7 @@ def pre(out: list[dict]) -> None:
                     items.append(x)
         pseudo.append({"task": task, "cond": "adds", "rep": 1, "items": items})
     write("pseudo.jsonl", pseudo)
-    Path("map.json").write_text(json.dumps(where), encoding="utf-8")
+    Path("map.json").write_text(json.dumps(where), encoding="utf-8", newline="\n")
 
 
 def post(runs: list[dict], out: list[dict]) -> None:
