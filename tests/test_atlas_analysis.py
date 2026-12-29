@@ -21,9 +21,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 import atlas_analysis as aa  # noqa: E402
+import atlas_cover  # noqa: E402
 import atlas_human  # noqa: E402
 import atlas_nlr  # noqa: E402
 import atlas_run  # noqa: E402
+import atlas_unit  # noqa: E402
 import atlas_weight  # noqa: E402
 from test_atlas_run import run  # noqa: E402
 from test_atlas_unit import UnitPipelineCase  # noqa: E402
@@ -619,6 +621,39 @@ def small(content: dict) -> dict:
     return json.loads(re.sub(r'"f\d+"', '"f0001"', json.dumps(content, ensure_ascii=False)))
 
 
+class CoverTest(unittest.TestCase):
+    def facts(self, n: int) -> list[dict]:
+        ref = [{"path": "src/a.py", "start": 1, "end": 2}]
+        return [
+            {"id": f"F-{i}", "kind": "note", "claim": f"事実 {i}", "refs": ref, "breaks": "state", "rank": i}
+            for i in range(1, n + 1)
+        ]
+
+    def test_every_batch_is_asked_and_only_the_unanswered_again(self):
+        bodies = []
+
+        def ask(body: str) -> dict:
+            bodies.append(body)
+            numbers = re.findall(r"(?m)^(f\d+) ", body)
+            answered = numbers if "f0001" not in numbers or len(bodies) > 1 else numbers[1:]
+            return {"facts": [{"fact": a, "verdict": "add"} for a in answered]}
+
+        facts = self.facts(6)
+        one = atlas_unit.approx_tokens(f"f0001 {atlas_cover.text_of(facts[0])}\n")
+        got = atlas_cover.check("課題", "答え", facts, one * 3, ask)
+        self.assertEqual(got, {f["id"]: "add" for f in facts})
+        self.assertEqual([len(re.findall(r"(?m)^f\d+ ", b)) for b in bodies], [3, 1, 3])
+
+    def test_report_shows_only_what_is_missing_and_what_was_not_looked_at(self):
+        facts = self.facts(3)
+        text = atlas_cover.report(facts, {"F-1": "add", "F-2": "in"}, 4)
+        self.assertIn("[[F-1]]", text)
+        self.assertNotIn("F-2", text)
+        self.assertNotIn("F-3", text)
+        self.assertIn("1 件は、聞き直しても", text)
+        self.assertIn("まだ見ていない事実が 4 件", text)
+
+
 class AnalyzeFlowTest(UnitPipelineCase):
     def setUp(self) -> None:
         super().setUp()
@@ -725,24 +760,40 @@ class AnalyzeFlowTest(UnitPipelineCase):
         self.assertEqual(rc, 0, err)
         self.assertIn(f"[[{fact['id']}]]", out)
         self.assertIn(f"{fact['refs'][0]['path']}:{fact['refs'][0]['start']}", out)
-        self.assertEqual(json.loads(self.log.read_text("utf-8").splitlines()[-1])["argv"].count("--tools"), 1)
+        sent = json.loads(self.log.read_text("utf-8").splitlines()[-1])
+        self.assertEqual(sent["argv"][sent["argv"].index("--tools") + 1], "")
+        for part in ("約束を全部挙げる", "- 答え", fact["claim"]):
+            self.assertIn(part, sent["stdin"])
         rc, out, err = self.cover([{"fact": "f0001", "verdict": "in"}])
         self.assertEqual(rc, 0, err)
         self.assertNotIn(fact["id"], out)
         self.assertEqual(atlas_run.git(self.repo, "status", "--porcelain"), "")
         self.assertEqual(atlas_run.git(self.repo, "rev-parse", "HEAD"), head)
 
+    @staticmethod
+    def no_list(real):
+        def write(path, *args, **kwargs):
+            if path.name == "list.md":
+                raise PermissionError(13, "denied")
+            return real(path, *args, **kwargs)
+
+        return write
+
     def test_cover_refuses_a_bad_out_before_calling_and_shows_the_review_mark(self):
         os.environ["FAKE_HEAVY"] = json.dumps({"heavy": [{"fact": "f0001", "breaks": "state"}]})
         self.assertEqual(self.r("weigh")[0], 0)
         before = len(self.log.read_text("utf-8").splitlines())
-        for bad in ("answer.md", "task.md", "none/list.md", "."):
+        for bad in ("answer.md", "task.md", "none/list.md", ".", str(self.repo / atlas_weight.WEIGHTS)):
             self.assertEqual(self.cover([], more=("--out", str(self.tmp / bad)))[0], 2, bad)
         self.assertEqual(len(self.log.read_text("utf-8").splitlines()), before)
         self.assertEqual((self.tmp / "answer.md").read_text("utf-8"), "- 答え")
         reply = [{"fact": "f0001", "verdict": "add"}]
         rc, _, err = self.cover(reply, more=("--out", str(self.tmp / "list.md")))
         self.assertEqual(rc, 0, err)
+        with mock.patch.object(Path, "write_text", autospec=True, side_effect=self.no_list(Path.write_text)):
+            rc, out, err = self.cover(reply, more=("--out", str(self.tmp / "list.md")))
+        self.assertEqual(rc, 1, err)
+        self.assertIn("# 答えに無い事実", out)  # 書けなくても、結果は失わない
         mark = atlas_human.state_mark("unreviewed")
         self.assertTrue(mark)
         self.assertIn(f"- {mark}", (self.tmp / "list.md").read_text("utf-8"))
@@ -758,6 +809,9 @@ class AnalyzeFlowTest(UnitPipelineCase):
         self.assertIn("1 件は、聞き直しても判定が返らなかった", out)
         self.assertIn("選んだ事実 1 件", out)
         self.assertEqual(self.cover(answer=" ")[0], 2)
+        rc, out, err = self.cover([{"fact": "f0001", "verdict": "maybe"}])
+        self.assertEqual((rc, out), (atlas_run.EXIT_INVALID, ""))
+        self.assertIn("0.50 ドル分の判定は残りません", err)
         os.environ["FAKE_LIMIT"] = "1"
         self.assertEqual(self.cover([])[0], atlas_run.EXIT_PAUSED)
 

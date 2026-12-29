@@ -14,7 +14,7 @@ Python 標準ライブラリだけで動く。
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import atlas_human
 import atlas_unit
@@ -71,15 +71,44 @@ def accept(output: dict, shown: dict[str, dict]) -> tuple[dict[str, str], list[s
     return got, [a for a in shown if a not in got]
 
 
-def report(facts: list[dict], verdicts: dict[str, str], unanswered: int, unseen: int = 0) -> str:
+def batches(facts: Iterable[dict], budget: int) -> list[dict[str, dict]]:
+    """1 回に渡す（番号 → 事実）のまとまり。渡す行の大きさで切る。番号は全体で通す。"""
+    out: list[dict[str, dict]] = []
+    used = 0
+    for a, f in aliases(facts).items():
+        size = atlas_unit.approx_tokens(f"{a} {text_of(f)}\n")
+        if not out or used + size > budget:
+            out.append({})
+            used = 0
+        out[-1][a] = f
+        used += size
+    return out
+
+
+def check(task: str, answer: str, facts: list[dict], budget: int, ask: Callable[[str], dict]) -> dict[str, str]:
+    """事実の ID → 判定。答えの無かった番号だけを 1 度聞き直し、それでも無いものは入れない。budget は事実に使える分。"""
+    verdicts: dict[str, str] = {}
+    for shown in batches(facts, budget):
+        left = shown
+        for _ in range(2):
+            got, missing = accept(ask(context(task, answer, left)), left)
+            verdicts |= {left[a]["id"]: v for a, v in got.items()}
+            left = {a: left[a] for a in missing}
+            if not left:
+                break
+    return verdicts
+
+
+def report(facts: list[dict], verdicts: dict[str, str], unseen: int = 0) -> str:
     """答えに無い事実の一覧（Markdown）。
 
     facts は weigh の結果を添えたもの、verdicts は 事実の ID → 判定、unseen は weigh がまだ見ていない事実の数。
     """
     groups = [(k, [f for f in rows if verdicts.get(f["id"]) == "add"]) for k, rows in atlas_weight.heavy(facts)]
     count = {k: sum(1 for v in verdicts.values() if v == k) for k in VERDICTS}
+    unanswered = len(facts) - len(verdicts)
     lines = ["# 答えに無い事実", ""]
-    lines += [f"選んだ事実 {len(verdicts) + unanswered} 件のうち、答えに無いとされたのは {count['add']} 件"]
+    lines += [f"選んだ事実 {len(facts)} 件のうち、答えに無いとされたのは {count['add']} 件"]
     lines[-1] += f"（答えに入っている {count['in']}・この課題には要らない {count['no']}）。"
     lines += ["文は台帳の事実で、答えに無いかどうかは AI の見立て。要るかどうかは人が決める。"]
     lines += ["ここに無いことは、漏れが無いことを意味しない。", ""]
