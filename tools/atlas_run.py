@@ -2602,59 +2602,66 @@ def cmd_cover(args: argparse.Namespace) -> int:
     out = Path(args.out).resolve() if args.out else None
     if out in (Path(args.task).resolve(), Path(args.answer).resolve()):
         raise InputError("--out に、課題や答えのファイルは指定できません（上書きしない）")
+    if out and out.is_relative_to(repo.resolve()):
+        raise InputError("--out は、調査の成果のフォルダの外に指定します（成果を書き換えない）")
     if out and (out.is_dir() or not out.parent.is_dir()):  # 呼んでから書けないと、結果が失われる
         raise InputError(f"--out に書けません: {out}")
     if not task.strip() or not answer.strip():
         raise InputError("課題か答えのファイルが空です")
     budget = int(cfg.get("ATLAS_ANALYSIS_BUDGET_TOKENS", str(atlas_analysis.DEFAULT_BUDGET_TOKENS)))
-    room = budget - atlas_unit.approx_tokens(task + answer)
+    room = budget - atlas_unit.approx_tokens(atlas_cover.PROMPT + task + answer)
     if room < budget // 4:
         raise InputError("課題と答えが長すぎて、事実を渡せません（答えを分けて確かめる）")
-    todo = [atlas_cover.aliases(b) for b in atlas_weight.batches(chosen, room)]
     if args.dry_run:
-        print(f"cover: 突き合わせる事実 {len(chosen)} 件・呼び出し {len(todo)} 回から")
+        calls = len(atlas_cover.batches(chosen, room))
+        print(f"cover: 突き合わせる事実 {len(chosen)} 件・呼び出し {calls} 回から")
         return 0
     model, effort, _ = choose_model(cfg, None, args.model or "", args.effort or "")
-    verdicts: dict[str, str] = {}
-    unanswered, cost = 0, 0.0
-    work = Path(tempfile.mkdtemp(prefix="atlas-cover-"))
-    try:
-        for n, shown in enumerate(todo, 1):
-            left = shown
-            for again in range(2):  # 答えの無かった番号だけを、1 度だけ聞き直す
-                body = atlas_cover.context(task, answer, left)
-                status, error, resets_at, result, _ = ask_claude(
-                    repo, cfg, work, f"{n}-{again}", atlas_cover.PROMPT, body, atlas_cover.SCHEMA, model, effort
-                )
-                cost += result.get("total_cost_usd") or 0
-                output = result.get("structured_output")
-                if status == "done" and atlas_unit.validate(output, atlas_cover.SCHEMA):
-                    status, error = "invalid", "出力がスキーマに合いません"
-                if status != "done":
-                    back = _dt.datetime.fromtimestamp(resets_at, _dt.timezone.utc).isoformat() if resets_at else ""
-                    when = f"（利用枠が戻る時刻: {back}）" if back else ""
-                    print(f"cover を終えられませんでした（{status}: {error}）{when}", file=sys.stderr)
-                    print(f"ここまでの {cost:.2f} ドル分の判定は残りません", file=sys.stderr)
-                    return {"invalid": EXIT_INVALID, "paused": EXIT_PAUSED}.get(status, 1)
-                got, missing = atlas_cover.accept(output, left)
-                verdicts |= {left[a]["id"]: v for a, v in got.items()}
-                left = {a: left[a] for a in missing}
-                if not left:
-                    break
-            unanswered += len(left)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    cost = 0.0
+
+    class Stopped(Exception):
+        """呼び出しが終わらなかった（結末, 理由, 利用枠の戻る時刻）。"""
+
+    with tempfile.TemporaryDirectory(prefix="atlas-cover-") as work:
+
+        def ask(body: str) -> dict:
+            nonlocal cost
+            status, error, resets_at, result, _ = ask_claude(
+                repo, cfg, Path(work), "cover", atlas_cover.PROMPT, body, atlas_cover.SCHEMA, model, effort
+            )
+            cost += result.get("total_cost_usd") or 0
+            output = result.get("structured_output")
+            if status == "done" and atlas_unit.validate(output, atlas_cover.SCHEMA):
+                status, error = "invalid", "出力がスキーマに合いません"
+            if status != "done":
+                raise Stopped(status, error, resets_at)
+            return output
+
+        try:
+            verdicts = atlas_cover.check(task, answer, chosen, room, ask)
+        except Stopped as e:
+            status, error, resets_at = e.args
+            back = _dt.datetime.fromtimestamp(resets_at, _dt.timezone.utc).isoformat() if resets_at else ""
+            when = f"（利用枠が戻る時刻: {back}）" if back else ""
+            print(f"cover を終えられませんでした（{status}: {error}）{when}", file=sys.stderr)
+            print(f"ここまでの {cost:.2f} ドル分の判定は残りません", file=sys.stderr)
+            return {"invalid": EXIT_INVALID, "paused": EXIT_PAUSED}.get(status, 1)
     states = json.loads(rendered_review_states(repo)[REVIEW_STATES_JSON])["items"]
     reviewed = atlas_review.fact_states(read_items(repo), states)
     marked = [{**f, "review_state": reviewed.get(f["id"], "unreviewed")} for f in chosen]
-    text = atlas_cover.report(marked, verdicts, unanswered, unseen)
+    text = atlas_cover.report(marked, verdicts, unseen)
+    rc = 0
     if out:
-        out.write_text(text, encoding="utf-8", newline="\n")
-    else:
+        try:
+            out.write_text(text, encoding="utf-8", newline="\n")
+        except OSError as e:  # 費用をかけた結果を失わない
+            print(f"--out に書けなかったので、標準出力に出します: {e}", file=sys.stderr)
+            out, rc = None, 1
+    if out is None:
         sys.stdout.write(text)
-    missing_count = sum(1 for v in verdicts.values() if v == "add")
-    print(f"cover: 答えに無い事実 {missing_count} / {len(chosen)} 件・{cost:.2f} ドル", file=sys.stderr)
-    return 0
+    lacking = sum(1 for v in verdicts.values() if v == "add")
+    print(f"cover: 答えに無い事実 {lacking} / {len(chosen)} 件・{cost:.2f} ドル", file=sys.stderr)
+    return rc
 
 
 def cmd_agree(args: argparse.Namespace) -> int:
